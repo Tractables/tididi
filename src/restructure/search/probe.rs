@@ -62,6 +62,7 @@ pub struct RotationProbe<'a> {
     moves: &'a [RotationMove],
     changed: &'a [VtreeIdx],
     preimages: &'a [Preimage<'a>],
+    copies: &'a [(VtreeIdx, Transient<'a, TddLevel>)],
 }
 
 impl std::fmt::Debug for RotationProbe<'_> {
@@ -98,10 +99,15 @@ impl RotationProbe<'_> {
     }
 
     /// A changed level as it was before the first move, or `None` for a level
-    /// the sequence did not rebuild.
+    /// the sequence did not rebuild. A pair the level stored once with a
+    /// coefficient `k` appears here `k` times, as in the diagram's expansion.
     #[inline]
     pub fn before(&self, level: VtreeIdx) -> Option<&TddLevel> {
-        self.position(level).map(|i| &*self.preimages[i].level)
+        let i = self.position(level)?;
+        match self.copies.iter().find(|(t, _)| *t == level) {
+            Some((_, copies)) => Some(&**copies),
+            None => Some(&*self.preimages[i].level),
+        }
     }
 
     /// A changed level as it is now, or `None` for a level the sequence did
@@ -303,6 +309,7 @@ pub(in crate::restructure) fn probe_moves<R: ProbeRule>(
             moves,
             changed: &trial.changed,
             preimages: &trial.pre.as_ref().expect("a trial holds its preimages until it ends").levels,
+            copies: &trial.copies,
         },
         &info,
     );
@@ -486,6 +493,9 @@ struct RotationTrial<'a> {
     /// copies stand in the diagram for the rebuild: each becomes the
     /// preimage of its level, or is put back by `Drop`.
     counted: SmallVec<[(VtreeIdx, TddLevel); 2]>,
+    /// The copies [`expand`](Self::expand) wrote of a counted preimage, which
+    /// [`RotationProbe::before`] shows in its place.
+    copies: SmallVec<[(VtreeIdx, Transient<'a, TddLevel>); 2]>,
 }
 
 impl<'a> RotationTrial<'a> {
@@ -501,6 +511,7 @@ impl<'a> RotationTrial<'a> {
             changed: SmallVec::new(),
             pre: Some(pre),
             counted: SmallVec::new(),
+            copies: SmallVec::new(),
         })
     }
 
@@ -529,13 +540,18 @@ impl<'a> RotationTrial<'a> {
     /// Take the levels one move replaced. A level rebuilt a second time keeps
     /// its earliest preimage, so the whole sequence is scored and reverted
     /// against the state it started from. A level [`expand`](Self::expand)
-    /// wrote as copies has its counted form as its preimage.
+    /// wrote as copies has its counted form as its preimage, and the copies
+    /// kept for the probe.
     fn record(&mut self, info: &RotationInfo, old: (TddLevel, TddLevel)) {
         let pre = self.pre.as_mut().expect("a trial holds its preimages until it ends");
         for (level, mut preimage) in [(info.v_idx, old.0), (info.w_idx, old.1)] {
             if let Some(k) = self.counted.iter().position(|&(t, _)| t == level) {
                 let counted = self.counted.swap_remove(k).1;
-                self.lim.discard(std::mem::replace(&mut preimage, counted));
+                let copies = std::mem::replace(&mut preimage, counted);
+                match self.changed.contains(&level) {
+                    true => self.lim.discard(copies),
+                    false => self.copies.push((level, Transient::new(self.lim, copies))),
+                }
             }
             if self.changed.contains(&level) {
                 self.lim.discard(preimage);

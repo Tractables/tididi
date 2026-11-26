@@ -85,3 +85,63 @@ fn rotations_of_counted_diagrams_keep_their_counts() {
     }
     assert!(counted_probes > 0, "no probe met a level with coefficients");
 }
+
+/// A level's nodes, each as its sorted pairs, read by a public reader that
+/// takes no coefficients; the nodes sorted.
+fn public_pairs(level: &crate::diagram::TddLevel) -> Vec<Vec<ChildPair>> {
+    let mut nodes: Vec<Vec<ChildPair>> = level
+        .internal_inputs_iter()
+        .map(|(_, pairs)| {
+            let mut pairs: Vec<ChildPair> = pairs.collect();
+            pairs.sort_unstable();
+            pairs
+        })
+        .collect();
+    nodes.sort_unstable();
+    nodes
+}
+
+/// A `rotate_if` closure reads the levels its probe shows through the public
+/// pair readers: on a diagram whose count levels hold coefficients, before
+/// and after every move, they read as on the diagram's expansion.
+#[test]
+fn a_probe_shows_a_counted_diagram_as_its_expansion() {
+    let mut repeated = 0;
+    for seed in 0..40u64 {
+        let mut rng = Lcg::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0BAD_5EED);
+        let n = 6 + rng.below(6) as u32;
+        // A rotation refuses a diagram with regions, so the summed levels
+        // stay padded on a plain root.
+        let vtree = Home::unchecked(&Arc::new(Vtree::random(n, seed)));
+        let clauses = rand_cnf(&mut rng, n, CnfShape { clauses: 3 + n as usize, width: 3 });
+        let summed: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
+        let pivots: Vec<VtreeIdx> = (0..vtree.num_nodes() as u32).map(VtreeIdx).filter(|&v| !vtree.node(v).is_leaf()).collect();
+        let eng = engine(true);
+        let mut f = compile_clauses_on(&eng, &vtree, &clauses);
+        eng.marginalize(&mut f, |v| summed[v.0 as usize - 1]).unwrap();
+        eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+        scale_pair_counts(&mut f, eng.limits(), SCALE).unwrap();
+        let mut plain = f.clone();
+        plain.expand_pair_counts(eng.limits()).unwrap();
+        for &pivot in &pivots {
+            for kind in [RotationKind::Left, RotationKind::Right] {
+                let mv = RotationMove { pivot, kind };
+                let read = |t: &mut Tdd| {
+                    let mut seen = Vec::new();
+                    t.rotate_if(&[mv], usize::MAX, |probe| {
+                        for &level in probe.changed() {
+                            seen.push((public_pairs(probe.before(level).unwrap()), public_pairs(probe.after(level).unwrap())));
+                        }
+                        false
+                    })
+                    .unwrap();
+                    seen
+                };
+                let shown = read(&mut f);
+                assert_eq!(shown, read(&mut plain), "seed {seed}, {mv:?}");
+                repeated += usize::from(shown.iter().any(|(before, _)| before.iter().any(|node| node.windows(2).any(|w| w[0] == w[1]))));
+            }
+        }
+    }
+    assert!(repeated > 20, "{repeated} probes showed a repeated pair");
+}
