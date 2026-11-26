@@ -327,7 +327,11 @@ fn build_level(
 
     // A counted level takes no relabel: the routes that build it put the
     // coefficients on.
-    let counted = vtree.counted() && super::counted::counted_at(f, g, t.idx());
+    let mut counted = vtree.counted() && super::counted::counted_at(f, g, t.idx());
+    if counted && sweep.targets.contains(t.idx()) && !summed_level_folds(run, f, g, sweep, shape) {
+        expand_summed_level(eng, f, g, t)?;
+        counted = false;
+    }
     let mut pairs = None;
     let passes = run.passing && (f.passes(t.idx()) || g.passes(t.idx()));
     assert!(passes || kept.is_none(), "chain level {} does not pass", t.idx());
@@ -370,19 +374,27 @@ fn build_level(
         // the plain dense routes were chosen for, its coefficients put on
         // after the build. The sparse-marginal route and the plain dense
         // ones write f's as they build where they can.
-        let summed_child = counted && child_marginal;
-        let dense_counted = counted && !summed_child && matches!(route, Route::PlainDense | Route::Dense);
+        let folds = counted && marginal.is_target;
+        let summed_child = counted && child_marginal && !folds;
+        let dense_counted = counted && !summed_child && !folds && matches!(route, Route::PlainDense | Route::Dense);
         #[cfg(test)]
         if dense_counted {
             crate::test_helpers::note_counted_dense();
         }
         let emits = dense_counted || summed_child && route == Route::SparseMarg;
         let counting = match () {
+            _ if folds => Counting::Fold,
             _ if !summed_child && !dense_counted => Counting::Off,
             _ if emits && emits_coefficients(eng, run, (&*f, &*g), shape) => Counting::Emit,
             _ => Counting::After,
         };
-        if counted {
+        #[cfg(test)]
+        if folds && child_marginal {
+            super::tests::count_column::note_target(3);
+        }
+        if folds {
+            cheap_assert!(matches!(route, Route::Stream { .. }), "level {} folds its coefficients off the stream route", t.idx());
+        } else if counted {
             cheap_assert!(
                 run.products.arena.is_bump()
                     && (marginal.left_any || marginal.right_any) == child_marginal
@@ -506,6 +518,57 @@ fn fold_summed_child(
         false => (shape.right.idx(), ChildSide::Right),
     };
     counted::fold_into_values(eng, run.levels, t, child)
+}
+
+/// Whether summed level `shape.t`, at which an operand level has
+/// coefficients, folds them into its values ([`Counting::Fold`]): only f's
+/// level has them, the values are integers, and the level takes the stream
+/// route, not a pass, an identity fast path or another route.
+fn summed_level_folds(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, shape: LevelShape) -> bool {
+    let t = shape.t.idx();
+    if f.level(t).pair_counts_column().is_none()
+        || g.level(t).pair_counts_column().is_some()
+        || sweep.ws.is_some()
+        || run.passing && (f.passes(t) || g.passes(t))
+        || takes_identity(run, shape)
+    {
+        return false;
+    }
+    let here = Operands { f: f.here(shape), g: g.here(shape) };
+    let marginal = run.level_marginal(here, shape, sweep.targets);
+    let plan = plan_marginal_level(here, shape, run, &marginal);
+    let route = route_level(&plan, &marginal, run.sparse_gate(shape, here.f.t, here.g.t));
+    matches!(route, Route::Stream { .. })
+}
+
+/// Whether level `shape.t` may take an identity fast path
+/// ([`take_level_fast_path`]): an operand of width 1 that is the identity
+/// on both children, or one of width 0.
+fn takes_identity(run: &ApplyRun, shape: LevelShape) -> bool {
+    let (l, r) = (shape.left.idx(), shape.right.idx());
+    let identity = |width: usize, of: &[bool]| width == 0 || width == 1 && of[l] && of[r];
+    identity(shape.f.here, run.f_identity) || identity(shape.g.here, run.g_identity)
+}
+
+/// Write the coefficients of summed level `t` as copies in the operand
+/// that has them, which [`super::counted::expand_unread`] left owned.
+fn expand_summed_level(eng: &Engine, f: &mut Held<'_>, g: &mut Held<'_>, t: VtreeIdx) -> Result<(), OperationError> {
+    #[cfg(test)]
+    super::tests::count_column::note_target(1);
+    #[cfg(test)]
+    if g.level(t).pair_counts_column().is_some() {
+        super::tests::count_column::note_target(6);
+    }
+    fn expand(eng: &Engine, op: &mut Held<'_>, t: VtreeIdx) -> Result<(), OperationError> {
+        if op.level(t).pair_counts_column().is_none() {
+            return Ok(());
+        }
+        debug_assert!(!op.is_viewed(), "a summed level with coefficients is read without a view");
+        let tdd = op.owned().expect("an operand left with coefficients at a summed level is owned");
+        tdd.expand_level_counts(eng.limits(), t)
+    }
+    expand(eng, f, t)?;
+    expand(eng, g, t)
 }
 
 /// Whether level `shape.t`, of the plain dense routes with no child summed

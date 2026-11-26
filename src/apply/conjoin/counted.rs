@@ -76,6 +76,12 @@ pub(crate) fn unread_at(f: &Tdd, g: &Tdd, targets: VtreeMask<'_>, t: VtreeIdx) -
 /// `targets` does not read ([`unread_at`]) written as copies, level by
 /// level; a borrowed `f` is cloned only where it has such a level.
 ///
+/// A summed level of an owned `f` keeps them where the operands are
+/// unweighted and `g`'s level has none: the sweep folds them into the
+/// level's values where it streams the level as the row operand, and
+/// writes them as copies at the level's build where it does not, which
+/// needs the operand owned.
+///
 /// # Errors
 ///
 /// `Err(OperationError::OverBudget)` when an allocation is refused.
@@ -85,7 +91,16 @@ pub(super) fn expand_unread<'a>(
     g: &Tdd,
     targets: VtreeMask<'_>,
 ) -> Result<Cow<'a, Tdd>, OperationError> {
-    let unread = |f: &Tdd, t: VtreeIdx| f.levels[t.idx()].pair_counts_column().is_some() && unread_at(f, g, targets, t).is_some();
+    let owned = matches!(f, Cow::Owned(_));
+    let unweighted = f.weight_table().is_none() && g.weight_table().is_none();
+    let unread = |f: &Tdd, t: VtreeIdx| {
+        f.levels[t.idx()].pair_counts_column().is_some()
+            && match unread_at(f, g, targets, t) {
+                None => false,
+                Some(Unread::Target) => !(owned && unweighted && g.levels[t.idx()].pair_counts_column().is_none()),
+                Some(_) => true,
+            }
+    };
     let vtree = Arc::clone(f.vtree());
     let internal = vtree.internal_bottomup_slice();
     if !internal.iter().any(|&t| unread(&f, t)) {

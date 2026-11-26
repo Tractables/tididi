@@ -5,7 +5,7 @@ use super::super::marginal_plan::Carrier;
 use super::rows::{Emit, culls, run_level_rows};
 use super::word_cells::WordScratch;
 use super::*;
-use crate::diagram::{EncodedChildRef, ImplicitLevel, StoredPairs};
+use crate::diagram::{EncodedChildRef, ImplicitLevel, PairCount, StoredPairs};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::isa::Avx2;
 use crate::isa::avx2_fn;
@@ -103,17 +103,26 @@ pub(crate) fn run_level_rows_stream_count<L: ChildLookup, R: ChildLookup>(
     scratch: RowScratch<'_>,
     left: &L,
     right: &R,
-    stream_state: &mut StreamLevelState,
+    (stream_state, fold): (&mut StreamLevelState, Option<&mut Vec<PairCount>>),
     env: StreamEnv<'_>,
 ) -> Result<(), OperationError> {
-    match stream_state {
-        StreamLevelState::Weighted(counts) => {
+    match (stream_state, fold) {
+        (StreamLevelState::Int(counts), Some(lane)) => {
+            #[cfg(test)]
+            super::super::tests::count_column::note_target(0);
+            let mut st = attach_children::<IntFold>(env, rows.children, counts);
+            let mut cell_pairs = eng.scratch.apply.cell_pairs.checkout(eng);
+            let sink = CountedFold::new(eng.limits(), FoldSink::new(&mut st, &mut cell_pairs), rows.f_level, lane)?;
+            run_level_rows::<false, _, _, _>(eng, rows, scratch, left, right, &mut Emit { sink })
+        }
+        (_, Some(_)) => unreachable!("only an integer level folds coefficients"),
+        (StreamLevelState::Weighted(counts), None) => {
             stream_level::<WeightFold, L, R>(eng, rows, scratch, left, right, counts, env)
         }
-        StreamLevelState::Float(values) => {
+        (StreamLevelState::Float(values), None) => {
             stream_float_level(eng, rows, scratch, left, right, values, env)
         }
-        StreamLevelState::Int(counts) => {
+        (StreamLevelState::Int(counts), None) => {
             stream_level::<IntFold, L, R>(eng, rows, scratch, left, right, counts, env)
         }
     }
@@ -678,7 +687,7 @@ pub(crate) fn run_level_rows_stream_words(
     rows: RowLoop<'_>,
     scratch: RowScratch<'_>,
     (words, f_rows, marginal_children): (&mut WordScratch, Sides<usize>, bool),
-    stream_state: &mut StreamLevelState,
+    stream: (&mut StreamLevelState, Option<&mut Vec<PairCount>>),
     env: StreamEnv<'_>,
 ) -> Result<(), OperationError> {
     super::super::note_word_cells(super::super::WordNote::Stream);
@@ -695,7 +704,7 @@ pub(crate) fn run_level_rows_stream_words(
             scratch,
             (words, f_rows),
             (&left, &right),
-            stream_state,
+            stream,
             env,
         )
     } else {
@@ -707,7 +716,7 @@ pub(crate) fn run_level_rows_stream_words(
             scratch,
             (words, f_rows),
             (&left, &right),
-            stream_state,
+            stream,
             env,
         )
     }
@@ -720,10 +729,20 @@ fn stream_words<L: ChildLookup, R: ChildLookup>(
     scratch: RowScratch<'_>,
     (words, f_rows): (&mut WordScratch, Sides<usize>),
     (left, right): (&L, &R),
-    stream_state: &mut StreamLevelState,
+    (stream_state, fold): (&mut StreamLevelState, Option<&mut Vec<PairCount>>),
     env: StreamEnv<'_>,
 ) -> Result<(), OperationError> {
     let mut cell_pairs = eng.scratch.apply.cell_pairs.checkout(eng);
+    if let Some(lane) = fold {
+        #[cfg(test)]
+        super::super::tests::count_column::note_target(2);
+        let StreamLevelState::Int(counts) = stream_state else {
+            unreachable!("only an integer level folds coefficients")
+        };
+        let mut st = attach_children::<IntFold>(env, rows.children, counts);
+        let sink = CountedFold::new(eng.limits(), FoldSink::new(&mut st, &mut cell_pairs), rows.f_level, lane)?;
+        return super::word_cells::rows_by_words::<true, _, _, _>(eng, (rows, scratch), (words, f_rows), (left, right), sink).map(drop);
+    }
     match stream_state {
         StreamLevelState::Weighted(counts) => {
             let mut st = attach_children::<WeightFold>(env, rows.children, counts);
@@ -882,8 +901,14 @@ impl<'a, 'data, F: ValueDomain> FoldSink<'a, 'data, F> {
     /// column past the slots a reference can name is refused.
     #[inline(always)]
     fn fold_cell(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize) -> Result<(), OperationError> {
-        let slot = eng.limits().next_slot(F::col_len(self.counts))?;
         let v = F::fold_cell(self.cell.out, self.left, self.right, self.store);
+        self.put_cell(eng, node_idx, grid_pos, v)
+    }
+
+    /// Append the cell's value `v` to the column and record its slot.
+    #[inline(always)]
+    fn put_cell(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize, v: F::Scalar) -> Result<(), OperationError> {
+        let slot = eng.limits().next_slot(F::col_len(self.counts))?;
         F::push_col(eng, self.counts, v)?;
         node_idx[grid_pos] = slot;
         Ok(())
@@ -937,6 +962,136 @@ impl<F: ValueDomain> PairSink for FoldSink<'_, '_, F> {
             return Ok(());
         }
         self.fold_cell(eng, node_idx, grid_pos)
+    }
+}
+
+/// [`FoldSink`] over an integer level summed out whose f operand level has
+/// coefficients: a cell's value is the sum of c × left × right over its
+/// pairs, c the coefficient of the f pair the pair came from. Each pair's
+/// word sits in a lane beside the cell's scratch pairs, at the pair's
+/// index there, written as a [`Counted`](super::coefs::Counted) sink
+/// writes an arena's; the sink opens no row or cell, so every pair goes
+/// through [`pair`](PairSink::pair) or [`push_kept`](super::kernel::push_kept).
+/// The value is the one the fold of f's level with its coefficients written
+/// as copies gives: the copies of a pair give the same candidates, c times.
+struct CountedFold<'a, 'data, 'f> {
+    fold: FoldSink<'a, 'data, IntFold>,
+    lane: super::coefs::LaneState<'f>,
+    c: PairCount,
+}
+
+impl<'a, 'data, 'f> CountedFold<'a, 'data, 'f> {
+    fn new(lim: &crate::limits::Limits, mut fold: FoldSink<'a, 'data, IntFold>, f_level: &'f TddLevel, lane: &'f mut Vec<PairCount>) -> Result<Self, OperationError> {
+        let buf = fold.buf();
+        // A lane of one word at least: `lane_ptrs` points at its first.
+        let at = (buf.len(), buf.capacity().max(1));
+        Ok(CountedFold { fold, lane: super::coefs::LaneState::new(lim, f_level, lane, at)?, c: 1 })
+    }
+
+    #[inline(always)]
+    fn ensure(&mut self, lim: &crate::limits::Limits, len: usize) -> Result<(), OperationError> {
+        let cap = self.fold.buf().capacity();
+        self.lane.ensure(lim, len, cap, cap)
+    }
+
+    #[inline(always)]
+    fn fold_cell(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize) -> Result<(), OperationError> {
+        let pairs: &[ChildPair] = self.fold.cell.out;
+        // Safety: the lane holds a word at each of the cell's pair indices.
+        let words = unsafe { std::slice::from_raw_parts(self.lane.at(0), pairs.len()) };
+        let (left, right) = (self.fold.left, self.fold.right);
+        #[cfg(test)]
+        if words.iter().any(|&w| w >= crate::diagram::WIDE) {
+            super::super::tests::count_column::note_target(5);
+        }
+        let v = IntFold::fold_counted(
+            pairs.iter().copied().zip(words.iter().copied()),
+            self.lane.f_column(),
+            |k| left.col.read(left.view, k),
+            |k| right.col.read(right.view, k),
+        );
+        #[cfg(test)]
+        if matches!(v, crate::value::Count::Big(_)) || words.iter().any(|&w| w >= crate::diagram::WIDE) {
+            super::super::tests::count_column::note_target(4);
+        }
+        self.fold.put_cell(eng, node_idx, grid_pos, v)
+    }
+}
+
+impl PairSink for CountedFold<'_, '_, '_> {
+    type Lane<'b> = NoLane where Self: 'b;
+
+    const COEFS: bool = true;
+
+    #[inline(always)]
+    fn f_pair(&mut self, j: usize) {
+        self.c = self.lane.coef(j);
+    }
+
+    #[inline(always)]
+    fn lane_fill(&mut self, from: usize, to: usize) {
+        let c = self.c;
+        // Safety: the slots up to `to` are within the buffer's capacity, and
+        // so the lane's.
+        unsafe { std::slice::from_raw_parts_mut(self.lane.at(from), to - from) }.fill(c);
+    }
+
+    #[inline(always)]
+    fn lane_ptrs(&mut self) -> (*mut PairCount, *const PairCount) {
+        (self.lane.at(0), self.lane.row_coefs())
+    }
+
+    #[inline(always)]
+    fn single(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize, lc: u32, rc: u32) -> Result<(), OperationError> {
+        self.begin();
+        self.pair(eng, lc, rc)?;
+        self.fold_cell(eng, node_idx, grid_pos)
+    }
+
+    #[inline(always)]
+    fn begin(&mut self) -> usize {
+        self.fold.begin()
+    }
+
+    #[inline(always)]
+    fn pair(&mut self, eng: &Engine, lc: u32, rc: u32) -> Result<(), OperationError> {
+        let slot = self.fold.buf().len();
+        self.fold.pair(eng, lc, rc)?;
+        self.ensure(eng.limits(), slot)?;
+        // Safety: `ensure` gave the lane the buffer's capacity.
+        unsafe { *self.lane.at(slot) = self.c };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn buf(&mut self) -> &mut Vec<ChildPair> {
+        self.fold.buf()
+    }
+
+    #[inline(always)]
+    fn end(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize, _start: usize) -> Result<(), OperationError> {
+        if self.fold.cell.out.is_empty() {
+            return Ok(());
+        }
+        self.fold_cell(eng, node_idx, grid_pos)
+    }
+
+    #[inline(always)]
+    fn row(&mut self, i: usize) {
+        self.lane.enter(i);
+    }
+
+    #[inline(always)]
+    fn row_ones(&mut self, i: usize) -> bool {
+        self.lane.enter(i);
+        self.lane.run_ones()
+    }
+
+    #[inline(always)]
+    fn enter_row(&mut self, eng: &Engine, i: usize) -> Result<(), OperationError> {
+        self.lane.enter(i);
+        let len = self.fold.buf().len();
+        self.ensure(eng.limits(), len)
     }
 }
 

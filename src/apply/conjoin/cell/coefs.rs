@@ -79,7 +79,7 @@ pub(crate) struct LaneState<'f> {
 }
 
 impl<'f> LaneState<'f> {
-    fn new(lim: &Limits, f_level: &'f TddLevel, lane: &'f mut Vec<PairCount>, (start, cap): (usize, usize)) -> Result<Self, OperationError> {
+    pub(super) fn new(lim: &Limits, f_level: &'f TddLevel, lane: &'f mut Vec<PairCount>, (start, cap): (usize, usize)) -> Result<Self, OperationError> {
         let f_column = f_level.pair_counts_column().expect("f's level has a count column");
         lane.clear();
         lim.reserve_exact(lane, start + LANE_SEED.min(cap.saturating_sub(start)))?;
@@ -125,7 +125,7 @@ impl<'f> LaneState<'f> {
     /// it written; a lane short of it at least doubles, within an arena of
     /// capacity `cap`.
     #[inline(always)]
-    fn ensure(&mut self, lim: &Limits, len: usize, need: usize, cap: usize) -> Result<(), OperationError> {
+    pub(super) fn ensure(&mut self, lim: &Limits, len: usize, need: usize, cap: usize) -> Result<(), OperationError> {
         if self.lane.capacity() < need {
             return self.grow(lim, len, need, cap);
         }
@@ -146,7 +146,7 @@ impl<'f> LaneState<'f> {
     }
 
     #[inline(always)]
-    fn at(&mut self, slot: usize) -> *mut PairCount {
+    pub(super) fn at(&mut self, slot: usize) -> *mut PairCount {
         debug_assert!(slot < self.lane.capacity(), "a lane slot past its capacity");
         // Safety: within the capacity.
         unsafe { self.lane.as_mut_ptr().add(slot) }
@@ -154,7 +154,7 @@ impl<'f> LaneState<'f> {
 
     /// Read f row `i`'s coefficients.
     #[inline(always)]
-    fn enter(&mut self, i: usize) {
+    pub(super) fn enter(&mut self, i: usize) {
         if i != self.row {
             self.read_row(i);
         }
@@ -173,17 +173,29 @@ impl<'f> LaneState<'f> {
 
     /// Whether every coefficient of the row read last is 1.
     #[inline(always)]
-    fn run_ones(&self) -> bool {
+    pub(super) fn run_ones(&self) -> bool {
         // Safety: `run` holds the row's `run_len` coefficients.
         unsafe { std::slice::from_raw_parts(self.run, self.run_len) }.iter().all(|&c| c == 1)
     }
 
     /// The coefficient of f pair `j` of the row.
     #[inline(always)]
-    fn coef(&self, j: usize) -> PairCount {
+    pub(super) fn coef(&self, j: usize) -> PairCount {
         debug_assert!(j < self.run_len, "f pair {j} past the row's {}", self.run_len);
         // Safety: `j` indexes the row's pairs, which `run` holds.
         unsafe { *self.run.add(j) }
+    }
+
+    /// The current f row's coefficients, indexed by f pair.
+    #[inline(always)]
+    pub(super) fn row_coefs(&self) -> *const PairCount {
+        self.run
+    }
+
+    /// The column whose words the lane holds, wide ones naming its lane.
+    #[inline(always)]
+    pub(super) fn f_column(&self) -> &'f CountColumn {
+        self.f_column
     }
 
     #[cold]

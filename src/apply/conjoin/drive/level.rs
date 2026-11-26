@@ -35,6 +35,9 @@ pub(super) enum Counting {
     /// ([`run_counted_rows`], the sparse-marginal rows); where it cannot,
     /// as [`Counting::After`].
     Emit,
+    /// The level is summed out on the stream route, only f's level has
+    /// them, and each cell's value takes them ([`run_level_rows_stream_count`]).
+    Fold,
 }
 
 /// Run the sparse scatter pipeline for a level [`Route::Sparse`] was chosen
@@ -448,7 +451,8 @@ pub(super) fn open_level_arenas(
 /// kernel with `MarginalLookup` sides; [`Route::Dense`] and
 /// [`Route::PlainDense`] assume no marginal child and read both child grids
 /// positionally. `relay` says a level of one-pair cells may be written as
-/// a description ([`run_level_rows_single`]).
+/// a description ([`run_level_rows_single`]). `fold` is the lane of a
+/// level that folds f's coefficients ([`Counting::Fold`]).
 fn run_row_loop(
     eng: &Engine,
     (route, lookups, single_pair, relay): (Route, PlainLookups, bool, bool),
@@ -456,7 +460,7 @@ fn run_row_loop(
     (rows, scratch): (RowLoop<'_>, RowScratch<'_>),
     level: &mut TddLevel,
     env: StreamEnv<'_>,
-    stream_state: &mut Option<StreamLevelState>,
+    (stream_state, fold): (&mut Option<StreamLevelState>, Option<&mut Vec<crate::diagram::PairCount>>),
 ) -> Result<(), OperationError> {
     let cell_ctx = rows.ctx;
     if let Some((words, f_rows)) = words {
@@ -469,7 +473,7 @@ fn run_row_loop(
                 rows,
                 scratch,
                 (words, f_rows, marginal_children),
-                state,
+                (state, fold),
                 env,
             );
         }
@@ -495,9 +499,12 @@ fn run_row_loop(
                 scratch,
                 $l,
                 $r,
-                stream_state
-                    .as_mut()
-                    .expect("Route::Stream implies an open stream column"),
+                (
+                    stream_state
+                        .as_mut()
+                        .expect("Route::Stream implies an open stream column"),
+                    fold,
+                ),
                 env,
             )?
         };
@@ -1295,7 +1302,7 @@ pub(super) fn build_level_dense(
                     cache: run.stream_cache,
                     ws: sweep.ws,
                 },
-                &mut stream_state,
+                (&mut stream_state, (counting == Counting::Fold).then_some(&mut *run.coef_lane)),
             )?;
         }
     }

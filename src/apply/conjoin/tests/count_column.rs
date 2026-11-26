@@ -139,6 +139,23 @@ pub(in crate::apply::conjoin) fn note_summed(kind: usize) {
     SUMMED.with(|m| m[kind].set(m[kind].get() + 1));
 }
 
+thread_local! {
+    static TARGETS: [std::cell::Cell<usize>; 7] = const { [const { std::cell::Cell::new(0) }; 7] };
+}
+
+/// Count a step at a summed level whose operand level has coefficients:
+/// 0 one folded by rows, 1 one whose coefficients were written as copies
+/// at its build, 2 one folded by words, 3 one with a marginal child
+/// folded, 4 a cell summed exactly, 5 a coefficient past 2^31 folded,
+/// 6 one written as copies in g's level.
+pub(in crate::apply::conjoin) fn note_target(kind: usize) {
+    TARGETS.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+fn targets_noted() -> [usize; 7] {
+    TARGETS.with(|m| std::array::from_fn(|k| m[k].get()))
+}
+
 fn engine(column: bool) -> Engine {
     crate::vtree::tests::counted_home::force_counted(column);
     Engine::new()
@@ -885,4 +902,129 @@ fn leaf_levels_collect_pairs_built_with_coefficients() {
     let after = COLLECTED.with(|m| (m[0].get(), m[1].get()));
     eprintln!("leaf levels: {built} operand pairs, {skipped} skipped, {} levels collected, {} with wide sums", after.0 - before.0, after.1 - before.1);
     assert!(built > 0 && after.0 > before.0 && after.1 > before.1, "{built} operand pairs; collected {before:?} to {after:?}");
+}
+
+/// Summing conjunctions of owned operands, every count-level coefficient
+/// at a summed level multiplied by a factor, by rows, by words and with the sparse route
+/// taken wherever it can be: a summed level whose f level has
+/// coefficients folds them into its values, and one that cannot (another
+/// route, g's level with them) writes them as copies at its build. At
+/// factor 1 every count is the brute-force count; at 2 a power of 2 of it,
+/// which names the power a factor past 2^31, 2^64 or 2^126 must give.
+#[test]
+fn summed_levels_fold_coefficients() {
+    use crate::apply::conjoin::sparse::tests::ForcedThresholds;
+    use crate::apply::conjoin::sparse::SparseThresholds;
+    const SPARSE: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1, ..SparseThresholds::PRODUCTION };
+    let before = targets_noted();
+    let mut runs = (0, 0);
+    for mode in 0..3 {
+        let _sparse = (mode == 2).then(|| ForcedThresholds::install(SPARSE));
+        super::word_cells_set(mode == 1, || fold_summed_products(mode, &mut runs));
+    }
+    let after = targets_noted();
+    let noted: [usize; 7] = std::array::from_fn(|k| after[k] - before[k]);
+    eprintln!("summed levels with coefficients: {} conjunctions, {} refused wide, steps {noted:?}", runs.0, runs.1);
+    assert!(noted.iter().all(|&n| n > 0), "a step never ran: {noted:?}");
+}
+
+fn fold_summed_products(mode: u64, runs: &mut (usize, usize)) {
+    use crate::limits::OperationError;
+    use crate::reduce::tests::count_column::scale_pair_counts_at;
+    use crate::test_helpers::brute_force_count;
+    let mut rng = Lcg::new(0x5eed_f01d + mode);
+    let eng = engine(true);
+    for round in 0..30 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        let both: Vec<Vec<i32>> = fc.iter().chain(&gc).cloned().collect();
+        let truth = BigUint::from(brute_force_count(n, &both));
+        for (name, vtree) in vtree_shapes(n) {
+            let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                let mut f = compile_clauses_on(&eng, &vtree, c);
+                eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                f
+            };
+            let (f, g) = on_one(&eng, summed(&fc, &f_sum), summed(&gc, &g_sum));
+            let vtree = std::sync::Arc::clone(f.vtree());
+            let internal: Vec<VtreeIdx> = vtree.internal_bottomup_slice().to_vec();
+            let targets: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(2) == 0).collect();
+            if !f.has_pair_counts() && !g.has_pair_counts() {
+                continue;
+            }
+            // Both counts with the coefficients at summed level `at` of one
+            // operand, f's where it has some, multiplied by `k`, `None`
+            // where a level written as copies refused a wide one.
+            let counts = |k: u128, at: VtreeIdx| -> Option<[BigUint; 2]> {
+                let (mut h, mut j) = (f.clone(), g.clone());
+                let o = if f.level(at).pair_counts_column().is_some() { &mut h } else { &mut j };
+                scale_pair_counts_at(o, eng.limits(), k, |t| t == at).unwrap();
+                let refused = |e: &OperationError| k >= 1 << 31 && *e == OperationError::OverBudget;
+                let a = match eng.and_model_count(h.clone(), j.clone(), summing(&vtree, &targets)) {
+                    Ok(a) => a,
+                    Err(e) if refused(&e) => return None,
+                    Err(e) => panic!("round {round} {name} factor {k}: and_model_count {e:?}"),
+                };
+                let b = match eng.and_marginalizing_where(h, j, summing(&vtree, &targets)) {
+                    Ok(p) => eng.model_count(&p).unwrap(),
+                    Err(e) if refused(&e) => return None,
+                    Err(e) => panic!("round {round} {name} factor {k}: and_marginalizing_where {e:?}"),
+                };
+                Some([a, b])
+            };
+            // As in `wide_products`: scaled operands can leave a pair-fusion
+            // group unfused, which a debug check rejects; they are skipped.
+            let fusion = |e: &Box<dyn std::any::Any + Send>| e.downcast_ref::<String>().is_some_and(|m| m.contains("pair-fusion saturation"));
+            let caught = |k: u128, at: VtreeIdx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counts(k, at))) {
+                Ok(got) => Some(got),
+                Err(e) if fusion(&e) => None,
+                Err(e) => std::panic::resume_unwind(e),
+            };
+            let Some(one) = caught(1, internal[0]) else { continue };
+            let one = one.expect("factor 1 refused");
+            runs.0 += 1;
+            assert!(one.iter().all(|c| *c == truth), "round {round} {name}: {one:?} against {truth}");
+            if truth == BigUint::ZERO {
+                continue;
+            }
+            for &at in &targets {
+                if f.level(at).pair_counts_column().is_none() && g.level(at).pair_counts_column().is_none() {
+                    continue;
+                }
+                let Some(two) = caught(2, at) else { continue };
+                let two = two.expect("factor 2 refused");
+                assert!(two[0] == two[1], "round {round} {name}: factor 2 at {at:?} gave {two:?}");
+                let r = &two[0] / &truth;
+                assert!(&r * &truth == two[0] && r.count_ones() == 1, "round {round} {name}: factor 2 at {at:?} gave {two:?} from {truth}");
+                let power = r.trailing_zeros().unwrap() as u32;
+                for k in [(1u128 << 31) + 11, (1 << 64) + 13, (1 << 126) + 5] {
+                    let Some(got) = caught(k, at) else { continue };
+                    let Some(got) = got else {
+                        runs.1 += 1;
+                        continue;
+                    };
+                    runs.0 += 1;
+                    let want = &truth * BigUint::from(k).pow(power);
+                    assert!(got.iter().all(|c| *c == want), "round {round} {name} factor {k} at {at:?}: {got:?} against {want}");
+                }
+            }
+        }
+    }
 }

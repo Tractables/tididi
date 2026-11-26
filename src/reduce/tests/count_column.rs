@@ -160,8 +160,13 @@ fn unexpanded<T>(what: &str, pass: impl FnOnce() -> T) -> T {
 
 /// Multiply every coefficient at every count level of `f` by `k`.
 pub(crate) fn scale_pair_counts(f: &mut Tdd, lim: &Limits, k: impl Into<u128>) -> Result<(), OperationError> {
+    scale_pair_counts_at(f, lim, k, |_| true)
+}
+
+/// [`scale_pair_counts`] at the count levels `at` names.
+pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>, at: impl Fn(crate::vtree::VtreeIdx) -> bool) -> Result<(), OperationError> {
     let k = num_bigint::BigUint::from(k.into());
-    for t in f.count_levels(lim)? {
+    for t in f.count_levels(lim)?.into_iter().filter(|&t| at(t)) {
         let old = f.level(t);
         let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
             for (p, c) in old.counted_pairs_of_idx(i) {
