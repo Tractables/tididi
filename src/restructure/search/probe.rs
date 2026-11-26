@@ -111,14 +111,15 @@ impl RotationProbe<'_> {
         self.position(level).map(|_| self.tdd.level(level))
     }
 
-    /// Live pairs over the changed levels after the sequence, minus live pairs
-    /// before it. Negative means the sequence shrank the diagram; no other
-    /// level's pair count moved, so this is the whole difference.
+    /// Pair copies ([`TddLevel::pair_copies`]) over the changed levels after
+    /// the sequence, minus those before it. Negative means the sequence
+    /// shrank the diagram; no other level's pairs moved, so this is the
+    /// whole difference.
     pub fn live_pairs_delta(&self) -> i64 {
         let mut delta = 0i64;
         for (i, &level) in self.changed.iter().enumerate() {
-            delta += self.tdd.level(level).live_pairs() as i64;
-            delta -= self.preimages[i].level.live_pairs() as i64;
+            delta += self.tdd.level(level).pair_copies() as i64;
+            delta -= self.preimages[i].level.pair_copies() as i64;
         }
         delta
     }
@@ -311,9 +312,10 @@ pub(in crate::restructure) fn probe_moves<R: ProbeRule>(
     Ok(keep)
 }
 
-/// The live pairs of the two levels a rotation rebuilds.
+/// The pair copies of the two levels a rotation rebuilds, which it rebuilds
+/// as copies.
 pub(super) fn pivot_pairs(tdd: &Tdd, info: &RotationInfo) -> usize {
-    tdd.levels[info.v_idx.idx()].live_pairs() + tdd.levels[info.w_idx.idx()].live_pairs()
+    tdd.levels[info.v_idx.idx()].pair_copies() + tdd.levels[info.w_idx.idx()].pair_copies()
 }
 
 /// A diagram's output, certification, closed-levels state, and pending

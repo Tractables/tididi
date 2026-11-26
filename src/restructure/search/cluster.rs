@@ -97,7 +97,7 @@ fn predict_closure_savings(tdd: &Tdd, vtree: &Vtree, seed: VtreeIdx) -> usize {
         let (l, r) = vtree.children(t);
         let marginal = |c: VtreeIdx| tdd.levels[c.idx()].is_marginal() || prev_collapsed == Some(c);
         if marginal(l) && marginal(r) {
-            savings += tdd.levels[t.idx()].live_pairs();
+            savings += tdd.levels[t.idx()].pair_copies();
             prev_collapsed = Some(t);
             cur = node.parent();
         } else {
@@ -241,7 +241,7 @@ impl Engine {
             for (v, kind) in cands {
                 // Poll between attempts. A later closure refusal retains its
                 // committed rotation and the attempt flags already recorded.
-                poll.poll(search.tdd.levels[v.idx()].live_pairs() as u64 + 1)?;
+                poll.poll(search.tdd.levels[v.idx()].pair_copies() as u64 + 1)?;
                 // Attempt-once per (pivot, kind). Marginality is monotonic within a
                 // compile, so a rejected cluster stays a candidate and — without this
                 // guard — would be re-considered (full O(size) restructure + revert)

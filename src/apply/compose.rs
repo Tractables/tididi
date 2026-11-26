@@ -426,8 +426,18 @@ fn pair_stream(tdd: &Tdd) -> impl Iterator<Item = usize> + '_ {
 /// pairs, until one is read whole: that one is the smaller, its count is
 /// exact, and the other is then read only as far as the bound. The cost is a
 /// small multiple of the smaller operand's size, never a pass over a large
-/// one.
+/// one. Where either holds coefficients, the two
+/// [`pair_copies`](Tdd::pair_copies) totals are compared instead, as the
+/// quantification expands them.
 fn far_larger(f: &Tdd, g: &Tdd) -> Option<usize> {
+    if f.has_pair_counts() || g.has_pair_counts() {
+        let (a, b) = (f.pair_copies(), g.pair_copies());
+        return if a > b.saturating_mul(PUSH_RATIO) {
+            Some(0)
+        } else {
+            (b > a.saturating_mul(PUSH_RATIO)).then_some(1)
+        };
+    }
     let mut sides = [pair_stream(f), pair_stream(g)];
     let mut sums = [0usize; 2];
     loop {
