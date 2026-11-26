@@ -72,7 +72,7 @@ struct Tally {
 
 #[derive(Default)]
 struct Audit {
-    tallies: BTreeMap<&'static str, Tally>,
+    tallies: BTreeMap<String, Tally>,
     case: String,
 }
 
@@ -83,18 +83,42 @@ fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
     format!("{text} at {}", PANIC_AT.lock().unwrap())
 }
 
+/// Run `body` with a panic hook that records where each panic on this
+/// thread happened, for [`panic_text`], instead of printing it; a panic on
+/// another thread (a test running beside this one) goes to the hook found
+/// installed. The hook is removed on return whether `body` panicked or not,
+/// so later tests print their panics; a panic that escapes `body` comes back
+/// as its text.
+fn hushed(body: impl FnOnce()) -> Result<(), String> {
+    let others = std::panic::take_hook();
+    let audit = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != audit {
+            return others(info);
+        }
+        let at = info.location().map(ToString::to_string).unwrap_or_default();
+        if std::env::var_os("REGION_ENTRIES_TRACE").is_some() {
+            eprintln!("panic at {at}: {info}");
+        }
+        *PANIC_AT.lock().unwrap() = at;
+    }));
+    let run = catch_unwind(AssertUnwindSafe(body));
+    let _ = std::panic::take_hook();
+    run.map_err(|e| panic_text(&*e))
+}
+
 impl Audit {
     /// Equal results under `same`, or both refused, agree; a refusal on the
     /// projection alone is tallied by its error.
     fn check<T, E: Debug>(
         &mut self,
-        name: &'static str,
+        name: &str,
         on_projection: impl FnOnce() -> Result<T, E>,
         on_home: impl FnOnce() -> Result<T, E>,
         same: impl FnOnce(&T, &T) -> bool,
     ) {
         let case = self.case.clone();
-        let tally = self.tallies.entry(name).or_default();
+        let tally = self.tallies.entry(name.to_owned()).or_default();
         let got = match catch_unwind(AssertUnwindSafe(on_projection)) {
             Ok(got) => got,
             Err(e) => return tally.panics.push(format!("{case}: {}", panic_text(&*e))),
@@ -119,7 +143,7 @@ impl Audit {
     }
 
     /// A call with nothing to compare: it answers or refuses, and does not panic.
-    fn runs<T, E: Debug>(&mut self, name: &'static str, call: impl FnOnce() -> Result<T, E>) {
+    fn runs<T, E: Debug>(&mut self, name: &str, call: impl FnOnce() -> Result<T, E>) {
         self.check(name, || call().map(drop), || Ok::<(), E>(()), |_, _| true);
     }
 
@@ -349,22 +373,19 @@ fn audit_case(a: &mut Audit, eng: &Engine, home: &Home, f: &Tdd, g: &Tdd, n: u32
 fn every_entry_point_on_a_diagram_with_regions_answers_as_the_smooth_form_or_refuses() {
     let eng = Engine::new();
     let mut audit = Audit::default();
-    std::panic::set_hook(Box::new(|info| {
-        let at = info.location().map(ToString::to_string).unwrap_or_default();
-        if std::env::var_os("REGION_ENTRIES_TRACE").is_some() {
-            eprintln!("panic at {at}: {info}");
-        }
-        *PANIC_AT.lock().unwrap() = at;
-    }));
     let mut cases = 0;
-    for seed in 0..1000u64 {
-        let Some((home, n, f, g)) = region_case(&eng, seed, 10) else { continue };
-        cases += 1;
-        let mut rng = Lcg::new(seed);
-        audit.case = format!("seed {seed}, {n} variables, {} regions", g.vtree().regions().count());
-        audit_case(&mut audit, &eng, &home, &f, &g, n, &mut rng);
+    let run = hushed(|| {
+        for seed in 0..1000u64 {
+            let Some((home, n, f, g)) = region_case(&eng, seed, 10) else { continue };
+            cases += 1;
+            let mut rng = Lcg::new(seed);
+            audit.case = format!("seed {seed}, {n} variables, {} regions", g.vtree().regions().count());
+            audit_case(&mut audit, &eng, &home, &f, &g, n, &mut rng);
+        }
+    });
+    if let Err(e) = run {
+        panic!("{}: {e}", audit.case);
     }
-    let _ = std::panic::take_hook();
     let report = audit.report();
     eprintln!("{cases} cases\n{report}");
     assert!(cases > 300, "{cases} cases");
@@ -454,23 +475,20 @@ fn binary_audit_case(a: &mut Audit, eng: &Engine, f: &Tdd, g: &Tdd, b: &Tdd) {
 fn every_binary_entry_beside_a_region_answers_as_the_smooth_form_or_refuses() {
     let eng = Engine::new();
     let mut audit = Audit::default();
-    std::panic::set_hook(Box::new(|info| {
-        let at = info.location().map(ToString::to_string).unwrap_or_default();
-        if std::env::var_os("REGION_ENTRIES_TRACE").is_some() {
-            eprintln!("panic at {at}: {info}");
-        }
-        *PANIC_AT.lock().unwrap() = at;
-    }));
     let mut cases = 0;
-    for seed in 0..600u64 {
-        let Some((home, n, f, g)) = region_case(&eng, seed, 10) else { continue };
-        let mut rng = Lcg::new(seed ^ 0xb1de);
-        let Some(b) = beside(&eng, &home, &g, n, &mut rng) else { continue };
-        cases += 1;
-        audit.case = format!("seed {seed}, {n} variables, {} regions", g.vtree().regions().count());
-        binary_audit_case(&mut audit, &eng, &f, &g, &b);
+    let run = hushed(|| {
+        for seed in 0..600u64 {
+            let Some((home, n, f, g)) = region_case(&eng, seed, 10) else { continue };
+            let mut rng = Lcg::new(seed ^ 0xb1de);
+            let Some(b) = beside(&eng, &home, &g, n, &mut rng) else { continue };
+            cases += 1;
+            audit.case = format!("seed {seed}, {n} variables, {} regions", g.vtree().regions().count());
+            binary_audit_case(&mut audit, &eng, &f, &g, &b);
+        }
+    });
+    if let Err(e) = run {
+        panic!("{}: {e}", audit.case);
     }
-    let _ = std::panic::take_hook();
     let report = audit.report();
     eprintln!("{cases} cases\n{report}");
     assert!(cases > 150, "{cases} cases");
@@ -517,6 +535,47 @@ fn counted_cases(eng: &Engine, seed: u64) -> (Home, u32, Vec<(&'static str, Tdd)
 
 /// [`counted_cases`] on a counted home or a plain one, all of them.
 fn summed_cases(eng: &Engine, seed: u64, counted: bool) -> (Home, u32, Vec<(&'static str, Tdd)>) {
+    let (home, n, cases) = summed_formulas(eng, seed, counted, 1);
+    (home, n, cases.into_iter().map(|(on, mut fs)| (on, fs.remove(0))).collect())
+}
+
+/// Two formulas on projections of a counted home of `seed` whose leaf sets
+/// are neither equal nor nested, each summed out in two steps on variables
+/// only it has, each step followed by a reduction; `None` where the sets
+/// nest or neither keeps a coefficient.
+fn union_formulas(eng: &Engine, seed: u64) -> Option<[Tdd; 2]> {
+    use crate::reduce::ReductionPlan;
+    use crate::test_helpers::{compile_clauses_on, rand_cnf, CnfShape};
+    let mut rng = Lcg::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0011_7e55);
+    let n = 6 + rng.below(5) as u32;
+    let home = Home::counted(Vtree::random(n, seed)).unwrap();
+    // 0: the first formula's alone, 1: the second's alone, 2: both.
+    let side: Vec<u64> = (0..n).map(|_| rng.below(3)).collect();
+    if !side.contains(&0) || !side.contains(&1) {
+        return None;
+    }
+    let out = [0, 1].map(|own| {
+        let vars: Vec<u32> = (1..=n).filter(|&v| side[v as usize - 1] != 1 - own).collect();
+        let on = Home::new(Vtree::projection(&home, vars.iter().map(|&v| VarId(v))).unwrap());
+        let shape = CnfShape { clauses: 2 + vars.len(), width: 3 };
+        let clauses: Vec<Vec<i32>> = rand_cnf(&mut rng, vars.len() as u32, shape)
+            .into_iter()
+            .map(|c| c.into_iter().map(|l| l.signum() * vars[l.unsigned_abs() as usize - 1] as i32).collect())
+            .collect();
+        let mut f = compile_clauses_on(eng, &on, &clauses);
+        let first: Vec<bool> = (0..n).map(|v| side[v as usize] == own && rng.coin()).collect();
+        for step in [first.clone(), first.iter().enumerate().map(|(v, &s)| !s && side[v] == own).collect()] {
+            eng.marginalize(&mut f, |v| step[v.0 as usize - 1]).unwrap();
+            eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+        }
+        f
+    });
+    out.iter().any(Tdd::has_pair_counts).then_some(out)
+}
+
+/// [`summed_cases`] for `formulas` random formulas, each summed out in the
+/// same two steps; the first is the formula of [`summed_cases`].
+fn summed_formulas(eng: &Engine, seed: u64, counted: bool, formulas: usize) -> (Home, u32, Vec<(&'static str, Vec<Tdd>)>) {
     use crate::reduce::ReductionPlan;
     use crate::test_helpers::{compile_clauses_on, rand_cnf, CnfShape};
     let mut rng = Lcg::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0c0f_fee5);
@@ -528,15 +587,22 @@ fn summed_cases(eng: &Engine, seed: u64, counted: bool) -> (Home, u32, Vec<(&'st
     let clauses = rand_cnf(&mut rng, n, CnfShape { clauses: 3 + n as usize, width: 3 });
     let first: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
     let second: Vec<bool> = (0..n).map(|v| !first[v as usize] && rng.below(3) == 0).collect();
+    let mut formulas = vec![clauses; formulas];
+    for clauses in &mut formulas[1..] {
+        *clauses = rand_cnf(&mut rng, n, CnfShape { clauses: 3 + n as usize, width: 3 });
+    }
     let projection = Home::new(Vtree::projection(&home, (1..=n).map(VarId)).unwrap());
     let mut cases = Vec::new();
     for (on, vtree) in [("home", &home), ("projection", &projection)] {
-        let mut f = compile_clauses_on(eng, vtree, &clauses);
-        for step in [&first, &second] {
-            eng.marginalize(&mut f, |v| step[v.0 as usize - 1]).unwrap();
-            eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
-        }
-        cases.push((on, f));
+        let summed = formulas.iter().map(|clauses| {
+            let mut f = compile_clauses_on(eng, vtree, clauses);
+            for step in [&first, &second] {
+                eng.marginalize(&mut f, |v| step[v.0 as usize - 1]).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+            }
+            f
+        });
+        cases.push((on, summed.collect()));
     }
     (home, n, cases)
 }
@@ -633,27 +699,16 @@ fn every_entry_point_on_a_counted_diagram_answers_as_its_expansion() {
     }
     let mut cases = BTreeMap::new();
     let mut audit = Audit::default();
-    std::panic::set_hook(Box::new(|info| {
-        let at = info.location().map(ToString::to_string).unwrap_or_default();
-        if std::env::var_os("REGION_ENTRIES_TRACE").is_some() {
-            eprintln!("panic at {at}: {info}");
-        }
-        *PANIC_AT.lock().unwrap() = at;
-    }));
-    // A panic outside the audit's catch would leave the silent hook to the
-    // tests after this one.
-    let run = catch_unwind(AssertUnwindSafe(|| {
+    let run = hushed(|| {
         for (seed, home, n, on, scale, plain, counted) in &built {
             *cases.entry(*on).or_insert(0) += 1;
             let mut rng = Lcg::new(seed ^ u64::from(*scale));
             audit.case = format!("seed {seed} on the {on}, coefficients times {scale}");
             audit_case(&mut audit, &eng, home, plain, counted, *n, &mut rng);
         }
-    }));
-    let _ = std::panic::take_hook();
+    });
     if let Err(e) = run {
-        let what = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(ToString::to_string));
-        panic!("{}: {what:?} at {}", audit.case, PANIC_AT.lock().unwrap());
+        panic!("{}: {e}", audit.case);
     }
     let report = audit.report();
     eprintln!("{cases:?} cases\n{report}");
@@ -661,4 +716,168 @@ fn every_entry_point_on_a_counted_diagram_answers_as_its_expansion() {
     // Its smooth arm sums out levels, which a diagram on a home refuses.
     let wrong = report.lines().filter(|l| !l.starts_with("marginalize all:") && (l.contains("DIFFER") || l.contains("PANIC")));
     assert_eq!(wrong.count(), 0, "{report}");
+}
+
+/// The model count, and the count at each of four assignments to `t`'s
+/// support: the function `t` stands for, read on assignments.
+fn answers(t: &Tdd) -> Result<Vec<BigUint>, OperationError> {
+    let support = sorted(&t.support()?);
+    let mut rng = Lcg::new(support.len() as u64);
+    let mut out = vec![t.model_count()?];
+    let mut counter = t.counter_with(Retention::All, PinSemantics::Cofactor)?;
+    for _ in 0..4 {
+        let pins: Vec<(VarId, Option<bool>)> = support.iter().map(|&v| (v, Some(rng.coin()))).collect();
+        counter.set_pins(&pins)?;
+        out.push(counter.model_count()?);
+    }
+    Ok(out)
+}
+
+fn same_answers(x: &Tdd, y: &Tdd) -> bool {
+    format!("{:?}", answers(x)) == format!("{:?}", answers(y))
+}
+
+/// Every public entry taking two diagrams or a list of them, on `x` and `y`
+/// against `px` and `py`, in both orders; `kind` says which are counted.
+#[allow(clippy::too_many_lines)]
+fn counted_binary_case(a: &mut Audit, eng: &Engine, kind: &str, [x, y]: [&Tdd; 2], [px, py]: [&Tdd; 2]) {
+    use crate::apply::RestrictionOutcome;
+    use crate::restructure::search::PoolMove;
+    use crate::Quantification;
+    for (order, [x, y, px, py]) in [("in order", [x, y, px, py]), ("swapped", [y, x, py, px])] {
+        macro_rules! both {
+            ($name:expr, |$f:ident, $g:ident| $call:expr, $same:expr) => {{
+                let call = |$f: Tdd, $g: Tdd| $call;
+                let name = format!("{} ({kind}, {order})", $name);
+                a.check(&name, || call(x.clone(), y.clone()), || call(px.clone(), py.clone()), $same);
+            }};
+        }
+        let pair = |r: &(Tdd, Tdd), s: &(Tdd, Tdd)| same_answers(&r.0, &s.0) && same_answers(&r.1, &s.1);
+        both!("and", |f, g| eng.and(&f, &g), same_answers);
+        both!("and, owned", |f, g| eng.and(f, g), same_answers);
+        both!("and, through the context", |f, g| crate::and(&f, &g), same_answers);
+        both!("& operator", |f, g| eng.and(&f, &g).map(|_| f & g), same_answers);
+        both!("and_in_place", |f, g| eng.and_in_place(f, &g), same_answers);
+        both!("and_in_place_loose", |f, g| eng.and_in_place_loose(f, &g), same_answers);
+        both!("and_restoring", |f, g| eng.and_restoring(f, g).map_err(|r| r.error), same_answers);
+        both!("and_marginalizing_where, nothing", |f, g| eng.and_marginalizing_where(f, g, |_| false), same_answers);
+        both!("and_marginalizing_where, even", |f, g| eng.and_marginalizing_where(f, g, |v| v.0 % 2 == 0), same_answers);
+        both!("and_model_count", |f, g| eng.and_model_count(f, g, |_| false), PartialEq::eq);
+        both!("and_model_count, every variable", |f, g| eng.and_model_count(f, g, |_| true), PartialEq::eq);
+        both!("and_exists", |f, g| eng.and_exists(f, g, &[VarId(1)]), same_answers);
+        both!("and_exists_with, product", |f, g| eng.and_exists_with(f, g, &[VarId(1)], Quantification::Product), same_answers);
+        both!("or", |f, g| eng.or(f, g), same_answers);
+        both!("| operator", |f, g| eng.or(f.clone(), g.clone()).map(|_| f | g), same_answers);
+        both!("xor", |f, g| eng.xor(f, g), same_answers);
+        both!("and_not", |f, g| eng.and_not(f, g), same_answers);
+        both!("add", |f, g| eng.add(f, g), same_answers);
+        both!("ite, then", |f, g| eng.ite(g.clone(), f, g), same_answers);
+        both!("ite, condition", |f, g| eng.ite(f, g.clone(), g), same_answers);
+        both!("or_many", |f, g| eng.or_many(vec![f, g]), same_answers);
+        both!("nor_many", |f, g| eng.nor_many(vec![f, g]), same_answers);
+        both!("equivalent", |f, g| eng.equivalent(&f, &g), PartialEq::eq);
+        both!("implies", |f, g| eng.implies(&f, &g), PartialEq::eq);
+        both!("restrict_to_care", |f, g| eng.restrict_to_care(f, &g).map(RestrictionOutcome::into_tdd).and_then(|r| eng.and(r, &g)), same_answers);
+        both!(
+            "substitute",
+            |f, g| match Arc::clone(f.vtree()).leaf_bottomup().map(|(_, v)| v).next() {
+                Some(v) => eng.substitute(f, &[(v, &g)]),
+                None => Ok(f),
+            },
+            same_answers
+        );
+        both!("pool_search", |f, g| { let (mut f, mut g) = (f, g); eng.pool_search(&mut [&mut f, &mut g], &PoolSearchConfig::default()).map(|_| (f, g)) }, pair);
+        for turn in [RotationKind::Left, RotationKind::Right] {
+            both!(
+                format!("rotate_pool_if {turn:?}"),
+                |f, g| {
+                    let mv = PoolMove { rotation: RotationMove { pivot: f.vtree().root(), kind: turn }, crossed: false };
+                    let (mut f, mut g) = (f, g);
+                    eng.rotate_pool_if(&mut [&mut f, &mut g], mv, usize::MAX, |_| true).map(|_| (f, g))
+                },
+                pair
+            );
+        }
+    }
+}
+
+/// Two formulas summed out alike ([`summed_formulas`]) on a counted home and
+/// on a projection of it, each with its coefficients as built and times 37,
+/// a diagram beside their regions, and two formulas over a union of leaf
+/// sets ([`union_formulas`]): every entry taking two diagrams or a list
+/// answers with one or both operands counted as on their expansions, and a
+/// counted diagram is equivalent to its expansion.
+///
+/// Over a union, `and_restoring` places both summed operands and conjoins
+/// the placed copies owned. Its route that moves an owned operand's levels
+/// takes only operands with no summed level, which hold no coefficient.
+#[test]
+fn every_binary_entry_on_counted_diagrams_answers_as_on_their_expansions() {
+    let eng = Engine::new();
+    let mut audit = Audit::default();
+    let mut cases: BTreeMap<&str, usize> = BTreeMap::new();
+    let run = hushed(|| {
+        for seed in 0..300u64 {
+            let (home, n, drawn) = summed_formulas(&eng, seed, true, 2);
+            for (on, ds) in drawn {
+                if !ds.iter().any(Tdd::has_pair_counts) {
+                    continue;
+                }
+                let k = usize::from(!ds[0].has_pair_counts());
+                let b = beside(&eng, &home, &ds[k], n, &mut Lcg::new(seed ^ 0x2b1d));
+                for scale in [1u32, 37] {
+                    let counted: Vec<Tdd> = ds
+                        .iter()
+                        .map(|d| {
+                            let mut c = d.clone();
+                            crate::reduce::tests::count_column::scale_pair_counts(&mut c, eng.limits(), scale).unwrap();
+                            c
+                        })
+                        .collect();
+                    let plain: Vec<Tdd> = counted
+                        .iter()
+                        .map(|c| {
+                            let mut p = c.clone();
+                            p.expand_pair_counts(eng.limits()).unwrap();
+                            p
+                        })
+                        .collect();
+                    *cases.entry(on).or_default() += 1;
+                    audit.case = format!("seed {seed} on the {on}, coefficients times {scale}");
+                    let (c, p) = (&counted, &plain);
+                    counted_binary_case(&mut audit, &eng, "both counted", [&c[0], &c[1]], [&p[0], &p[1]]);
+                    counted_binary_case(&mut audit, &eng, "one counted", [&c[k], &p[1 - k]], [&p[k], &p[1 - k]]);
+                    if let Some(b) = &b {
+                        counted_binary_case(&mut audit, &eng, "beside", [&c[k], b], [&p[k], b]);
+                    }
+                    for (c, p) in c.iter().zip(p).filter(|(c, _)| c.has_pair_counts()) {
+                        audit.check("equivalent to its expansion", || eng.equivalent(c, p), || eng.equivalent(p, p), PartialEq::eq);
+                        audit.check("implies its expansion", || eng.implies(c, p), || eng.implies(p, p), PartialEq::eq);
+                        audit.check("implied by its expansion", || eng.implies(p, c), || eng.implies(p, p), PartialEq::eq);
+                    }
+                }
+            }
+            let Some(ds) = union_formulas(&eng, seed) else { continue };
+            for scale in [1u32, 37] {
+                let counted = ds.clone().map(|mut c| {
+                    crate::reduce::tests::count_column::scale_pair_counts(&mut c, eng.limits(), scale).unwrap();
+                    c
+                });
+                let plain = counted.clone().map(|mut p| {
+                    p.expand_pair_counts(eng.limits()).unwrap();
+                    p
+                });
+                *cases.entry("union").or_default() += 1;
+                audit.case = format!("seed {seed} over a union of leaf sets, coefficients times {scale}");
+                counted_binary_case(&mut audit, &eng, "union", [&counted[0], &counted[1]], [&plain[0], &plain[1]]);
+            }
+        }
+    });
+    if let Err(e) = run {
+        panic!("{}: {e}", audit.case);
+    }
+    let report = audit.report();
+    eprintln!("{cases:?} cases\n{report}");
+    assert!(cases.values().all(|&k| k > 40) && cases.len() == 3, "{cases:?} cases");
+    assert!(!report.contains("DIFFER") && !report.contains("PANIC"), "{report}");
 }
