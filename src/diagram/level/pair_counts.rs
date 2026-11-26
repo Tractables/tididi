@@ -1046,8 +1046,9 @@ impl super::TddLevel {
 
     /// [`collect_pair_counts`](Self::collect_pair_counts), declined (`None`,
     /// the level left as it is) on a level without a column whose nodes that
-    /// repeat a pair, at least one, hold under nine tenths of its pairs: there the counted
-    /// readers cost more than the pairs collected save.
+    /// repeat a pair, at least one, hold under nine tenths of its pairs, or
+    /// whose collection would remove under a fifth of its pairs: there the
+    /// counted readers cost more than the pairs collected save.
     pub(crate) fn collect_dense_pair_counts(&mut self, lim: &Limits) -> Result<Option<usize>, OperationError> {
         self.collect_pair_counts_where(lim, true)
     }
@@ -1074,8 +1075,15 @@ impl super::TddLevel {
         if dense_only && !repeating.is_empty() && self.pairs.counts().is_none() && 10 * in_repeating < 9 * all {
             return Ok(None);
         }
+        // A level that would start its column is also declined where the
+        // collection removes under a fifth of its pairs. Its nodes are
+        // collected into `held` until that much is removed, then rewritten.
+        // A level that repeats no pair is recorded fused, not declined.
+        let mut to_remove = if dense_only && !repeating.is_empty() && self.pairs.counts().is_none() { all.div_ceil(5) } else { 0 };
+        let mut held: Vec<(crate::diagram::ChildPair, PairCount)> = Vec::new();
+        let mut held_ends: Vec<usize> = Vec::new();
         let mut buf: Vec<(crate::diagram::ChildPair, PairCount)> = Vec::new();
-        for &i in &repeating {
+        for (k, &i) in repeating.iter().enumerate() {
             let len = self.arena_range(self.node(i).kind()).expect("a node of two pairs is in the arena").len();
             buf.clear();
             lim.reserve_exact(&mut buf, len)?;
@@ -1084,7 +1092,25 @@ impl super::TddLevel {
             let column = self.pairs.stored_with_counts_mut().1.unwrap_or(&mut ones);
             collect_pairs(lim, &mut buf, &mut table, column)?;
             debug_assert!(!ones.has_wide(), "sums of coefficients 1 stay inline");
-            self.rewrite_counted_node(lim, i, &buf)?;
+            if to_remove == 0 {
+                self.rewrite_counted_node(lim, i, &buf)?;
+                continue;
+            }
+            lim.reserve(&mut held, buf.len())?;
+            held.extend_from_slice(&buf);
+            lim.try_push(&mut held_ends, held.len())?;
+            to_remove = to_remove.saturating_sub(len - buf.len());
+            if to_remove == 0 {
+                let mut start = 0;
+                for (&j, &end) in repeating[..=k].iter().zip(&held_ends) {
+                    self.rewrite_counted_node(lim, j, &held[start..end])?;
+                    start = end;
+                }
+                held = Vec::new();
+            }
+        }
+        if to_remove > 0 {
+            return Ok(None);
         }
         if !repeating.is_empty() {
             self.forget_held_pairs();
