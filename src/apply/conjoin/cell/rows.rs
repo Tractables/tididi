@@ -726,36 +726,49 @@ pub(crate) fn run_level_rows_marginal(
 ///
 /// Never streams: [`Route::SparseMarg`](crate::apply::conjoin::route::Route::SparseMarg)
 /// is chosen only for a level that is not a marginalization target.
+/// Given a `lane`, the pairs take f's coefficients ([`Counted`](super::coefs::Counted)).
 pub(crate) fn run_level_rows_marginal_sparse(
     eng: &Engine,
     rows: RowLoop<'_>,
     scratch: RowScratch<'_>,
-    level: &mut TddLevel,
+    (level, lane): (&mut TddLevel, Option<&mut Vec<crate::diagram::PairCount>>),
     product_list: &mut Vec<ProductEntry>,
 ) -> Result<(), OperationError> {
     let left = MarginalLookup::new(&rows.ctx.sides.left);
     let right = MarginalLookup::new(&rows.ctx.sides.right);
     let mut inline = 0;
-    run_level_rows::<false, _, _, _>(
-        eng,
-        rows,
-        scratch,
-        &left,
-        &right,
-        &mut Emit {
-            sink: ListSink {
-                emit: EmitSink {
-                    level,
-                    charged: usize::MAX,
-                    inline: &mut inline,
-                },
-                product_list,
-                base: rows.ctx.output_grid_base,
-                row: 0,
-            },
+    let sink = ListSink {
+        emit: EmitSink {
+            level,
+            charged: usize::MAX,
+            inline: &mut inline,
         },
-    )?;
+        product_list,
+        base: rows.ctx.output_grid_base,
+        row: 0,
+    };
+    let column = match lane {
+        Some(lane) => {
+            let lim = eng.limits();
+            let mut action = Emit { sink: super::coefs::Counted::new(lim, sink, rows.f_level, lane)? };
+            run_level_rows::<false, _, _, _>(eng, rows, scratch, &left, &right, &mut action)?;
+            Some(action.sink.finish(lim)?.1)
+        }
+        None => {
+            run_level_rows::<false, _, _, _>(eng, rows, scratch, &left, &right, &mut Emit { sink })?;
+            None
+        }
+    };
     level.leave_written_pairs(inline);
+    if let Some(column) = column {
+        #[cfg(test)]
+        super::super::tests::count_column::note_summed(0);
+        #[cfg(test)]
+        if column.has_wide() {
+            super::super::tests::count_column::note_summed(2);
+        }
+        super::coefs::put_column(level, column);
+    }
     Ok(())
 }
 

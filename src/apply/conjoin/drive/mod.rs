@@ -368,16 +368,18 @@ fn build_level(
         // A level over a child summed here keeps its route, and its
         // coefficients go into that child's values below; so does a level
         // the plain dense routes were chosen for, its coefficients put on
-        // after the build.
+        // after the build. The sparse-marginal route and the plain dense
+        // ones write f's as they build where they can.
         let summed_child = counted && child_marginal;
         let dense_counted = counted && !summed_child && matches!(route, Route::PlainDense | Route::Dense);
         #[cfg(test)]
         if dense_counted {
             crate::test_helpers::note_counted_dense();
         }
+        let emits = dense_counted || summed_child && route == Route::SparseMarg;
         let counting = match () {
             _ if !summed_child && !dense_counted => Counting::Off,
-            _ if dense_counted && emits_coefficients(eng, run, (&*f, &*g), shape) => Counting::Emit,
+            _ if emits && emits_coefficients(eng, run, (&*f, &*g), shape) => Counting::Emit,
             _ => Counting::After,
         };
         if counted {
@@ -413,7 +415,7 @@ fn build_level(
             // Claims no grid of its own: the parent that densifies its
             // product list prices that grid.
             Route::SparseMarg => {
-                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted: None, counting }, sweep)?;
+                emitted = build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted: None, counting }, sweep)?;
             }
             _ => {
                 // Priced before its grid is claimed: a level that cannot fit
@@ -443,11 +445,14 @@ fn build_level(
                 );
             }
         }
-        if summed_child {
-            fold_summed_child(eng, run, (&*f, &*g), shape, route)?;
-        } else if emitted {
+        if emitted {
             #[cfg(debug_assertions)]
             check_emitted_coefficients(eng, run, (&*f, &*g), shape)?;
+            collect_emitted(eng, run, f.vtree(), shape)?;
+        }
+        if summed_child {
+            fold_summed_child(eng, run, (&*f, &*g), shape, (route, emitted))?;
+        } else if emitted {
             eng.limits().try_push(&mut run.lists.whole, t)?;
             if run.levels[t.idx()].pair_counts_column().is_none() && eng.limits().memory_unbounded() {
                 close_in_sweep(run.levels, run.products, shape);
@@ -479,18 +484,21 @@ fn build_level(
 
 /// Take the operands' coefficients at level `shape.t`, whose child this
 /// conjunction summed, into that child's values: from the column the
-/// sparse route wrote, or from one written here after any other route.
+/// sparse route or the build (`emitted`) wrote, or from one written here
+/// after any other route.
 fn fold_summed_child(
     eng: &Engine,
     run: &mut ApplyRun,
     (f, g): (&Held<'_>, &Held<'_>),
     shape: LevelShape,
-    route: Route,
+    (route, emitted): (Route, bool),
 ) -> Result<(), OperationError> {
     use crate::diagram::ChildSide;
     use super::counted;
     let t = shape.t.idx();
-    if route != Route::Sparse {
+    if emitted {
+        eng.limits().try_push(&mut run.lists.whole, shape.t)?;
+    } else if route != Route::Sparse {
         multiply_built_level(eng, run, (f, g), shape)?;
     }
     let child = match run.levels[shape.left.idx()].is_marginal() {
@@ -500,24 +508,49 @@ fn fold_summed_child(
     counted::fold_into_values(eng, run.levels, t, child)
 }
 
-/// Whether level `shape.t`, of the plain dense routes and with no child
-/// summed here, takes f's coefficients as its pairs' ([`Counting::Emit`]):
-/// only f's level has a column, neither operand level repeats a pair and no
-/// child is a vtree leaf, so by Lemma 3 no two candidates of a node give one
-/// pair.
+/// Whether level `shape.t`, of the plain dense routes with no child summed
+/// here or of the sparse-marginal route over one, takes f's coefficients as
+/// its pairs' ([`Counting::Emit`]): only f's level has a column and neither
+/// operand level repeats a pair. A node then holds one pair per candidate,
+/// each with its f pair's coefficient; by Lemma 3 no two candidates give
+/// one pair unless a child is a vtree leaf, where [`collect_emitted`] sums
+/// them.
 fn emits_coefficients(eng: &Engine, run: &ApplyRun, (f, g): (&Held<'_>, &Held<'_>), shape: LevelShape) -> bool {
     use super::counted;
     let t = shape.t.idx();
     f.level(t).pair_counts_column().is_some()
         && g.level(t).pair_counts_column().is_none()
-        && !f.vtree().node(shape.left).is_leaf()
-        && !f.vtree().node(shape.right).is_leaf()
         && counted::whole_at(eng.limits(), run, (f, g), t) == (true, true)
 }
 
-/// The coefficients the sink wrote on level `shape.t` are those the pass
-/// puts on the level built without them, on levels of fewer than 4,096
-/// pairs.
+/// Collect the equal pairs of level `shape.t`, built with f's coefficients,
+/// where a child is a vtree leaf: two candidates of a node that reach one
+/// label give equal pairs. Elsewhere no node repeats a pair, which debug
+/// builds check.
+fn collect_emitted(eng: &Engine, run: &mut ApplyRun, vtree: &crate::vtree::Vtree, shape: LevelShape) -> Result<(), OperationError> {
+    let level = &mut run.levels[shape.t.idx()];
+    if super::counted::leaf_side(vtree, shape).is_none() {
+        #[cfg(debug_assertions)]
+        {
+            let mut copy = level.clone();
+            debug_assert_eq!(copy.collect_pair_counts(&crate::limits::Limits::new()).ok(), Some(0), "level {} built with f's coefficients repeats a pair", shape.t.idx());
+        }
+        return Ok(());
+    }
+    let _collected = level.collect_pair_counts(eng.limits())?;
+    #[cfg(test)]
+    if _collected > 0 {
+        super::tests::count_column::note_collected(0);
+        if level.pair_counts_column().is_some_and(|c| c.has_wide()) {
+            super::tests::count_column::note_collected(1);
+        }
+    }
+    Ok(())
+}
+
+/// The coefficients the sink wrote on level `shape.t`, equal pairs
+/// collected, are those the pass puts on the level built without them, on
+/// levels of fewer than 4,096 pairs.
 #[cfg(debug_assertions)]
 fn check_emitted_coefficients(
     eng: &Engine,
@@ -529,9 +562,15 @@ fn check_emitted_coefficients(
     if run.levels[t].pairs.len() >= 4096 {
         return Ok(());
     }
+    // By node, as multisets: the pass sorts a node it collects, which the
+    // collection after the build need not.
     let nodes = |level: &TddLevel| {
         let mut out = Vec::new();
-        level.for_each_counted_node(|_, pairs, cs| out.push(pairs.iter().copied().zip(cs.iter().copied()).collect::<Vec<_>>()));
+        level.for_each_counted_node(|_, pairs, cs| {
+            let mut node: Vec<_> = pairs.iter().copied().zip(cs.iter().copied()).collect();
+            node.sort_unstable();
+            out.push(node);
+        });
         out
     };
     let mut plain = run.levels[t].clone();
@@ -541,7 +580,9 @@ fn check_emitted_coefficients(
     multiply_built_level(eng, run, (f, g), shape)?;
     run.lists.whole.truncate(whole);
     let passed = std::mem::replace(&mut run.levels[t], built);
-    assert_eq!(nodes(&run.levels[t]), nodes(&passed), "level {t}: the sink's coefficients against the pass's");
+    let mut collected = run.levels[t].clone();
+    collected.collect_pair_counts(&crate::limits::Limits::new())?;
+    assert_eq!(nodes(&collected), nodes(&passed), "level {t}: the sink's coefficients against the pass's");
     Ok(())
 }
 

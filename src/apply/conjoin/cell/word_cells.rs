@@ -640,9 +640,7 @@ pub(crate) fn run_level_rows_words(
     })?;
     let column = sink.finish(lim)?.1;
     level.leave_written_pairs(inline);
-    if !column.is_trivial() || column.has_wide() {
-        *level.pairs.stored_counted_mut().1 = column;
-    }
+    super::coefs::put_column(level, column);
     Ok(())
 }
 
@@ -655,7 +653,7 @@ pub(crate) fn run_level_rows_marginal_sparse_words(
     scratch: RowScratch<'_>,
     words: &mut WordScratch,
     f_rows: Sides<usize>,
-    level: &mut TddLevel,
+    (level, lane): (&mut TddLevel, Option<&mut Vec<crate::diagram::PairCount>>),
     product_list: &mut Vec<ProductEntry>,
 ) -> Result<(), OperationError> {
     super::super::note_word_cells(super::super::WordNote::SparseMarginal);
@@ -674,8 +672,26 @@ pub(crate) fn run_level_rows_marginal_sparse_words(
         base: rows.ctx.output_grid_base,
         row: 0,
     };
-    rows_by_words::<false, _, _, _>(eng, (rows, scratch), (words, f_rows), (&left, &right), sink).map(drop)?;
+    let at = (rows, scratch);
+    let column = match lane {
+        Some(lane) => {
+            let lim = eng.limits();
+            let sink = super::coefs::Counted::new(lim, sink, rows.f_level, lane)?;
+            let sink = rows_by_words::<false, _, _, _>(eng, at, (words, f_rows), (&left, &right), sink)?;
+            Some(sink.finish(lim)?.1)
+        }
+        None => rows_by_words::<false, _, _, _>(eng, at, (words, f_rows), (&left, &right), sink).map(|_| None)?,
+    };
     level.leave_written_pairs(inline);
+    if let Some(column) = column {
+        #[cfg(test)]
+        super::super::tests::count_column::note_summed(0);
+        #[cfg(test)]
+        if column.has_wide() {
+            super::super::tests::count_column::note_summed(2);
+        }
+        super::coefs::put_column(level, column);
+    }
     Ok(())
 }
 

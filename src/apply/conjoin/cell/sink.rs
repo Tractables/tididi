@@ -591,7 +591,7 @@ pub(super) struct ListSink<'a> {
 impl ListSink<'_> {
     /// Record the cell at `grid_pos` if it got a node.
     #[inline(always)]
-    fn record(
+    pub(super) fn record(
         &mut self,
         eng: &Engine,
         node_idx: &[u32],

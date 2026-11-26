@@ -1,8 +1,11 @@
-//! The coefficients of a level built on the dense routes, written as its
-//! pairs are: at a level where only f's level has a column, both operand
-//! levels repeat no pair and no child is a vtree leaf or summed here, each
-//! product pair comes from one f pair and one g pair and no two candidates
-//! of a node give the same pair, so a pair's coefficient is its f pair's.
+//! The coefficients of a level built on the dense routes or the
+//! sparse-marginal one, written as its pairs are: at a level where only f's
+//! level has a column and both operand levels repeat no pair, each product
+//! pair comes from one f pair and one g pair, so a pair's coefficient is its
+//! f pair's. A side toward a child summed here holds the slot of the child's
+//! cell, one per candidate as a node would be. Two candidates of a node give
+//! the same pair only next to a vtree leaf, where the driver collects them
+//! after the build.
 
 use super::*;
 use super::super::liveness::PairTable;
@@ -13,12 +16,33 @@ use crate::limits::Limits;
 /// The sinks that build a level, which [`Counted`] writes coefficients into.
 pub(crate) trait LevelSink: PairSink {
     fn level(&mut self) -> &mut TddLevel;
+
+    /// [`Counted`] made the node of the cell at `grid_pos` itself, outside
+    /// the sink's `single` and `end`.
+    #[inline(always)]
+    fn made_node(&mut self, _eng: &Engine, _node_idx: &[u32], _grid_pos: usize) -> Result<(), OperationError> {
+        Ok(())
+    }
 }
 
 impl LevelSink for EmitSink<'_> {
     #[inline(always)]
     fn level(&mut self) -> &mut TddLevel {
         self.level
+    }
+}
+
+impl LevelSink for ListSink<'_> {
+    #[inline(always)]
+    fn level(&mut self) -> &mut TddLevel {
+        self.emit.level
+    }
+
+    #[inline(always)]
+    fn made_node(&mut self, eng: &Engine, node_idx: &[u32], grid_pos: usize) -> Result<(), OperationError> {
+        #[cfg(test)]
+        super::super::tests::count_column::note_summed(1);
+        self.record(eng, node_idx, grid_pos)
     }
 }
 
@@ -321,7 +345,7 @@ impl<'f, S: LevelSink> Counted<'f, S> {
         let node = level.ranged_one(eng.limits(), start)?;
         node_idx[grid_pos] = level.nodes.stored().len() as u32;
         level.nodes.stored_mut().push(node);
-        Ok(())
+        self.sink.made_node(eng, node_idx, grid_pos)
     }
 }
 
@@ -388,12 +412,6 @@ impl<'f, S: LevelSink> PairSink for Counted<'f, S> {
     #[inline(always)]
     fn end(&mut self, eng: &Engine, node_idx: &mut [u32], grid_pos: usize, start: usize) -> Result<(), OperationError> {
         let level = self.sink.level();
-        #[cfg(debug_assertions)]
-        {
-            let mut pairs = level.pairs.stored_mut()[start..].to_vec();
-            pairs.sort_unstable();
-            debug_assert!(pairs.windows(2).all(|w| w[0] != w[1]), "a pair repeats in a node at grid position {grid_pos}");
-        }
         // Safety: the slot at `start` is written.
         if level.pair_tail_len(start) == 1 && unsafe { *self.lane.at(start) } > 1 {
             return self.lone(eng, node_idx, grid_pos, start);
@@ -502,8 +520,14 @@ pub(crate) fn run_counted_rows(
         }
     };
     level.leave_written_pairs(inline);
+    put_column(level, column);
+    Ok(())
+}
+
+/// Give `level` the column its counted build wrote, where it holds a
+/// coefficient above 1.
+pub(crate) fn put_column(level: &mut TddLevel, column: CountColumn) {
     if !column.is_trivial() || column.has_wide() {
         *level.pairs.stored_counted_mut().1 = column;
     }
-    Ok(())
 }

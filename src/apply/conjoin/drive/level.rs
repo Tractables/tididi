@@ -32,7 +32,8 @@ pub(super) enum Counting {
     /// The driver puts them on after the build ([`super::super::counted::multiply_level`]).
     After,
     /// They are f's, and the build writes them where its kernel can
-    /// ([`run_counted_rows`]); where it cannot, as [`Counting::After`].
+    /// ([`run_counted_rows`], the sparse-marginal rows); where it cannot,
+    /// as [`Counting::After`].
     Emit,
 }
 
@@ -637,7 +638,7 @@ fn finish_sparse_marginal_level(
     shape: LevelShape,
     rows: RowLoop<'_>,
     output_grid_base: GridBase,
-    level: &mut TddLevel,
+    (level, lane): (&mut TddLevel, Option<&mut Vec<crate::diagram::PairCount>>),
     scratch: SparseMargScratch<'_>,
     passthrough: Sides<bool>,
 ) -> Result<(), OperationError> {
@@ -661,10 +662,10 @@ fn finish_sparse_marginal_level(
             scratch,
             words,
             f_rows,
-            level,
+            (level, lane),
             product_list,
         )?,
-        None => run_level_rows_marginal_sparse(eng, rows, scratch, level, product_list)?,
+        None => run_level_rows_marginal_sparse(eng, rows, scratch, (level, lane), product_list)?,
     }
     products.arena.free(output_grid_base, gw.here);
     products.finish_sparse(level, t.idx());
@@ -1212,7 +1213,7 @@ pub(super) fn build_level_dense(
                 shape,
                 rows,
                 output_grid_base,
-                level,
+                (level, (counting == Counting::Emit).then_some(&mut *run.coef_lane)),
                 SparseMargScratch {
                     f_pairs: run.f_pairs_scratch,
                     g_pairs: run.g_pairs_scratch,
@@ -1221,7 +1222,7 @@ pub(super) fn build_level_dense(
                 },
                 passthrough,
             )
-            .map(|()| false);
+            .map(|()| counting == Counting::Emit);
         }
 
         // A level of the plain or streaming routes reads its cells by g-pair

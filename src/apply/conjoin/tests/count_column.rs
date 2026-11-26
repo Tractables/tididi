@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use num_bigint::BigUint;
 use crate::diagram::{ChildDecoder, EncodedChildRef, Tdd, ValueRef, ZERO};
 use crate::reduce::ReductionPlan;
-use crate::test_helpers::{compile_clauses_on, summing, vtree_shapes, Lcg};
+use crate::test_helpers::{compile_clauses_on, on_one, summing, vtree_shapes, Lcg};
 use crate::vtree::VtreeIdx;
 use crate::Engine;
 
@@ -115,6 +115,28 @@ pub(in crate::apply::conjoin) fn note_wide(kind: usize) {
 /// Count a level whose coefficients went into a summed child's values.
 pub(in crate::apply::conjoin) fn note_folded() {
     FOLDED.with(|n| n.set(n.get() + 1));
+}
+
+thread_local! {
+    static SUMMED: [std::cell::Cell<usize>; 3] = const { [const { std::cell::Cell::new(0) }; 3] };
+}
+
+thread_local! {
+    static COLLECTED: [std::cell::Cell<usize>; 2] = const { [const { std::cell::Cell::new(0) }; 2] };
+}
+
+/// Count a level built with f's coefficients next to a vtree leaf whose
+/// equal pairs were collected after the build: 0 any, 1 one left with a
+/// wide word.
+pub(in crate::apply::conjoin) fn note_collected(kind: usize) {
+    COLLECTED.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+/// Count a step of a sparse-marginal level built with f's coefficients: 0
+/// the level, 1 a node of one pair above 1 made there, 2 a level with a
+/// wide word.
+pub(in crate::apply::conjoin) fn note_summed(kind: usize) {
+    SUMMED.with(|m| m[kind].set(m[kind].get() + 1));
 }
 
 fn engine(column: bool) -> Engine {
@@ -591,4 +613,276 @@ fn conjunctions_of_projections_with_regions_read_coefficients() {
     }
     eprintln!("coefficients on projections: {counted} operand pairs, {read} products, {regions} pairs with regions");
     assert!(counted > 10 && read > 10 && regions > 20, "{counted} operand pairs with coefficients, {read} products with some, {regions} pairs with regions");
+}
+
+/// Summing conjunctions of the operands of
+/// [`summing_conjunctions_read_coefficients`] with f's coefficients scaled,
+/// on the three routings of [`sparse_route_multiplies_coefficients`] and on
+/// the sparse routes with a sparsity factor that no subtree reaches, so
+/// that levels over a summed child take f's coefficients as they are built.
+/// At factor 1 the sparse routes leave nearly every target of these
+/// operands, on their projections' union, to the pass after the sweep
+/// (`collapse_target_subtrees`); the last routing is the one that builds
+/// such levels by the sparse-marginal route. Times 3 the count is that of f's expansion, and past 2^31 and 2^64 it is
+/// the count times a power of the factor read off a factor of 2. Nodes of
+/// one pair above 1 and wide words are made on such levels.
+#[test]
+fn summed_children_take_coefficients_as_built() {
+    use crate::apply::conjoin::sparse::tests::ForcedThresholds;
+    use crate::apply::conjoin::sparse::SparseThresholds;
+    const SPARSE: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1, ..SparseThresholds::PRODUCTION };
+    const SPARSE_UNFOLDED: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1 << 40, ..SparseThresholds::PRODUCTION };
+    let mut done = (0, 0, 0);
+    for mode in 0..4 {
+        let _sparse = match mode {
+            1 => Some(ForcedThresholds::install(SPARSE)),
+            3 => Some(ForcedThresholds::install(SPARSE_UNFOLDED)),
+            _ => None,
+        };
+        match mode {
+            2 => super::word_cells_set(true, || scaled_summing_conjunctions(&mut done)),
+            _ => scaled_summing_conjunctions(&mut done),
+        }
+    }
+    let summed = SUMMED.with(|m| m.each_ref().map(std::cell::Cell::get));
+    eprintln!("summed children: {} wide products, {} refused, {} skipped, steps {summed:?}", done.0, done.1, done.2);
+    assert!(summed.iter().all(|&n| n > 0), "a step of the counted sparse-marginal build never ran: {summed:?}");
+    assert!(done.1 < done.0, "every wide product refused: {done:?}");
+}
+
+/// One routing of [`summed_children_take_coefficients_as_built`]; adds to
+/// `done` the number of products with a factor past 2^31, of those
+/// refused, as a conjunction that writes a level's coefficients as copies
+/// refuses a wide one, and of operands skipped.
+fn scaled_summing_conjunctions(done: &mut (usize, usize, usize)) {
+    use crate::limits::OperationError;
+    use crate::reduce::tests::count_column::scale_pair_counts;
+    let mut rng = Lcg::new(0x5eed_5c3d);
+    let eng = engine(true);
+    for round in 0..40 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        for (name, vtree) in vtree_shapes(n) {
+            let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                let mut f = compile_clauses_on(&eng, &vtree, c);
+                eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                f
+            };
+            let (f, g) = on_one(&eng, summed(&fc, &f_sum), summed(&gc, &g_sum));
+            let vtree = std::sync::Arc::clone(f.vtree());
+            if !f.has_pair_counts() {
+                continue;
+            }
+            let internal: Vec<VtreeIdx> = vtree.internal_bottomup_slice().to_vec();
+            let targets: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(3) == 0).collect();
+            let scaled = |k: u128| {
+                let mut h = f.clone();
+                scale_pair_counts(&mut h, eng.limits(), k).unwrap();
+                assert_eq!(h.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "round {round} {name}: scaling repeated a pair");
+                h
+            };
+            let count = |f: &Tdd| eng.and_marginalizing_where(f, &g, summing(&vtree, &targets)).map(|h| eng.model_count(&h).unwrap());
+            let ctx = |k: u128| format!("round {round} {name}, factor {k}");
+            let one = count(&f).unwrap_or_else(|e| panic!("{}: {e:?}", ctx(1)));
+            // As in `wide_products`: a product of scaled operands can leave a
+            // pair-fusion group unfused, which a debug check rejects; such
+            // operands are skipped.
+            let Ok(two) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let three = scaled(3);
+                let mut plain = three.clone();
+                plain.expand_pair_counts(eng.limits()).unwrap();
+                assert_eq!(count(&three).unwrap(), count(&plain).unwrap(), "{}: against f's expansion", ctx(3));
+                count(&scaled(2)).unwrap_or_else(|e| panic!("{}: {e:?}", ctx(2)))
+            })) else {
+                done.2 += 1;
+                continue;
+            };
+            let power = match one == BigUint::ZERO {
+                true => 0,
+                false => {
+                    let r = &two / &one;
+                    assert!(&r * &one == two && r.count_ones() == 1, "{}: {two} from {one}", ctx(2));
+                    r.trailing_zeros().unwrap() as u32
+                }
+            };
+            for k in [(1u128 << 31) + 11, (1 << 64) + 13] {
+                done.0 += 1;
+                let Ok(got) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(&scaled(k)))) else {
+                    done.2 += 1;
+                    continue;
+                };
+                match got {
+                    Ok(got) => assert_eq!(got, &one * BigUint::from(k).pow(power), "{}", ctx(k)),
+                    Err(OperationError::OverBudget) => done.1 += 1,
+                    Err(e) => panic!("{}: {e:?}", ctx(k)),
+                }
+            }
+        }
+    }
+}
+
+/// Write each pair `(S, One)` of level `t` of `f`, whose child on `side` is
+/// a vtree leaf, as `(S, Pos)` and `(S, One)`, both with its coefficient;
+/// returns whether a pair was written.
+fn split_one_pairs(eng: &Engine, f: &mut Tdd, t: VtreeIdx, side: crate::diagram::ChildSide) -> bool {
+    use crate::diagram::{ChildPair, CountColumn, TddLevel, ONE_LEAF_IDX, POS_LEAF_IDX};
+    let old = &f.levels[t.idx()];
+    let one: EncodedChildRef = ONE_LEAF_IDX.into();
+    let hit = (0..old.nodes().len()).any(|i| old.counted_pairs_of_idx(i).any(|(p, _)| side.pick(p.left, p.right) == one));
+    if !hit {
+        return false;
+    }
+    let lim = eng.limits();
+    let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
+        for (p, c) in old.counted_pairs_of_idx(i) {
+            let c = column.import(lim, c, old.pair_counts_column().unwrap_or(CountColumn::none()))?;
+            if side.pick(p.left, p.right) == one {
+                buf.push((side.pick(ChildPair::new(POS_LEAF_IDX, p.right), ChildPair::new(p.left, POS_LEAF_IDX)), c));
+            }
+            buf.push((p, c));
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.rewrite_level(t, |level| *level = fresh);
+    true
+}
+
+/// Operands as in [`sparse_route_multiplies_coefficients`] whose levels next
+/// to a vtree leaf hold `(S, Pos)` beside each `(S, One)`, in f where it can
+/// have coefficients and in g where it has none, so that two candidates of a
+/// product node give one pair: with f's coefficients times 1, 3 and past
+/// 2^31, the product's count and shape are those of f's expansion, or the
+/// count a power of the factor read off a factor of 2. Equal pairs are
+/// collected after builds that wrote f's coefficients, and sums past 2^31
+/// go to the wide lane.
+#[test]
+fn leaf_levels_collect_pairs_built_with_coefficients() {
+    use crate::diagram::ChildSide;
+    use crate::reduce::tests::count_column::scale_pair_counts;
+    let mut rng = Lcg::new(0x1eaf_c0de);
+    let eng = engine(true);
+    let before = COLLECTED.with(|m| (m[0].get(), m[1].get()));
+    let (mut built, mut skipped) = (0, 0);
+    for round in 0..60 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        for (name, vtree) in vtree_shapes(n) {
+            let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                let mut f = compile_clauses_on(&eng, &vtree, c);
+                eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                f
+            };
+            let (mut f, mut g) = on_one(&eng, summed(&fc, &f_sum), summed(&gc, &g_sum));
+            let vtree = std::sync::Arc::clone(f.vtree());
+            let mut split = false;
+            let count_levels = f.count_levels(eng.limits()).unwrap();
+            for &t in vtree.internal_bottomup_slice() {
+                let (l, r) = vtree.children(t);
+                let side = match (vtree.node(l).is_leaf(), vtree.node(r).is_leaf()) {
+                    (true, false) if !vtree.node(l).is_region() => ChildSide::Left,
+                    (false, true) if !vtree.node(r).is_region() => ChildSide::Right,
+                    _ => continue,
+                };
+                let counted = |d: &Tdd| d.levels[t.idx()].pair_counts_column().is_some();
+                if f.levels[t.idx()].is_marginal() || g.levels[t.idx()].is_marginal() || !count_levels.contains(&t) || counted(&g) {
+                    continue;
+                }
+                // A `(S, Pos)` that g holds already meets f's split pairs.
+                let pos: EncodedChildRef = crate::diagram::POS_LEAF_IDX.into();
+                let g_pos = (0..g.levels[t.idx()].nodes().len()).any(|i| g.levels[t.idx()].counted_pairs_of_idx(i).any(|(p, _)| side.pick(p.left, p.right) == pos));
+                if split_one_pairs(&eng, &mut f, t, side) && (split_one_pairs(&eng, &mut g, t, side) || g_pos) {
+                    split = true;
+                }
+            }
+            if !split {
+                continue;
+            }
+            let ctx = |k: u128| format!("round {round} {name}, factor {k}");
+            let product = |k: u128| -> Option<(Result<Tdd, crate::limits::OperationError>, Option<Tdd>, bool)> {
+                let (mut h, mut j) = (f.clone(), g.clone());
+                scale_pair_counts(&mut h, eng.limits(), k).unwrap();
+                for o in [&mut h, &mut j] {
+                    if o.collect_unrecorded_pair_counts(&eng).unwrap() != 0 {
+                        return None;
+                    }
+                }
+                // f written with copies is refused where it leaves a summed
+                // level a parent's pairs cannot name; such operands are skipped.
+                let plain = match k < 1 << 31 {
+                    true => Some(eng.and(&*Tdd::uncounted(eng.limits(), std::borrow::Cow::Borrowed(&h)).unwrap(), &j).ok()?),
+                    false => None,
+                };
+                Some((eng.and(&h, &j), plain, conjunction_expands(&h, &j)))
+            };
+            // As in `wide_products`: such operands can leave a pair-fusion
+            // group unfused, which a debug check rejects; they are skipped.
+            let Ok(Some(small)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                [1, 2, 3].into_iter().map(product).collect::<Option<Vec<_>>>()
+            })) else {
+                skipped += 1;
+                continue;
+            };
+            let mut counts = Vec::new();
+            for (k, (got, plain, _)) in [1, 2, 3].into_iter().zip(small) {
+                let got = got.unwrap_or_else(|e| panic!("{}: {e:?}", ctx(k)));
+                let plain = plain.expect("a small factor expands");
+                assert_eq!(got.model_count().unwrap(), plain.model_count().unwrap(), "{}: the product's count", ctx(k));
+                assert!(Shape::of(&got) == Shape::of(&plain), "{}: the products differ as multisets", ctx(k));
+                counts.push(got.model_count().unwrap());
+            }
+            built += 1;
+            let power = match counts[0] == BigUint::ZERO {
+                true => 0,
+                false => (&counts[1] / &counts[0]).trailing_zeros().unwrap() as u32,
+            };
+            let k = (1u128 << 31) + 11;
+            let Ok(Some((got, _, expands))) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| product(k))) else {
+                skipped += 1;
+                continue;
+            };
+            match got {
+                Ok(got) => assert_eq!(got.model_count().unwrap(), &counts[0] * BigUint::from(k).pow(power), "{}", ctx(k)),
+                Err(crate::limits::OperationError::OverBudget) if expands => {}
+                Err(e) => panic!("{}: {e:?}", ctx(k)),
+            }
+        }
+    }
+    let after = COLLECTED.with(|m| (m[0].get(), m[1].get()));
+    eprintln!("leaf levels: {built} operand pairs, {skipped} skipped, {} levels collected, {} with wide sums", after.0 - before.0, after.1 - before.1);
+    assert!(built > 0 && after.0 > before.0 && after.1 > before.1, "{built} operand pairs; collected {before:?} to {after:?}");
 }
