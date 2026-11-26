@@ -1,0 +1,594 @@
+//! Conjunctions of summed diagrams with the count column on and off.
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use num_bigint::BigUint;
+use crate::diagram::{ChildDecoder, EncodedChildRef, Tdd, ValueRef, ZERO};
+use crate::reduce::ReductionPlan;
+use crate::test_helpers::{compile_clauses_on, summing, vtree_shapes, Lcg};
+use crate::vtree::VtreeIdx;
+use crate::Engine;
+
+/// A child reference by what it denotes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+enum Side {
+    Zero,
+    Leaf(u32),
+    Value(BigUint),
+    Node(u64),
+}
+
+/// A hash of the diagram under the output, each node a sorted multiset of
+/// pairs with coefficients written as copies: equal for two diagrams that
+/// differ only in node order and in how they hold repeated pairs.
+#[derive(Default)]
+struct Shape {
+    memo: HashMap<(VtreeIdx, u32), u64>,
+}
+
+impl Shape {
+    fn side(&mut self, f: &Tdd, child: VtreeIdx, raw: EncodedChildRef) -> Side {
+        if raw == ZERO.into() {
+            return Side::Zero;
+        }
+        let level = &f.levels[child.idx()];
+        if level.is_marginal() {
+            return Side::Value(match ChildDecoder::marginal().value(raw) {
+                ValueRef::Inline(count) => BigUint::from(count),
+                ValueRef::Slot(slot) => BigUint::from(level.marginal_counts().expect("a count level")[slot as usize]),
+            });
+        }
+        if f.vtree.node(child).is_leaf() {
+            return Side::Leaf(raw.raw());
+        }
+        Side::Node(self.node(f, child, ChildDecoder::structural().node(raw).0))
+    }
+
+    fn node(&mut self, f: &Tdd, t: VtreeIdx, i: u32) -> u64 {
+        if let Some(&id) = self.memo.get(&(t, i)) {
+            return id;
+        }
+        let (left, right) = f.vtree.children(t);
+        let pairs: Vec<_> = f.levels[t.idx()].counted_pairs_of_idx(i as usize).collect();
+        let mut content = Vec::new();
+        for (p, c) in pairs {
+            let side = (self.side(f, left, p.left), self.side(f, right, p.right));
+            content.extend(std::iter::repeat_n(side, c as usize));
+        }
+        content.sort();
+        let mut h = std::hash::DefaultHasher::new();
+        (t, content).hash(&mut h);
+        let id = h.finish();
+        self.memo.insert((t, i), id);
+        id
+    }
+
+    fn of(f: &Tdd) -> Option<u64> {
+        let t = f.output.vtree;
+        if f.is_zero() || f.vtree.node(t).is_leaf() || f.levels[t.idx()].is_marginal() {
+            return None;
+        }
+        Some(Shape::default().node(f, t, f.output.local.0))
+    }
+}
+
+thread_local! {
+    static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static MULTIPLIED: [std::cell::Cell<usize>; 9] = const { [const { std::cell::Cell::new(0) }; 9] };
+}
+
+/// Count a step of `multiply_level`: 0 an operand side read without a
+/// table, 1 one of a whole level indexed, 2 one that may repeat a pair
+/// indexed, 3 a level next to a vtree leaf, 4 a node rewritten; a product
+/// node of 5 two cold operand nodes, 6 one hot and one cold, 7 two hot;
+/// 8 an f level read at the f pairs a walk of its nodes named.
+pub(in crate::apply::conjoin) fn note_multiplied(kind: usize) {
+    MULTIPLIED.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+thread_local! {
+    static DENSE: [std::cell::Cell<usize>; 8] = const { [const { std::cell::Cell::new(0) }; 8] };
+}
+
+/// Count a level with an operand's coefficients built on a dense route, by
+/// its kernel: 0 by pairs, 1 by words, 2 one-pair rows, 3 complete lookups,
+/// 4 grid lookups; 5 one whose coefficients the build wrote; rows of one
+/// written through a cursor, 6 on two one-pair columns, 7 on lone columns.
+pub(in crate::apply::conjoin) fn note_dense_counted(kind: usize) {
+    DENSE.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+thread_local! {
+    static WIDE_STEPS: [std::cell::Cell<usize>; 3] = const { [const { std::cell::Cell::new(0) }; 3] };
+}
+
+/// Count a step that reads wide words: 0 an operand level indexed with its
+/// lane, 1 a product node made with the lane, 2 a wide f coefficient the
+/// cell sink wrote.
+pub(in crate::apply::conjoin) fn note_wide(kind: usize) {
+    WIDE_STEPS.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+/// Count a level whose coefficients went into a summed child's values.
+pub(in crate::apply::conjoin) fn note_folded() {
+    FOLDED.with(|n| n.set(n.get() + 1));
+}
+
+fn engine(column: bool) -> Engine {
+    crate::vtree::tests::counted_home::force_counted(column);
+    Engine::new()
+}
+
+/// Clauses over `vars`, of two or three literals each.
+fn clauses(rng: &mut Lcg, vars: &[u32], k: usize) -> Vec<Vec<i32>> {
+    (0..k)
+        .map(|_| {
+            let width = 2 + rng.below(2) as usize;
+            (0..width)
+                .map(|_| {
+                    let v = vars[rng.below(vars.len() as u64) as usize] as i32;
+                    if rng.below(2) == 0 { v } else { -v }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `f` over its own variables and the shared ones, `g` over its own and the
+/// shared ones, each with some of its own summed out; conjoined with the
+/// column on and off, borrowed and owned, on the routes the thresholds
+/// choose, on the sparse route where it can be taken and with the cells read
+/// by words where they can be. The counts agree, before and after a
+/// reduction, and the switch-on product, counts written as copies, is the
+/// switch-off product.
+#[test]
+fn sparse_route_multiplies_coefficients() {
+    use crate::apply::conjoin::sparse::tests::ForcedThresholds;
+    use crate::apply::conjoin::sparse::SparseThresholds;
+    const SPARSE: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1, ..SparseThresholds::PRODUCTION };
+    for mode in 0..3 {
+        let _sparse = (mode == 1).then(|| ForcedThresholds::install(SPARSE));
+        match mode {
+            2 => super::word_cells_set(true, conjoin_summed_operands),
+            _ => conjoin_summed_operands(),
+        }
+    }
+    let steps = MULTIPLIED.with(|m| m.each_ref().map(std::cell::Cell::get));
+    let dense = DENSE.with(|m| m.each_ref().map(std::cell::Cell::get));
+    eprintln!("coefficients: steps {steps:?}, dense kernels {dense:?}");
+    assert!(steps.iter().all(|&n| n > 0), "a step of the multiplication never ran: {steps:?}");
+    assert!(dense[..6].iter().chain(&dense[7..]).all(|&n| n > 0), "a dense kernel never built a counted level: {dense:?}");
+}
+
+/// A dense random function over 10 variables, some summed out, against two
+/// models over the others, every level on a dense route, with the column on and off: the
+/// counts and products agree, and rows of coefficient 1 on levels of two
+/// one-pair columns go through the loop of their own.
+#[test]
+fn two_one_pair_columns_write_coefficients() {
+    use crate::limits::{LimitConfig, SparseRoute};
+    use crate::vtree::VarId;
+    let mut rng = Lcg::new(0x0202_c0de);
+    let vars: Vec<VarId> = (1..=10).map(VarId).collect();
+    let before = DENSE.with(|m| m[6].get());
+    for (round, (name, vtree)) in (0..8).flat_map(|r| vtree_shapes(10).into_iter().map(move |v| (r, v))) {
+        let name = format!("round {round} {name}");
+        let models: Vec<u64> = (0..1u64 << 10).filter(|_| rng.below(2) == 0).collect();
+        let sum: Vec<u32> = (1..=10).filter(|_| rng.below(3) == 0).collect();
+        let g_vars: Vec<VarId> = vars.iter().copied().filter(|v| !sum.contains(&v.0)).collect();
+        let two = [rng.below(1 << g_vars.len()), rng.below(1 << g_vars.len())];
+        let mut out = Vec::new();
+        for column in [false, true] {
+            let eng = engine(column);
+            let _dense = eng.limits().scope(LimitConfig::none().with_sparse_route(SparseRoute { sparsity: 64, min_grid: usize::MAX }));
+            let mut f = Tdd::from_models(&vtree, &vars, &models).unwrap();
+            eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+            eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+            let g = Tdd::from_models(&vtree, &g_vars, &two).unwrap();
+            let h = eng.and(&f, &g).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            out.push((h.model_count().unwrap(), Shape::of(&h)));
+        }
+        assert_eq!(out[0].0, out[1].0, "{name}: model counts of the product");
+        assert!(out[0].1 == out[1].1, "{name}: the products differ as multisets");
+    }
+    let rows = DENSE.with(|m| m[6].get()) - before;
+    assert!(rows > 0, "no counted level of two one-pair columns wrote rows through its loop");
+}
+
+fn conjoin_summed_operands() {
+    let mut rng = Lcg::new(0x5eed_c0de);
+    let (mut counted, mut multiplied) = (0, 0);
+    for round in 0..40 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        for (name, vtree) in vtree_shapes(n) {
+            let mut out: BTreeMap<bool, Vec<(BigUint, BigUint, Option<_>)>> = BTreeMap::new();
+            for column in [false, true] {
+                let eng = engine(column);
+                let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                    let mut f = compile_clauses_on(&eng, &vtree, c);
+                    eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                    eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                    f
+                };
+                let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
+                if column && (f.has_pair_counts() || g.has_pair_counts()) {
+                    counted += 1;
+                }
+                // f with its coefficients written as copies: a level
+                // without a record of no repeated pair, indexed whole.
+                let copies = Tdd::uncounted(eng.limits(), std::borrow::Cow::Borrowed(&f)).unwrap().into_owned();
+                for (owned, f) in [(false, &f), (true, &f), (false, &copies)] {
+                    let mut h = match owned {
+                        true => eng.and(f.clone(), g.clone()),
+                        false => eng.and(f, &g),
+                    }
+                    .unwrap_or_else(|e| panic!("round {round} {name}: {e:?}"));
+                    if column && h.has_pair_counts() {
+                        multiplied += 1;
+                    }
+                    let count = h.model_count().unwrap();
+                    let shape = Shape::of(&h);
+                    eng.reduce_plain(&mut h, ReductionPlan::default()).unwrap();
+                    out.entry(column).or_default().push((count, h.model_count().unwrap(), shape));
+                }
+            }
+            let (off, on) = (&out[&false], &out[&true]);
+            for (a, b) in off.iter().zip(on) {
+                assert_eq!(a.0, b.0, "round {round} {name}: model counts of the product");
+                assert_eq!(a.1, b.1, "round {round} {name}: model counts after the reduction");
+                assert!(a.2 == b.2, "round {round} {name}: the products differ as multisets");
+            }
+        }
+    }
+    eprintln!("coefficients: {counted} operand pairs, {multiplied} products");
+    assert!(counted > 0 && multiplied > 0, "{counted} operand pairs with coefficients, {multiplied} products");
+}
+
+/// Operands as in [`sparse_route_multiplies_coefficients`], every count-level
+/// coefficient multiplied by `k`, conjoined on the same three routings:
+/// scaling multiplies the product's count by a power of `k` read off
+/// `k = 2`, and factors past 2^31 and 2^64, whose coefficients the wide
+/// lane holds, must give exactly that count, before and after a reduction.
+/// The dense kernels, the cell sink and each step of the multiplication
+/// run with wide words.
+#[test]
+fn wide_coefficients_through_every_route() {
+    use crate::apply::conjoin::sparse::tests::ForcedThresholds;
+    use crate::apply::conjoin::sparse::SparseThresholds;
+    const SPARSE: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1, ..SparseThresholds::PRODUCTION };
+    let mut wide = ([0; 9], [0; 6], 0, 0, 0);
+    for mode in 0..3 {
+        let _sparse = (mode == 1).then(|| ForcedThresholds::install(SPARSE));
+        match mode {
+            2 => super::word_cells_set(true, || wide_products(&mut wide)),
+            _ => wide_products(&mut wide),
+        }
+    }
+    let lane = WIDE_STEPS.with(|m| m.each_ref().map(std::cell::Cell::get));
+    let (steps, dense, products, skipped, refused) = wide;
+    eprintln!("wide coefficients: {products} products, {refused} refused, {skipped} operand pairs skipped, steps {steps:?}, dense kernels {dense:?}, lane {lane:?}");
+    assert!([1, 2, 3, 6, 7, 8].iter().all(|&k| steps[k] > 0), "a step of the multiplication never ran with wide words: {steps:?}");
+    assert!(dense.iter().all(|&n| n > 0), "a dense kernel never built a level with wide words: {dense:?}");
+    assert!(lane.iter().all(|&n| n > 0), "a lane path never ran: {lane:?}");
+}
+
+/// Whether `f ∧ g` writes as copies some coefficient of either operand
+/// ([`counted::expand_unread`]), and so refuses a wide one as over budget.
+/// It is asked of the operands as conjoined: scaling gives a column to a
+/// count level whose coefficients were all 1, and such a level can be
+/// unread, as where the other operand sums out a vtree leaf child of it.
+pub(crate) fn conjunction_expands(f: &Tdd, g: &Tdd) -> bool {
+    use crate::apply::conjoin::counted;
+    use crate::apply::conjoin::setup::VtreeMask;
+    let unread = |f: &Tdd, g: &Tdd| {
+        f.vtree().internal_bottomup_slice().iter().any(|&t| f.level(t).pair_counts_column().is_some() && counted::unread_at(f, g, VtreeMask::new(None), t).is_some())
+    };
+    unread(f, g) || unread(g, f)
+}
+
+/// One routing of [`wide_coefficients_through_every_route`]; adds to `wide`
+/// the multiplication steps and dense kernels counted while a factor past
+/// 2^31 was conjoined, the number of such products, of operand pairs
+/// skipped and of products refused: a conjunction refuses wide coefficients
+/// it does not read ([`conjunction_expands`]), and so does a reduction past
+/// 2^64.
+fn wide_products(wide: &mut ([usize; 9], [usize; 6], usize, usize, usize)) {
+    use crate::limits::OperationError;
+    use crate::reduce::tests::count_column::scale_pair_counts;
+    let mut rng = Lcg::new(0x5eed_317e);
+    let eng = engine(true);
+    let counters = || (MULTIPLIED.with(|m| m.each_ref().map(std::cell::Cell::get)), DENSE.with(|m| m.each_ref().map(std::cell::Cell::get)));
+    for round in 0..40 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        for (name, vtree) in vtree_shapes(n) {
+            let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                let mut f = compile_clauses_on(&eng, &vtree, c);
+                eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                f
+            };
+            let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
+            if !f.has_pair_counts() && !g.has_pair_counts() {
+                continue;
+            }
+            // The product's count and its count after a reduction, `None`
+            // where refused for a wide coefficient.
+            let product = |k: u128| -> (Option<BigUint>, Option<BigUint>) {
+                let (mut h, mut j) = (f.clone(), g.clone());
+                for o in [&mut h, &mut j] {
+                    scale_pair_counts(o, eng.limits(), k).unwrap();
+                    // Scaling drops the record of no repeated pair, without
+                    // which no level is indexed as whole; every other round
+                    // restores it, so both kinds of level are indexed.
+                    if round % 2 == 0 {
+                        assert_eq!(o.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "round {round} {name}: scaling repeated a pair");
+                    }
+                }
+                let mut p = match eng.and(&h, &j) {
+                    Ok(p) => p,
+                    Err(OperationError::OverBudget) if k >= 1 << 31 && conjunction_expands(&h, &j) => return (None, None),
+                    Err(e) => panic!("round {round} {name}, factor {k}: {e:?}"),
+                };
+                let count = p.model_count().unwrap();
+                match eng.reduce_plain(&mut p, ReductionPlan::default()) {
+                    Ok(()) => (Some(count), Some(p.model_count().unwrap())),
+                    Err(OperationError::OverBudget) if k > u128::from(u64::MAX) => (Some(count), None),
+                    Err(e) => panic!("round {round} {name}, factor {k}: reduction {e:?}"),
+                }
+            };
+            // As in the reduction's model test: a product of scaled operands
+            // can leave a pair-fusion group unfused, which a debug check
+            // rejects with or without wide words; such operands are skipped.
+            let Ok((one, two)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (product(1), product(2)))) else {
+                wide.3 += 1;
+                continue;
+            };
+            let [one, two] = [one, two].map(|(a, b)| (a.expect("refused at a small factor"), b.expect("refused at a small factor")));
+            let mut powers = Vec::new();
+            for (a, b) in [(&one.0, &two.0), (&one.1, &two.1)] {
+                if *a == BigUint::ZERO {
+                    assert_eq!(*b, BigUint::ZERO, "round {round} {name}");
+                    powers.push(0);
+                    continue;
+                }
+                let r = b / a;
+                assert!(&r * a == *b && r.count_ones() == 1, "round {round} {name}: scaling by 2 gave {b} from {a}");
+                powers.push(r.trailing_zeros().unwrap() as u32);
+            }
+            for k in [(1u128 << 31) + 11, (1 << 64) + 13] {
+                let before = counters();
+                let got = product(k);
+                let after = counters();
+                (0..9).for_each(|i| wide.0[i] += after.0[i] - before.0[i]);
+                (0..6).for_each(|i| wide.1[i] += after.1[i] - before.1[i]);
+                wide.2 += 1;
+                wide.4 += usize::from(got.0.is_none()) + usize::from(got.1.is_none());
+                let k = BigUint::from(k);
+                if let Some(got) = got.0 {
+                    assert_eq!(got, &one.0 * k.pow(powers[0]), "round {round} {name}, factor {k}: the product's count");
+                }
+                if let Some(got) = got.1 {
+                    assert_eq!(got, &one.1 * k.pow(powers[1]), "round {round} {name}, factor {k}: the count after the reduction");
+                }
+            }
+        }
+    }
+}
+
+/// The summing conjunctions of the operands of
+/// [`sparse_route_multiplies_coefficients`]: `and_marginalizing_where` on
+/// the variables of random levels and on random variables and
+/// `and_model_count`, borrowed and owned, with the column on and off. Every
+/// count is the model count of both clause sets, by brute force.
+#[test]
+fn summing_conjunctions_read_coefficients() {
+    use crate::test_helpers::brute_force_count;
+    let mut rng = Lcg::new(0x5eed_5a4d);
+    let (mut counted, mut read) = (0, 0);
+    for round in 0..40 {
+        let n = 6 + rng.below(7) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        let both: Vec<Vec<i32>> = fc.iter().chain(&gc).cloned().collect();
+        let truth = BigUint::from(brute_force_count(n, &both));
+        let where_sum: Vec<u32> = (1..=n).filter(|_| rng.below(2) == 0).collect();
+        for (name, vtree) in vtree_shapes(n) {
+            let internal: Vec<VtreeIdx> = vtree.internal_bottomup_slice().to_vec();
+            let targets: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(3) == 0).collect();
+            let mut out: BTreeMap<bool, Vec<BigUint>> = BTreeMap::new();
+            for column in [false, true] {
+                let eng = engine(column);
+                let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                    let mut f = compile_clauses_on(&eng, &vtree, c);
+                    eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                    eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                    f
+                };
+                let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
+                if column && (f.has_pair_counts() || g.has_pair_counts()) {
+                    counted += 1;
+                }
+                let counts = out.entry(column).or_default();
+                for owned in [false, true] {
+                    let ctx = |what: &str| format!("round {round} {name} {what} owned {owned} column {column}");
+                    let h = match owned {
+                        true => eng.and_marginalizing_where(f.clone(), g.clone(), summing(&vtree, &targets)),
+                        false => eng.and_marginalizing_where(&f, &g, summing(&vtree, &targets)),
+                    }
+                    .unwrap_or_else(|e| panic!("{}: {e:?}", ctx("and_marginalizing_where on levels")));
+                    if column && h.has_pair_counts() {
+                        read += 1;
+                    }
+                    counts.push(eng.model_count(&h).unwrap());
+                    let h = match owned {
+                        true => eng.and_marginalizing_where(f.clone(), g.clone(), |v| where_sum.contains(&v.0)),
+                        false => eng.and_marginalizing_where(&f, &g, |v| where_sum.contains(&v.0)),
+                    }
+                    .unwrap_or_else(|e| panic!("{}: {e:?}", ctx("and_marginalizing_where")));
+                    if column && h.has_pair_counts() {
+                        read += 1;
+                    }
+                    counts.push(eng.model_count(&h).unwrap());
+                }
+                counts.push(eng.and_model_count(f.clone(), g.clone(), summing(&vtree, &targets)).unwrap());
+                counts.push(eng.and_model_count(f, g, |_| false).unwrap());
+            }
+            for (column, counts) in &out {
+                for (i, c) in counts.iter().enumerate() {
+                    assert_eq!(c, &truth, "round {round} {name}: count {i} with the column {column}");
+                }
+            }
+        }
+    }
+    let folded = FOLDED.with(std::cell::Cell::get);
+    eprintln!("coefficients: {counted} operand pairs, {read} summed products, {folded} levels folded into values");
+    assert!(counted > 0 && read > 0 && folded > 0, "{counted} operand pairs with coefficients, {read} summed products with some, {folded} levels folded");
+}
+
+/// Two projections of a random home, each over its own variables and the
+/// shared ones, with some of its own summed out in two steps, so that each
+/// has regions: `and` and `and_marginalizing_where`, borrowed and owned,
+/// give the same counts with the column on and off, `and` the same diagram
+/// with coefficients written as copies; with the operands' coefficients
+/// times 37, the counts of their expansions.
+#[test]
+fn conjunctions_of_projections_with_regions_read_coefficients() {
+    use crate::reduce::tests::count_column::scale_pair_counts;
+    use crate::vtree::{Home, VarId, Vtree};
+    let mut rng = Lcg::new(0x5eed_9e61);
+    let (mut counted, mut read, mut regions) = (0, 0, 0);
+    for round in 0..60u64 {
+        let n = 6 + rng.below(6) as u32;
+        let home = Home::new(Vtree::random(n, round));
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.len() < 2 || own.1.len() < 2 {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let steps = |rng: &mut Lcg, vars: &[u32]| -> [Vec<u32>; 2] {
+            let first: Vec<u32> = vars.iter().copied().filter(|_| rng.below(3) == 0).collect();
+            let second = vars.iter().copied().filter(|v| !first.contains(v) && rng.below(2) == 0).collect();
+            [first, second]
+        };
+        let (f_steps, g_steps) = (steps(&mut rng, &own.0), steps(&mut rng, &own.1));
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        let where_sum: Vec<u32> = (1..=n).filter(|_| rng.below(2) == 0).collect();
+        let fp = Home::new(Vtree::projection(&home, f_vars.iter().map(|&v| VarId(v))).unwrap());
+        let gp = Home::new(Vtree::projection(&home, g_vars.iter().map(|&v| VarId(v))).unwrap());
+        let mut out: BTreeMap<bool, Vec<(BigUint, Option<u64>)>> = BTreeMap::new();
+        for column in [false, true] {
+            let eng = engine(column);
+            let summed = |vtree, c: &[Vec<i32>], steps: &[Vec<u32>; 2]| {
+                let mut f = compile_clauses_on(&eng, vtree, c);
+                for step in steps {
+                    eng.marginalize(&mut f, |v| step.contains(&v.0)).unwrap();
+                    eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                }
+                f
+            };
+            let (f, g) = (summed(&fp, &fc, &f_steps), summed(&gp, &gc, &g_steps));
+            regions += usize::from(f.vtree().has_regions() && g.vtree().has_regions());
+            if column && (f.has_pair_counts() || g.has_pair_counts()) {
+                counted += 1;
+            }
+            let ctx = |what: &str, owned: bool| format!("round {round} {what} owned {owned} column {column}");
+            let results = out.entry(column).or_default();
+            for owned in [false, true] {
+                let h = match owned {
+                    true => eng.and(f.clone(), g.clone()),
+                    false => eng.and(&f, &g),
+                }
+                .unwrap_or_else(|e| panic!("{}: {e:?}", ctx("and", owned)));
+                read += usize::from(column && h.has_pair_counts());
+                results.push((eng.model_count(&h).unwrap(), Shape::of(&h)));
+                let h = match owned {
+                    true => eng.and_marginalizing_where(f.clone(), g.clone(), |v| where_sum.contains(&v.0)),
+                    false => eng.and_marginalizing_where(&f, &g, |v| where_sum.contains(&v.0)),
+                }
+                .unwrap_or_else(|e| panic!("{}: {e:?}", ctx("and_marginalizing_where", owned)));
+                read += usize::from(column && h.has_pair_counts());
+                results.push((eng.model_count(&h).unwrap(), None));
+            }
+            if column {
+                let scaled = |d: &Tdd| {
+                    let mut d = d.clone();
+                    scale_pair_counts(&mut d, eng.limits(), 37u32).unwrap();
+                    let mut plain = d.clone();
+                    plain.expand_pair_counts(eng.limits()).unwrap();
+                    (d, plain)
+                };
+                let ((f37, f_plain), (g37, g_plain)) = (scaled(&f), scaled(&g));
+                let and = |f: &Tdd, g: &Tdd| eng.model_count(&eng.and(f, g).unwrap()).unwrap();
+                assert_eq!(and(&f37, &g37), and(&f_plain, &g_plain), "round {round}: and, coefficients times 37");
+                let and_where = |f: &Tdd, g: &Tdd| {
+                    eng.model_count(&eng.and_marginalizing_where(f, g, |v| where_sum.contains(&v.0)).unwrap()).unwrap()
+                };
+                assert_eq!(and_where(&f37, &g37), and_where(&f_plain, &g_plain), "round {round}: and_marginalizing_where, coefficients times 37");
+            }
+        }
+        assert_eq!(out[&false], out[&true], "round {round}: counts and shapes, column off then on");
+    }
+    eprintln!("coefficients on projections: {counted} operand pairs, {read} products, {regions} pairs with regions");
+    assert!(counted > 10 && read > 10 && regions > 20, "{counted} operand pairs with coefficients, {read} products with some, {regions} pairs with regions");
+}

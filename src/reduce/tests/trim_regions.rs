@@ -68,7 +68,12 @@ pub(crate) fn value_at(f: &Tdd, x: &dyn Fn(VarId) -> bool) -> BigRational {
         } else {
             let (l, r) = v.children(t);
             (0..level.slot_count())
-                .map(|j| level.pairs_iter_of_idx(j).map(|p| read(&cols, l, p.left) * read(&cols, r, p.right)).sum())
+                .map(|j| {
+                    level
+                        .counted_pairs_of_idx(j)
+                        .map(|(p, k)| read(&cols, l, p.left) * read(&cols, r, p.right) * BigRational::from_integer(BigInt::from(k)))
+                        .sum()
+                })
                 .collect()
         };
     }

@@ -29,6 +29,8 @@ impl Engine {
         let lim = self.limits();
         let _op = lim.enter()?;
         require_counts(tdd)?;
+        let uncounted = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(tdd))?;
+        let tdd = &*uncounted;
         let mut gate = lim.gate();
         let result = if tdd.is_zero() {
             algebra.zero()
@@ -396,6 +398,8 @@ fn fold_columns_under<A: ColumnAlgebra>(
     gate: &mut PollGate,
 ) -> Result<Vec<A::Column>, OperationError> {
     let lim = eng.limits();
+    let uncounted = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(tdd))?;
+    let tdd = &*uncounted;
     let mut cols: Vec<A::Column> = Vec::new();
     lim.reserve_exact(&mut cols, tdd.vtree.num_nodes())?;
     cols.resize_with(tdd.vtree.num_nodes(), A::Column::default);

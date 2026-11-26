@@ -443,14 +443,15 @@ impl View {
             let read = self.level(tdd, parent.idx());
             let read_side = self.oriented(plan, parent, side);
             value_refs = Some(read.has_value_refs(read_side));
-            for (_, pairs) in read.internal_inputs_iter() {
+            read.try_for_each_node_ignoring_counts(0..read.nodes().len(), |_, pairs| -> Result<(), OperationError> {
                 for pair in pairs {
                     let r = read_side.pick(pair.left, pair.right);
                     if inline_value(r) {
                         lim.try_push(&mut inline, r)?;
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         inline.sort_unstable_by_key(|r| r.0);
         inline.dedup();

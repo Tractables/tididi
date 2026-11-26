@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 
 use num_bigint::BigUint;
 
@@ -291,6 +292,7 @@ fn audit_case(a: &mut Audit, eng: &Engine, home: &Home, f: &Tdd, g: &Tdd, n: u32
     a.check("minimize", || mutate(g, &|t| t.minimize()), || mutate(f, &|t| t.minimize()), same_value);
     a.check("trim", || mutate(g, &|t| t.trim(home).map(drop)), || Ok(f.clone()), same_value);
     a.check("reduce", || mutate(g, &|t| t.reduce(crate::reduce::ReductionPlan::default())), || mutate(f, &|t| t.reduce(crate::reduce::ReductionPlan::default())), same_value);
+    a.runs("unnamed_nodes", || eng.unnamed_nodes(&mut g.clone()));
     a.check("attach_level_counts", || mutate(g, &|t| t.attach_level_counts()), || mutate(f, &|t| t.attach_level_counts()), same_value);
     a.check("marginalize all", || mutate(g, &|t| t.marginalize(|_| true)), || mutate(f, &|t| t.marginalize(crate::test_helpers::summing(t.vtree(), &[t.vtree().root()]))), same_value);
     let model: Vec<Literal> = (1..=n).map(|v| lit(VarId(v), rng.coin())).collect();
@@ -503,4 +505,160 @@ fn a_trimmed_result_owes_no_pass_at_a_leaf() {
     let b = beside(&eng, &home, &g, n, &mut Lcg::new(seed ^ 0xb1de)).unwrap();
     let r = eng.restrict_to_care(g.clone(), &b).unwrap().into_tdd();
     assert!(same_value(&eng.and(r, &b).unwrap(), &eng.and(&g, &b).unwrap()));
+}
+
+/// Random formulas on a counted home of `seed` and on a projection of it
+/// onto every variable, summed out in two steps, each step followed by a
+/// reduction; those that keep a coefficient.
+fn counted_cases(eng: &Engine, seed: u64) -> (Home, u32, Vec<(&'static str, Tdd)>) {
+    let (home, n, cases) = summed_cases(eng, seed, true);
+    (home, n, cases.into_iter().filter(|(_, f)| f.has_pair_counts()).collect())
+}
+
+/// [`counted_cases`] on a counted home or a plain one, all of them.
+fn summed_cases(eng: &Engine, seed: u64, counted: bool) -> (Home, u32, Vec<(&'static str, Tdd)>) {
+    use crate::reduce::ReductionPlan;
+    use crate::test_helpers::{compile_clauses_on, rand_cnf, CnfShape};
+    let mut rng = Lcg::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0c0f_fee5);
+    let n = 5 + rng.below(6) as u32;
+    let home = match counted {
+        true => Home::counted(Vtree::random(n, seed)).unwrap(),
+        false => Home::new(Vtree::random(n, seed)),
+    };
+    let clauses = rand_cnf(&mut rng, n, CnfShape { clauses: 3 + n as usize, width: 3 });
+    let first: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
+    let second: Vec<bool> = (0..n).map(|v| !first[v as usize] && rng.below(3) == 0).collect();
+    let projection = Home::new(Vtree::projection(&home, (1..=n).map(VarId)).unwrap());
+    let mut cases = Vec::new();
+    for (on, vtree) in [("home", &home), ("projection", &projection)] {
+        let mut f = compile_clauses_on(eng, vtree, &clauses);
+        for step in [&first, &second] {
+            eng.marginalize(&mut f, |v| step[v.0 as usize - 1]).unwrap();
+            eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+        }
+        cases.push((on, f));
+    }
+    (home, n, cases)
+}
+
+/// The diagrams of [`summed_cases`] on a counted home and on a plain one,
+/// conjoined with one diagram beside their regions by a fresh engine, by a
+/// context's engine and by the operator: the same counts on both homes, as
+/// the form is the home's and not the engine's.
+#[test]
+fn a_conjunction_on_a_counted_home_reads_coefficients_through_any_engine() {
+    let mut counted = 0;
+    for seed in 0..300u64 {
+        let [(on_counted, n, cs), (on_plain, _, ps)] = [true, false].map(|c| summed_cases(&Engine::new(), seed, c));
+        for ((on, c), (_, p)) in cs.iter().zip(&ps) {
+            let mut rng = Lcg::new(seed ^ 0xb1de);
+            let Some(cb) = beside(&Engine::new(), &on_counted, c, n, &mut rng) else { continue };
+            let mut rng = Lcg::new(seed ^ 0xb1de);
+            let pb = beside(&Engine::new(), &on_plain, p, n, &mut rng).expect("the same draw");
+            counted += usize::from(c.has_pair_counts());
+            let expected = Engine::new().and(p, &pb).unwrap().model_count().unwrap();
+            let context = Arc::new(crate::Context::new());
+            let ways = [
+                ("a fresh engine", Engine::new().and(c, &cb)),
+                ("a context", context.run(|eng| eng.and(c, &cb))),
+                ("the operator", Ok(c.clone() & cb.clone())),
+            ];
+            for (way, got) in ways {
+                let got = got.unwrap_or_else(|e| panic!("seed {seed} on the {on} through {way}: {e:?}"));
+                assert_eq!(got.model_count().unwrap(), expected, "seed {seed} on the {on} through {way}");
+                crate::test_helpers::check::check_all_fast(&got, way);
+            }
+        }
+    }
+    assert!(counted > 80, "{counted} counted operands");
+}
+
+/// [`Engine::and_indexed`] against [`Engine::and`], and
+/// [`Engine::sum_indexed`] against itself on the expansion, with a diagram
+/// of [`counted_cases`] on either side, its coefficients as built, times 37
+/// and, against `and` alone, times 2^70.
+#[test]
+fn indexed_entries_on_a_counted_diagram_answer_as_its_expansion() {
+    let eng = Engine::new();
+    let mut audit = Audit::default();
+    let mut cases = 0;
+    let at = |t: &Tdd| *t.vtree().internal_bottomup_slice().first().unwrap_or(&t.vtree().root());
+    for seed in 0..400u64 {
+        let (home, n, diagrams) = counted_cases(&eng, seed);
+        for (on, d) in diagrams {
+            let mut rng = Lcg::new(seed ^ 0x1d3e);
+            let Some(b) = beside(&eng, &home, &d, n, &mut rng) else { continue };
+            for scale in [1u128, 37, 1 << 70] {
+                let mut counted = d.clone();
+                crate::reduce::tests::count_column::scale_pair_counts(&mut counted, eng.limits(), scale).unwrap();
+                audit.case = format!("seed {seed} on the {on}, coefficients times {scale}");
+                cases += 1;
+                let index = |t: &Tdd| crate::diagram::PairIndex::new(t);
+                audit.check("and_indexed, counted first", || eng.and_indexed(&counted, &b, &index(&b)?), || eng.and(&counted, &b), same_value);
+                audit.check("and_indexed, counted second", || eng.and_indexed(&b, &counted, &index(&counted)?), || eng.and(&b, &counted), same_value);
+                if scale > 37 {
+                    continue;
+                }
+                let mut plain = counted.clone();
+                plain.expand_pair_counts(eng.limits()).unwrap();
+                audit.check("sum_indexed, counted first", || eng.sum_indexed(&counted, &b, &index(&b)?, at(&b), &Counts), || eng.sum_indexed(&plain, &b, &index(&b)?, at(&b), &Counts), PartialEq::eq);
+                audit.check("sum_indexed, counted second", || eng.sum_indexed(&b, &counted, &index(&counted)?, at(&counted), &Counts), || eng.sum_indexed(&b, &plain, &index(&plain)?, at(&plain), &Counts), PartialEq::eq);
+            }
+        }
+    }
+    let report = audit.report();
+    eprintln!("{cases} cases\n{report}");
+    assert!(cases > 300, "{cases} cases");
+    assert!(!report.contains("DIFFER") && !report.contains("PANIC"), "{report}");
+}
+
+/// The diagrams of [`counted_cases`], each with its coefficients as built
+/// and multiplied by 37: every entry point answers on the counted diagram
+/// as on its expansion.
+#[test]
+fn every_entry_point_on_a_counted_diagram_answers_as_its_expansion() {
+    let eng = Engine::new();
+    let mut built = Vec::new();
+    for seed in 0..400u64 {
+        let (home, n, diagrams) = counted_cases(&eng, seed);
+        for (on, d) in diagrams {
+            for scale in [1u32, 37] {
+                let mut counted = d.clone();
+                crate::reduce::tests::count_column::scale_pair_counts(&mut counted, eng.limits(), scale).unwrap();
+                let mut plain = counted.clone();
+                plain.expand_pair_counts(eng.limits()).unwrap();
+                built.push((seed, home.clone(), n, on, scale, plain, counted));
+            }
+        }
+    }
+    let mut cases = BTreeMap::new();
+    let mut audit = Audit::default();
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(ToString::to_string).unwrap_or_default();
+        if std::env::var_os("REGION_ENTRIES_TRACE").is_some() {
+            eprintln!("panic at {at}: {info}");
+        }
+        *PANIC_AT.lock().unwrap() = at;
+    }));
+    // A panic outside the audit's catch would leave the silent hook to the
+    // tests after this one.
+    let run = catch_unwind(AssertUnwindSafe(|| {
+        for (seed, home, n, on, scale, plain, counted) in &built {
+            *cases.entry(*on).or_insert(0) += 1;
+            let mut rng = Lcg::new(seed ^ u64::from(*scale));
+            audit.case = format!("seed {seed} on the {on}, coefficients times {scale}");
+            audit_case(&mut audit, &eng, home, plain, counted, *n, &mut rng);
+        }
+    }));
+    let _ = std::panic::take_hook();
+    if let Err(e) = run {
+        let what = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(ToString::to_string));
+        panic!("{}: {what:?} at {}", audit.case, PANIC_AT.lock().unwrap());
+    }
+    let report = audit.report();
+    eprintln!("{cases:?} cases\n{report}");
+    assert!(cases.values().all(|&k| k > 40) && cases.len() == 2, "{cases:?} cases");
+    // Its smooth arm sums out levels, which a diagram on a home refuses.
+    let wrong = report.lines().filter(|l| !l.starts_with("marginalize all:") && (l.contains("DIFFER") || l.contains("PANIC")));
+    assert_eq!(wrong.count(), 0, "{report}");
 }

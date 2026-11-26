@@ -187,6 +187,45 @@ impl IntFold {
         range.end
     }
 
+    /// [`fold`](Self::fold) of a count level's pairs with their
+    /// coefficients, words of `column`: `Σ c × left × right`.
+    pub(crate) fn fold_counted<'a, P, L, R>(pairs: P, column: &crate::diagram::CountColumn, l: L, r: R) -> Count
+    where
+        P: Iterator<Item = (ChildPair, crate::diagram::PairCount)> + Clone,
+        L: Fn(EncodedChildRef) -> CountRead<'a>,
+        R: Fn(EncodedChildRef) -> CountRead<'a>,
+    {
+        let mut total: u128 = 0;
+        for (pair, c) in pairs.clone() {
+            let (CountRead::Fast(lc), CountRead::Fast(rc)) = (l(pair.left), r(pair.right)) else {
+                return Self::sum_exact_counted(pairs, column, l, r);
+            };
+            if c >= crate::diagram::WIDE {
+                return Self::sum_exact_counted(pairs, column, l, r);
+            }
+            match lc.checked_mul(rc).and_then(|p| p.checked_mul(u128::from(c))).and_then(|p| total.checked_add(p)) {
+                Some(t) => total = t,
+                None => return Self::sum_exact_counted(pairs, column, l, r),
+            }
+        }
+        Count::from_u128(total)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sum_exact_counted<'a>(
+        pairs: impl Iterator<Item = (ChildPair, crate::diagram::PairCount)>,
+        column: &crate::diagram::CountColumn,
+        l: impl Fn(EncodedChildRef) -> CountRead<'a>,
+        r: impl Fn(EncodedChildRef) -> CountRead<'a>,
+    ) -> Count {
+        let mut bt = BigUint::ZERO;
+        for (pair, c) in pairs {
+            bt += l(pair.left).to_biguint() * r(pair.right).to_biguint() * column.value(c).to_biguint();
+        }
+        crate::diagram::count_of(bt)
+    }
+
     /// Sum products in arbitrary precision after a fast fold refuses the total.
     /// Readers supply decoded values; this fold does not know their storage layout.
     ///

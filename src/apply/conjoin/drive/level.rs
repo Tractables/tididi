@@ -21,6 +21,19 @@ pub(super) struct LevelBuild<'w> {
     pub(super) plan: MarginalPlan,
     /// A spine level folded on its wanted cells only.
     pub(super) wanted: Option<&'w super::wanted::Wanted>,
+    pub(super) counting: Counting,
+}
+
+/// How a level gets the operands' pair coefficients.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Counting {
+    /// No operand level has any.
+    Off,
+    /// The driver puts them on after the build ([`super::super::counted::multiply_level`]).
+    After,
+    /// They are f's, and the build writes them where its kernel can
+    /// ([`run_counted_rows`]); where it cannot, as [`Counting::After`].
+    Emit,
 }
 
 /// Run the sparse scatter pipeline for a level [`Route::Sparse`] was chosen
@@ -39,6 +52,7 @@ pub(super) fn run_sparse_level(
     g: &Held<'_>,
     shape: LevelShape,
     plan: &MarginalPlan,
+    counted: bool,
 ) -> Result<(), OperationError> {
     let LevelShape {
         t,
@@ -70,6 +84,19 @@ pub(super) fn run_sparse_level(
         (passthrough, complete),
     )?;
 
+    use crate::apply::conjoin::counted;
+    // Where f's coefficients are read at the f pair the walk names for each
+    // product pair ([`counted::FPairs`]).
+    let counts = counted.then(|| {
+        let leaf = counted::leaf_side(f.vtree(), shape);
+        (leaf, counted::whole_at(eng.limits(), run, (f, g), ti))
+    });
+    let placed = counts.is_some_and(|(leaf, whole)| counted::placed_at(f, ti, whole.0, leaf));
+    let mut f_pairs = match counts {
+        Some(_) => std::mem::take(&mut run.lists.f_pairs),
+        None => counted::FPairs::default(),
+    };
+
     let identity = Sides {
         left: Operands {
             f: run.f_identity[li],
@@ -97,9 +124,17 @@ pub(super) fn run_sparse_level(
         (f, g),
         (run.levels, marginal),
         (lists, cells),
-        run.thresholds,
+        (run.thresholds, placed.then_some(&mut f_pairs)),
         (passthrough, complete),
     )?;
+    if let Some((leaf, whole)) = counts {
+        let f_level = (made != Made::F).then(|| f.level(ti));
+        let at = f_pairs.placed.then_some(&f_pairs.at[..]);
+        counted::multiply_level(eng.limits(), run, (f_level, g.level(ti)), whole, (shape, leaf), at)?;
+        f_pairs.at.clear();
+        f_pairs.placed = false;
+        run.lists.f_pairs = f_pairs;
+    }
     if held {
         run.lists.outer_held.push(ti);
     }
@@ -113,7 +148,9 @@ pub(super) fn run_sparse_level(
         crate::apply::conjoin::note_as_operand(ti, true);
     }
     debug_assert!(
-        priced.is_none_or(|p| p.admits(built_pairs(&run.levels[ti]))),
+        // Equal products collected into one pair, and counts folded into
+        // values, leave fewer pairs than the price.
+        priced.is_none_or(|p| p.admits(built_pairs(&run.levels[ti])) || (f.vtree().counted() && built_pairs(&run.levels[ti]) <= p.count)),
         "level {ti} holds {} pairs where its count found {priced:?}",
         built_pairs(&run.levels[ti]),
     );
@@ -439,7 +476,7 @@ fn run_row_loop(
             matches!(route, Route::PlainDense | Route::Dense),
             "only the plain and streaming routes read cells by g-pair vectors"
         );
-        return run_level_rows_words(eng, rows, scratch, words, level, lookups, f_rows);
+        return run_level_rows_words(eng, rows, scratch, words, (level, None), lookups, f_rows);
     }
     if lookups != PlainLookups::Grid {
         debug_assert!(
@@ -778,12 +815,13 @@ fn reserve_complete_level(
     f_level: &TddLevel,
     g_level: &TddLevel,
     level: &mut TddLevel,
+    emit: bool,
 ) -> Result<usize, OperationError> {
     if lim.bounded_growth() {
         return Ok(usize::MAX);
     }
     let charged = level.pairs.capacity();
-    let (nodes, pairs) = complete_level_size(f_level, g_level)?;
+    let (nodes, pairs) = complete_level_size(f_level, g_level, emit)?;
     lim.reserve_exact(level.nodes.stored_mut(), nodes)?;
     lim.reserve_exact(level.pairs.stored_mut(), pairs)?;
     Ok(charged)
@@ -798,12 +836,19 @@ fn reserve_complete_level(
 /// and every other cell stores its pairs in the arena. Both counts take one
 /// pass over the two operand levels' nodes, or none on an implicit one.
 /// A count past `usize` refuses with [`OperationError::OverBudget`].
+/// Where the build writes f's coefficients (`emit`), a cell of an f node
+/// whose one pair is kept in the arena for its coefficient is kept there
+/// too.
 #[inline(always)]
 fn complete_level_size(
     f_level: &TddLevel,
     g_level: &TddLevel,
+    emit: bool,
 ) -> Result<(usize, usize), OperationError> {
-    let (f_pairs, f_live, f_single) = census(f_level);
+    let (f_pairs, f_live, mut f_single) = census(f_level);
+    if emit {
+        f_single -= u128::from(f_level.ranged_ones());
+    }
     let (g_pairs, g_live, g_single) = census(g_level);
     let fit = |n: u128| usize::try_from(n).map_err(|_| OperationError::OverBudget);
     Ok((
@@ -820,10 +865,12 @@ pub(super) fn build_level_dense(
     here: Operands<Here<'_>>,
     level: LevelBuild<'_>,
     sweep: &mut Sweep<'_>,
-) -> Result<(), OperationError> {
+) -> Result<bool, OperationError> {
     let lim = eng.limits();
     let (f_t, g_t) = (here.f.t, here.g.t);
-    let LevelBuild { shape, route, plan, wanted } = level;
+    let mut emitted = false;
+    let LevelBuild { shape, route, plan, wanted, counting } = level;
+    let counted = counting != Counting::Off;
     let LevelShape {
         t,
         left,
@@ -979,7 +1026,7 @@ pub(super) fn build_level_dense(
                 run,
                 sweep,
             );
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -991,7 +1038,8 @@ pub(super) fn build_level_dense(
     }
     // A level of the plain routes whose child grids' live cells are blocks,
     // complete ones or not, and whose operand levels are affine takes the
-    // implicit route; a masked level keeps its row loop. Under
+    // implicit route; a masked level keeps its row loop, and a counted one
+    // too: a description has no arena slot to hold a coefficient. Under
     // bounded-precision weights a level of the
     // marginal-child route takes it too, over child sides that are each
     // complete or carried: its marginal sides name slots of value columns,
@@ -1002,6 +1050,7 @@ pub(super) fn build_level_dense(
     let composed = if use_sparse_marginal
         || stream_state.is_some()
         || crate::diagram::stored_levels_forced()
+        || counted
     {
         None
     } else if plain && !masked && !grid_lookups_forced() {
@@ -1054,7 +1103,7 @@ pub(super) fn build_level_dense(
             let (work, meter, doublings) =
                 super::compose::charges((fw.here, gw.here), &product, charged);
             if charged != usize::MAX && lim.cannot_stop_within(work, meter as u64) {
-                let size = complete_level_size(f_t, g_t)?;
+                let size = complete_level_size(f_t, g_t, false)?;
                 let cells = fw.here * gw.here;
                 run.products
                     .arena
@@ -1079,7 +1128,7 @@ pub(super) fn build_level_dense(
             // grids and grows its arenas as the row loop writes them.
             opened = Some(match lookups {
                 PlainLookups::Grid => None,
-                _ => Some(reserve_complete_level(lim, f_t, g_t, level)?),
+                _ => Some(reserve_complete_level(lim, f_t, g_t, level, counting == Counting::Emit)?),
             });
         }
 
@@ -1124,7 +1173,7 @@ pub(super) fn build_level_dense(
             None => {
                 open_level_arenas(lim, (f_t, g_t), shape, level, route)?;
                 if lookups != PlainLookups::Grid {
-                    lookups = with_charged(lookups, reserve_complete_level(lim, f_t, g_t, level)?);
+                    lookups = with_charged(lookups, reserve_complete_level(lim, f_t, g_t, level, counting == Counting::Emit)?);
                 }
                 note_lookups(lookups);
             }
@@ -1171,7 +1220,8 @@ pub(super) fn build_level_dense(
                     words: words.then_some((&mut *run.words, f_rows)),
                 },
                 passthrough,
-            );
+            )
+            .map(|()| false);
         }
 
         // A level of the plain or streaming routes reads its cells by g-pair
@@ -1208,7 +1258,26 @@ pub(super) fn build_level_dense(
             g_pairs: run.g_pairs_scratch,
             node_idx: run.products.arena.slab_vec(),
         };
-        if let Some(table) = pair_table {
+        #[cfg(test)]
+        if counted {
+            super::super::tests::count_column::note_dense_counted(match () {
+                _ if pair_table.is_some() => 0,
+                _ if words => 1,
+                _ if single_pair => 2,
+                _ if matches!(lookups, PlainLookups::Complete { .. }) => 3,
+                _ => 4,
+            });
+        }
+        if counting == Counting::Emit && stream_state.is_none() {
+            let lane = &mut *run.coef_lane;
+            match words {
+                true => run_level_rows_words(eng, rows, scratch, &mut *run.words, (level, Some(lane)), lookups, f_rows)?,
+                false => run_counted_rows(eng, (route == Route::PlainDense, lookups), pair_table, (rows, scratch), (level, lane))?,
+            }
+            emitted = true;
+            #[cfg(test)]
+            super::super::tests::count_column::note_dense_counted(5);
+        } else if let Some(table) = pair_table {
             debug_assert!(route == Route::Dense, "only a masked level is read by pairs");
             run_level_rows_pairs(eng, rows, scratch, table, level, lookups)?;
         } else {
@@ -1233,7 +1302,8 @@ pub(super) fn build_level_dense(
     // Per-level tail: stream commit, live_counts, grid tag, shrink,
     // pass-through flags, and the close of a level of the plain routes. See
     // `finalize_level`.
-    let close = plain && lim.memory_unbounded();
+    // A counted level closes after its coefficients are put on.
+    let close = plain && lim.memory_unbounded() && !counted;
     finalize_level(
         eng,
         stream_state,
@@ -1244,7 +1314,7 @@ pub(super) fn build_level_dense(
         run,
         sweep,
     );
-    Ok(())
+    Ok(emitted)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! one rebuild of the level's arenas.
 
 use crate::diagram::{
-    ChildPair, EncodedNode, NodeIdx, NodeKind, PairRange, RangeTable, TddLevel,
+    ChildPair, CountColumn, EncodedNode, NodeIdx, NodeKind, PairCount, PairRange, RangeTable, TddLevel,
 };
 use crate::isa::prefetch_line;
 use crate::limits::{Limits, OperationError};
@@ -704,4 +704,166 @@ pub(super) fn rebuild_in_order(
         }
     }
     commit_rebuilt_arenas(level, write, fresh, None, reserved);
+}
+
+/// [`rebuild_level`] for a level with a count column: each concat group's
+/// union is collected, the coefficients of a pair its members share summed,
+/// every other survivor's pairs are copied with their coefficients, and a
+/// node of one pair of coefficient above 1 takes the ranged form.
+///
+/// # Errors
+///
+/// `Err(OperationError::OverBudget)` when an allocation is refused or a
+/// coefficient overflows; the level must then be discarded.
+/// Returns the pairs the level holds.
+pub(super) fn rebuild_counted(
+    lim: &Limits,
+    level: &mut TddLevel,
+    arenas: RebuiltArenas,
+    remap: &mut MergeRemap,
+    bufs: &MergeBuffers,
+) -> Result<usize, OperationError> {
+    let RebuiltArenas { pairs: mut fresh, ranges: mut fresh_ranges, .. } = arenas;
+    let reserved = fresh.capacity();
+    let mut column = CountColumn::default();
+    let (mut union, mut table): (Vec<(ChildPair, PairCount)>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut cs: Vec<PairCount> = Vec::new();
+    let TddLevel { nodes, pairs, ranges, .. } = &mut *level;
+    let old = pairs.stored().expect("a merged level is stored");
+    let old_column = pairs.counts().expect("a counted level has a column");
+    let old_ranges: &RangeTable = ranges;
+    let source = |kind: NodeKind| -> std::ops::Range<usize> {
+        match kind {
+            NodeKind::Multi { start, len } => start as usize..(start + len) as usize,
+            NodeKind::MultiRanged(idx) => {
+                let e = &old_ranges[idx as usize];
+                e.start as usize..(e.start + e.len) as usize
+            }
+            NodeKind::Inline(_) => unreachable!("an inline node owns no range"),
+        }
+    };
+    // A node of `len` pairs at `start` in the rebuilt arena; one pair is
+    // ranged, the form that holds a lone pair in the arena.
+    let mut place = |start: usize, len: usize| -> Result<EncodedNode, OperationError> {
+        if len > 1 && start < PACKED_LIMIT && len < PACKED_LIMIT {
+            return Ok(EncodedNode::multi_pair(start as u32, len as u32));
+        }
+        let idx = fresh_ranges.len();
+        if idx == fresh_ranges.capacity() {
+            fresh_ranges.grow(lim, 1)?;
+        }
+        fresh_ranges.push(PairRange { start: start as u64, len: len as u64 });
+        Ok(EncodedNode::multi_ranged(idx as u32))
+    };
+    let nodes = nodes.stored_mut();
+    let (mut write, mut held) = (0usize, 0usize);
+    // Survivors outside every group whose ranges follow one another, copied
+    // with their coefficients as one run, as in `rebuild_level`.
+    let mut run = 0..0usize;
+    let MergeRemap { final_remap, absorbed: bits, .. } = remap;
+    let mut plans = bufs.group_plans.iter().filter(|p| p.action == GroupAction::Concat);
+    let survivor_of = |plan: Option<&GroupPlan>| plan.map_or(usize::MAX, |p| bufs.sel[p.start as usize] as usize);
+    let mut plan = plans.next();
+    let mut next = survivor_of(plan);
+    let len = nodes.len();
+    for (w, &word) in bits[..len.div_ceil(64)].iter().enumerate() {
+        let base = w * 64;
+        let mut live = !word & bits::word_mask(len, w);
+        while live != 0 {
+            let read = base + live.trailing_zeros() as usize;
+            live &= live - 1;
+            final_remap[read] = NodeIdx(write as u32);
+            let node = nodes[read];
+            let rebuilt = if read == next {
+                let p = plan.expect("a concat group's survivor");
+                plan = plans.next();
+                next = survivor_of(plan);
+                copy_counted_run(lim, &mut fresh, &mut column, (old, old_column), run.clone())?;
+                run = run.end..run.end;
+                union.clear();
+                for word in &bufs.words[p.start as usize..p.end as usize] {
+                    match word.kind() {
+                        NodeKind::Inline(pair) => lim.try_push(&mut union, (pair, 1))?,
+                        kind => {
+                            let src = source(kind);
+                            lim.reserve(&mut union, src.len())?;
+                            let _: Result<(), std::convert::Infallible> = old_column.try_for_each_run(src, |s, cs| {
+                                union.extend(old[s..s + cs.len()].iter().copied().zip(cs.iter().copied()));
+                                Ok(())
+                            });
+                        }
+                    }
+                }
+                if old_column.has_wide() {
+                    for e in &mut union {
+                        e.1 = column.import(lim, e.1, old_column)?;
+                    }
+                }
+                crate::diagram::collect_pairs(lim, &mut union, &mut table, &mut column)?;
+                held += union.len();
+                match union[..] {
+                    [(pair, 1)] => EncodedNode::inline(pair),
+                    _ => {
+                        let start = fresh.len();
+                        debug_assert!(fresh.capacity() - start >= union.len(), "the union fits the reserved arena");
+                        fresh.extend(union.iter().map(|&(p, _)| p));
+                        cs.clear();
+                        lim.reserve(&mut cs, union.len())?;
+                        cs.extend(union.iter().map(|&(_, c)| c));
+                        column.set_run(lim, start, &cs)?;
+                        place(start, union.len())?
+                    }
+                }
+            } else {
+                match node.kind() {
+                    NodeKind::Inline(_) => {
+                        held += 1;
+                        node
+                    }
+                    kind => {
+                        let src = source(kind);
+                        held += src.len();
+                        if src.start != run.end {
+                            copy_counted_run(lim, &mut fresh, &mut column, (old, old_column), run.clone())?;
+                            run = src.start..src.start;
+                        }
+                        let start = fresh.len() + (src.start - run.start);
+                        run.end = src.end;
+                        place(start, src.len())?
+                    }
+                }
+            };
+            nodes[write] = rebuilt;
+            write += 1;
+        }
+    }
+    copy_counted_run(lim, &mut fresh, &mut column, (old, old_column), run)?;
+    debug_assert!(plan.is_none(), "every concat group met its survivor");
+    for p in bufs.group_plans.iter().filter(|p| p.action == GroupAction::DupRedirect) {
+        let members = &bufs.sel[p.start as usize..p.end as usize];
+        let to = final_remap[members[0] as usize];
+        for &m in &members[1..] {
+            final_remap[m as usize] = to;
+        }
+    }
+    level.pairs.drop_counts();
+    commit_rebuilt_arenas(level, write, fresh, Some(fresh_ranges), reserved);
+    *level.pairs.stored_counted_mut().1 = column;
+    level.pairs.drop_trivial_counts();
+    Ok(held)
+}
+
+/// Append the pairs of `run` in the old arena to `fresh`, and their
+/// coefficients to `column` at the slots they land in.
+#[inline]
+fn copy_counted_run(
+    lim: &Limits,
+    fresh: &mut Vec<ChildPair>,
+    column: &mut CountColumn,
+    (old, old_column): (&[ChildPair], &CountColumn),
+    run: std::ops::Range<usize>,
+) -> Result<(), OperationError> {
+    let start = fresh.len();
+    append(fresh, &old[run.clone()]);
+    column.copy_from(lim, start, old_column, run)
 }

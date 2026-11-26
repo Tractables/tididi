@@ -597,6 +597,8 @@ fn on_one<'a>(
     index: &'a PairIndex,
 ) -> Result<OnOne<'a>, OperationError> {
     index.check(g)?;
+    // A counted operand stops here: coefficients sit only above a summed-out
+    // level (invariant 25), and the walk reads pairs without them.
     f.require_structure()?;
     g.require_structure()?;
     let [f, placed] = super::extend::on_one(eng, [Cow::Borrowed(f), Cow::Borrowed(g)])?;

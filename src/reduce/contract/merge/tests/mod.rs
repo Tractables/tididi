@@ -25,6 +25,7 @@ fn remap_of(targets: &[u32], redirected: &[usize]) -> MergeRemap {
     remap
 }
 
+pub(super) mod counted;
 mod sweep;
 
 /// The vector remap keeps and rewrites the pairs the scalar one does, on

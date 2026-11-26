@@ -40,7 +40,7 @@ mod spine;
 pub(super) mod wanted;
 use crate::apply::conjoin::held::Held;
 use level::{
-    LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
+    Counting, LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
 };
 
 use super::*;
@@ -325,6 +325,9 @@ fn build_level(
         drop_dead_children(f, g, shape);
     }
 
+    // A counted level takes no relabel: the routes that build it put the
+    // coefficients on.
+    let counted = vtree.counted() && super::counted::counted_at(f, g, t.idx());
     let mut pairs = None;
     let passes = run.passing && (f.passes(t.idx()) || g.passes(t.idx()));
     assert!(passes || kept.is_none(), "chain level {} does not pass", t.idx());
@@ -332,7 +335,7 @@ fn build_level(
         pairs = super::relabel::take_pass_level(eng, run, f, g, shape, vtree, kept)?;
         true
     } else {
-        take_level_fast_path(eng, run, f, g, shape)? || take_relabel_level(eng, run, f, g, shape, sweep)?
+        take_level_fast_path(eng, run, f, g, shape)? || (!counted && take_relabel_level(eng, run, f, g, shape, sweep)?)
     };
     debug_assert!(
         taken || !run.cone.free_at(t.idx()) || g.reached().last() == Some(&t),
@@ -346,6 +349,7 @@ fn build_level(
     assert!(!(taken && keeps), "spine level {} over a wanted fold was taken whole", t.idx());
     let mut on_wanted = false;
     let mut child_marginal = false;
+    let mut emitted = false;
     if !taken {
         // One decision per level, taken before any of the level's storage
         // is touched: the marginal plan and the two gates read only metadata.
@@ -361,6 +365,33 @@ fn build_level(
         if describes_marginal_child(eng, run, here, sweep, shape, (&plan, &marginal), route) {
             route = Route::MarginalChild;
         }
+        // A level over a child summed here keeps its route, and its
+        // coefficients go into that child's values below; so does a level
+        // the plain dense routes were chosen for, its coefficients put on
+        // after the build.
+        let summed_child = counted && child_marginal;
+        let dense_counted = counted && !summed_child && matches!(route, Route::PlainDense | Route::Dense);
+        #[cfg(test)]
+        if dense_counted {
+            crate::test_helpers::note_counted_dense();
+        }
+        let counting = match () {
+            _ if !summed_child && !dense_counted => Counting::Off,
+            _ if dense_counted && emits_coefficients(eng, run, (&*f, &*g), shape) => Counting::Emit,
+            _ => Counting::After,
+        };
+        if counted {
+            cheap_assert!(
+                run.products.arena.is_bump()
+                    && (marginal.left_any || marginal.right_any) == child_marginal
+                    && !marginal.is_target,
+                "level {} has pair coefficients and cannot take the sparse route",
+                t.idx()
+            );
+            if !summed_child && !dense_counted {
+                route = Route::Sparse;
+            }
+        }
         route.validate(here, shape, &marginal, run)?;
         note_route(t, route);
         let wanted = fold
@@ -371,18 +402,18 @@ fn build_level(
         on_wanted = wanted.is_some();
 
         match route {
-            Route::Sparse if counts_root(sweep, f, g, shape, &plan) => {
+            Route::Sparse if !counted && counts_root(sweep, f, g, shape, &plan) => {
                 sweep.counted = Some(count_sparse_root(eng, run, f, g, shape, sweep)?);
             }
             Route::Sparse => {
-                run_sparse_level(eng, run, f, g, shape, &plan)?;
+                run_sparse_level(eng, run, f, g, shape, &plan, counted)?;
                 run.products
                     .note_sparse_built(t.idx(), shape.f.here, shape.g.here);
             }
             // Claims no grid of its own: the parent that densifies its
             // product list prices that grid.
             Route::SparseMarg => {
-                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted: None }, sweep)?
+                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted: None, counting }, sweep)?;
             }
             _ => {
                 // Priced before its grid is claimed: a level that cannot fit
@@ -393,7 +424,7 @@ fn build_level(
                 let predicted = super::price::complete_level(run, here, shape, route)
                     .filter(|_| wanted.is_none())
                     .map(|level| (level, eng.limits().mark()));
-                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted }, sweep)?;
+                emitted = build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted, counting }, sweep)?;
                 #[cfg(debug_assertions)]
                 if let Some((level, mark)) = predicted {
                     let built = run.levels[t.idx()].slot_count() as u128;
@@ -410,6 +441,21 @@ fn build_level(
                     t.idx(),
                     built_pairs(&run.levels[t.idx()]),
                 );
+            }
+        }
+        if summed_child {
+            fold_summed_child(eng, run, (&*f, &*g), shape, route)?;
+        } else if emitted {
+            #[cfg(debug_assertions)]
+            check_emitted_coefficients(eng, run, (&*f, &*g), shape)?;
+            eng.limits().try_push(&mut run.lists.whole, t)?;
+            if run.levels[t.idx()].pair_counts_column().is_none() && eng.limits().memory_unbounded() {
+                close_in_sweep(run.levels, run.products, shape);
+            }
+        } else if dense_counted {
+            multiply_built_level(eng, run, (&*f, &*g), shape)?;
+            if run.levels[t.idx()].pair_counts_column().is_none() && eng.limits().memory_unbounded() {
+                close_in_sweep(run.levels, run.products, shape);
             }
         }
     }
@@ -429,6 +475,89 @@ fn build_level(
     // reuse, before the next iteration's own reserve fires.
     run.reclaim_child_grids(left_idx, right_idx, f.output().vtree);
     Ok((on_wanted, pairs))
+}
+
+/// Take the operands' coefficients at level `shape.t`, whose child this
+/// conjunction summed, into that child's values: from the column the
+/// sparse route wrote, or from one written here after any other route.
+fn fold_summed_child(
+    eng: &Engine,
+    run: &mut ApplyRun,
+    (f, g): (&Held<'_>, &Held<'_>),
+    shape: LevelShape,
+    route: Route,
+) -> Result<(), OperationError> {
+    use crate::diagram::ChildSide;
+    use super::counted;
+    let t = shape.t.idx();
+    if route != Route::Sparse {
+        multiply_built_level(eng, run, (f, g), shape)?;
+    }
+    let child = match run.levels[shape.left.idx()].is_marginal() {
+        true => (shape.left.idx(), ChildSide::Left),
+        false => (shape.right.idx(), ChildSide::Right),
+    };
+    counted::fold_into_values(eng, run.levels, t, child)
+}
+
+/// Whether level `shape.t`, of the plain dense routes and with no child
+/// summed here, takes f's coefficients as its pairs' ([`Counting::Emit`]):
+/// only f's level has a column, neither operand level repeats a pair and no
+/// child is a vtree leaf, so by Lemma 3 no two candidates of a node give one
+/// pair.
+fn emits_coefficients(eng: &Engine, run: &ApplyRun, (f, g): (&Held<'_>, &Held<'_>), shape: LevelShape) -> bool {
+    use super::counted;
+    let t = shape.t.idx();
+    f.level(t).pair_counts_column().is_some()
+        && g.level(t).pair_counts_column().is_none()
+        && !f.vtree().node(shape.left).is_leaf()
+        && !f.vtree().node(shape.right).is_leaf()
+        && counted::whole_at(eng.limits(), run, (f, g), t) == (true, true)
+}
+
+/// The coefficients the sink wrote on level `shape.t` are those the pass
+/// puts on the level built without them, on levels of fewer than 4,096
+/// pairs.
+#[cfg(debug_assertions)]
+fn check_emitted_coefficients(
+    eng: &Engine,
+    run: &mut ApplyRun,
+    (f, g): (&Held<'_>, &Held<'_>),
+    shape: LevelShape,
+) -> Result<(), OperationError> {
+    let t = shape.t.idx();
+    if run.levels[t].pairs.len() >= 4096 {
+        return Ok(());
+    }
+    let nodes = |level: &TddLevel| {
+        let mut out = Vec::new();
+        level.for_each_counted_node(|_, pairs, cs| out.push(pairs.iter().copied().zip(cs.iter().copied()).collect::<Vec<_>>()));
+        out
+    };
+    let mut plain = run.levels[t].clone();
+    plain.pairs.drop_counts();
+    let built = std::mem::replace(&mut run.levels[t], plain);
+    let whole = run.lists.whole.len();
+    multiply_built_level(eng, run, (f, g), shape)?;
+    run.lists.whole.truncate(whole);
+    let passed = std::mem::replace(&mut run.levels[t], built);
+    assert_eq!(nodes(&run.levels[t]), nodes(&passed), "level {t}: the sink's coefficients against the pass's");
+    Ok(())
+}
+
+/// Put the coefficients on level `shape.t`, built by a route other than the
+/// sparse one from operand levels of which one has some.
+fn multiply_built_level(
+    eng: &Engine,
+    run: &mut ApplyRun,
+    (f, g): (&Held<'_>, &Held<'_>),
+    shape: LevelShape,
+) -> Result<(), OperationError> {
+    use super::counted;
+    let t = shape.t.idx();
+    let leaf = counted::leaf_side(f.vtree(), shape);
+    let whole = counted::whole_at(eng.limits(), run, (f, g), t);
+    counted::multiply_level(eng.limits(), run, (Some(f.level(t)), g.level(t)), whole, (shape, leaf), None)
 }
 
 /// Whether a level the sparse routes were chosen for, with a marginal child
@@ -694,6 +823,9 @@ fn apply_and_held(
     }
 
     let mut scratch = eng.scratch.apply.workspace.checkout(eng);
+    if vtree.counted() {
+        super::counted::note_under_marginal(lim, &vtree, (&*f, &*g), &mut scratch.lists.under_marginal)?;
+    }
     let found_free = find_free && free.f.is_empty() && free.g.is_empty() && {
         lim.try_resize(&mut scratch.constant, num_nodes, false)?;
         super::setup::mark_constant_true(
@@ -1005,6 +1137,13 @@ fn apply_and_held(
         let (left, right) = vtree.children(t);
         let marginal = |c: VtreeIdx| out.levels[c.idx()].is_marginal();
         if !marginal(t) && marginal(left) != marginal(right) {
+            out.dirty.set_fused(eng, t.0);
+        }
+    }
+    // Where the level or a child is marginal the record is pair fusion's.
+    for &t in &lists.whole {
+        let (left, right) = vtree.children(t);
+        if ![t, left, right].iter().any(|c| out.levels[c.idx()].is_marginal()) {
             out.dirty.set_fused(eng, t.0);
         }
     }

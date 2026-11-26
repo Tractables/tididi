@@ -198,6 +198,7 @@ What changes:
 | 11 | Weighted leaf column pin: a weight-marginal leaf's three slots are a fixed, label-ordered copy of the literal weights. No pass compacts, erases, reorders or appends to the column, and every reader derives it through `diagram::leaf_column_vals`. | `marginal::marginalize_leaf_weighted` | `test_helpers::check::marginal::check_leaf_columns_pinned` |
 | 12 | Slot reachability: at a summed-out child of a structural parent, other than the output's level, every count slot is referenced from the parent; in a weighted column every reference names a slot the column holds. | [`reduce`]'s slot prune. Broken by pair fusion and twin contraction, until the prune runs | `test_helpers::check::marginal::check_no_orphan_slots` |
 | 24 | Subsumed stores: a summed-out level whose parent is summed out holds no value store; a weight-marginal leaf keeps its column (item 11). | marginalization and the marginalizing conjunction, which free a child's store as its parent is summed out | `test_helpers::check::marginal::check_subsumed_stores_empty` |
+| 25 | Pair coefficients: a level stores a pair once with a coefficient, its number of copies, only in an unweighted diagram on a counted vtree ([`Home::counted`], kept by a copy of the root), and only at a structural level with a summed-out level under it. So an operation that refuses every summed-out level, such as [`Engine::and_indexed`] and [`Engine::sum_indexed`], reads no coefficient. | the reduction collects repeated pairs only on a counted vtree; [`Tdd::restructure_to`] and [`Engine::transport`] store the copies again where the target is not counted | `test_helpers::check::marginal::check_pair_counts_placed` |
 
 Items 5, 6, 11, 22, 23 and 24 hold throughout. Items 7 to 10 and 12 hold after
 the pass that establishes them, and together at the end of a full reduction:
@@ -211,7 +212,7 @@ the pass that establishes them, and together at the end of a full reduction:
 | Entry | Checks | Run by |
 |---|---|---|
 | `test_helpers::assert_canonical` | `check_all_fast` and `check_certified`; item 11 on a diagram with a summed-out level | every test and documentation example that produces a diagram |
-| `check::check_all_fast` | items 13, 14, 5's downward closure and 1 at every level with no summed-out level under it (`diagram::check_stored`); 2 and 16; on a home 15, 17, 22, 23, and when certified 21 (`check_trimmed`, `check_no_true_node`); on a plain root, when certified, 20 at the leaves (`check_padded_support`); when certified 4, 19, 20; with no summed-out level 3 | `assert_canonical`; the operation tests, after each operation |
+| `check::check_all_fast` | item 25; items 13, 14, 5's downward closure and 1 at every level with no summed-out level under it (`diagram::check_stored`); 2 and 16; on a home 15, 17, 22, 23, and when certified 21 (`check_trimmed`, `check_no_true_node`); on a plain root, when certified, 20 at the leaves (`check_padded_support`); when certified 4, 19, 20; with no summed-out level 3 | `assert_canonical`; the operation tests, after each operation |
 | `diagram::check_stored` | the checks of [`TddBuilder::finish`] with the repeated-pair check and the diagram's weights: items 13, 14, 5's downward closure, and 1 as no repeated pair | `check_all_fast` |
 | `check::check_certified` | on a certified diagram items 4, 19, 20, and that a copy with every level put back on the worklists minimizes to as many nodes and pairs (item 18) | `assert_canonical` |
 | `check::check_canonicity` | items 4, 19, 20, then 3, or 7 to 10, 24 and 12 on a diagram with a summed-out level | `check_all_fast` on a certified diagram; `test_helpers::assert_marginal_canonical` after `minimize` |
@@ -220,7 +221,7 @@ the pass that establishes them, and together at the end of a full reduction:
 | `check::check_no_true_node` | the last sentence of item 21: no node of an internal level over at most 126 variables denotes every assignment of them; no summed-out level | `check_all_fast` on a certified diagram on a home; the producer audit after `minimize` |
 | `check::check_padded_support` | on a plain root with no summed-out level, a leaf is named `One` exactly when its variable is outside the support: item 20 at the leaves, and step 4 of the proof | `check_all_fast` on a certified diagram on a plain root (a test fixture) |
 | `check::check_loose_levels` | item 17 | `check_trimmed`; the conjunction tests |
-| `check::marginal` | items 7 to 12 and 24, one function each; `check_marginal_canonical_form` runs 7 to 10 and 24 | the tests of marginalization and of each reduction pass |
+| `check::marginal` | items 7 to 12, 24 and 25, one function each; `check_marginal_canonical_form` runs 7 to 10 and 24 | the tests of marginalization and of each reduction pass |
 | the tests `reduce::tests::canonicity` and `test_helpers::check::tests::same_function_same_diagram` | uniqueness: one function reached by several routes minimizes to one diagram; `reduce::tests::close` compares a minimized result on a home with a rebuild on the support | the test suite |
 | the producer audit, `diagram::tdd::tests::audit_i1` | `check_all_fast` on the result of every public producer on projections of a home, then item 21 (`check_trimmed` with `minimized`, `check_no_true_node`) after `minimize` | the test suite |
 | debug assertions | item 16 at every close; item 4, and on a home item 20, where a certificate is set; item 8 after each fusion sweep; item 11 in the slot prune | every debug build |
@@ -243,7 +244,11 @@ What the checkers leave open:
 [`ChildDecoder`]: crate::diagram::ChildDecoder
 [`ContentTwinPolicy`]: crate::reduce::ContentTwinPolicy
 [`Engine::tag_level`]: crate::Engine::tag_level
+[`Engine::and_indexed`]: crate::Engine::and_indexed
+[`Engine::sum_indexed`]: crate::Engine::sum_indexed
+[`Engine::transport`]: crate::Engine::transport
 [`Home`]: crate::vtree::Home
+[`Home::counted`]: crate::vtree::Home::counted
 [`ImplicitLevel`]: crate::diagram::ImplicitLevel
 [`ReductionPlan`]: crate::reduce::ReductionPlan
 [`Tdd`]: crate::Tdd

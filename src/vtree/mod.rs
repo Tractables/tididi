@@ -128,7 +128,7 @@ impl std::fmt::Display for VtreeError {
 impl std::error::Error for VtreeError {}
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Whether `vtree`, a plain root, was admitted by the test door
 /// `Home::unchecked`; always false outside test builds.

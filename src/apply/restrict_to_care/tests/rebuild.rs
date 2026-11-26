@@ -193,6 +193,8 @@ fn the_node_filter_agrees_with_the_rebuild_from_marks() {
                 eng.marginalize(&mut summed, crate::test_helpers::summing(&vtree, &[t])).unwrap();
                 eng.minimize(&mut summed).unwrap();
             }
+            // The marks are laid on the rebuild's input, which reads no coefficients.
+            let summed = crate::test_helpers::check::uncounted(&summed).into_owned();
             for f in [f, summed] {
                 if f.is_zero() {
                     continue;

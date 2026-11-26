@@ -888,10 +888,17 @@ fn f_rooted_above_the_care_holds_on_the_care() -> Vec<Tdd> {
                     assert_eq!(g.model_count().unwrap(), f.model_count().unwrap());
                     under += 1;
                 } else if w.is_some() {
-                    assert!(reachable_pairs(&g) <= reachable_pairs(&f));
+                    // f may store a repeated pair once with its copies where g
+                    // does not, so both are compared expanded.
+                    let expanded = |t: &crate::Tdd| {
+                        let mut t = t.clone();
+                        t.expand_pair_counts(eng.limits()).unwrap();
+                        reachable_pairs(&t)
+                    };
+                    assert!(expanded(&g) <= expanded(&f));
                     let (fc, gc) = (and2(&f, &c), and2(&g, &c));
                     assert_eq!(gc.model_count().unwrap(), fc.model_count().unwrap(), "#(g ∧ care) != #(f ∧ care)");
-                    strict += usize::from(reachable_pairs(&g) < reachable_pairs(&f));
+                    strict += usize::from(expanded(&g) < expanded(&f));
                     beside += 1;
                     out.extend([fc, gc]);
                 } else {

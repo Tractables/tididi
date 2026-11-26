@@ -161,6 +161,10 @@ impl<'a> Reduction<'a> {
             level.shrink_arrays();
         }
         debug_assert_eq!(structural, !self.tdd.has_marginal_level());
+        // The weighted fold reads no coefficients.
+        if !structural && self.tdd.vtree().counted() && self.tdd.weight_table().is_none() {
+            self.tdd.collect_unrecorded_pair_counts(self.eng)?;
+        }
         // The passes above are the fixpoint of everything a worklist can ask
         // for. What the lists still hold is what the passes' own rewrites
         // pushed after the sweep had taken its list, plus content-twin
@@ -367,7 +371,7 @@ mod oracle {
         let level = &tdd.levels[parent.idx()];
         let (mut some, mut all) = (false, true);
         for i in 0..level.slot_count() {
-            for p in level.pairs_iter_of_idx(i) {
+            for (p, _) in level.counted_pairs_of_idx(i) {
                 let one = side.pick(p.left, p.right).raw() == ONE_LEAF_IDX.0;
                 (some, all) = (some || one, all && one);
             }

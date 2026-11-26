@@ -103,8 +103,8 @@ pub(crate) fn rewrite_stored_side(level: &mut TddLevel, side: ChildSide, mut f: 
     for ni in 0..level.nodes().len() {
         match level.arena_range(level.node(ni).kind()) {
             Some(range) => match side {
-                ChildSide::Left => level.pairs.stored_mut()[range].iter_mut().for_each(|p| f(&mut p.left.0)),
-                ChildSide::Right => level.pairs.stored_mut()[range].iter_mut().for_each(|p| f(&mut p.right.0)),
+                ChildSide::Left => level.pairs.slots_mut()[range].iter_mut().for_each(|p| f(&mut p.left.0)),
+                ChildSide::Right => level.pairs.slots_mut()[range].iter_mut().for_each(|p| f(&mut p.right.0)),
             },
             None => {
                 let node = &mut level.nodes.stored_mut()[ni];

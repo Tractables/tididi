@@ -39,6 +39,8 @@ fn short_attempt_storage_grows_without_losing_prior_entries() {
 fn allocation_refusals_preserve_cluster_counts() {
     let (mut original, root) = deadline::worthwhile_candidate_tdd();
     original.minimize().unwrap();
+    // The rotation's entry expansion would take the refusals.
+    original.expand_pair_counts(&crate::limits::Limits::new()).unwrap();
     crate::test_helpers::assert_canonical(&original);
     let expected = original.model_count().unwrap();
     let mut refused = 0;

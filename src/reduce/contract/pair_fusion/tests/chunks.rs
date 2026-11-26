@@ -11,6 +11,7 @@ type LevelImage = (Vec<Vec<(u32, u32)>>, Option<Vec<u128>>);
 
 /// Every level's nodes, pair for pair, and every count store, slot for slot.
 fn levels(tdd: &Tdd) -> Vec<LevelImage> {
+    let tdd = &*crate::test_helpers::check::uncounted(tdd);
     let mut buf = Vec::new();
     tdd.levels
         .iter()

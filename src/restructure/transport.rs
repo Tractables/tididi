@@ -116,6 +116,16 @@ impl Engine {
             Err(e) => return Err(TransportRefused { error: e.into(), tdd: f }),
         };
         let lim = self.limits();
+        let f = match f.has_pair_counts() {
+            false => f,
+            true => {
+                let mut expanded = Tdd::clone(&f);
+                if let Err(e) = expanded.expand_pair_counts(lim) {
+                    return Err(TransportRefused { error: e.into(), tdd: f });
+                }
+                Cow::Owned(expanded)
+            }
+        };
         let ranked = match checked(lim, &f, home, map) {
             Ok(ranked) => ranked,
             Err(error) => return Err(TransportRefused { error, tdd: f }),

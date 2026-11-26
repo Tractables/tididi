@@ -33,18 +33,19 @@ pub(crate) fn named_labels(level: &TddLevel, side: ChildSide) -> u8 {
     let (one, both) = (1 << ONE_LEAF_IDX.0, 1 << POS_LEAF_IDX.0 | 1 << NEG_LEAF_IDX.0);
     let decoder = crate::diagram::ChildDecoder::structural();
     let mut named = 0u8;
-    for (_, pairs) in level.internal_inputs_iter() {
+    let found = level.try_for_each_node_ignoring_counts(0..level.nodes().len(), |_, pairs| {
         for pair in pairs {
             named |= 1 << decoder.node(side.pick(pair.left, pair.right)).0;
             if named & one != 0 {
-                return one;
+                return Err(one);
             }
             if named == both {
-                return both;
+                return Err(both);
             }
         }
-    }
-    named
+        Ok(())
+    });
+    found.err().unwrap_or(named)
 }
 
 /// The joins that lift every reference of one child of `at` through a free

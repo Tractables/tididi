@@ -652,6 +652,9 @@ impl<L: ChildLookup, R: ChildLookup, S: PairSink> CellAction<L, R> for Emit<S> {
         _eng: &Engine,
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
+        if S::COEFS {
+            self.sink.row((row.row_base - row.ctx.output_grid_base) / row.ctx.g_width.max(1));
+        }
         emit_row(&mut self.sink, row)
     }
 
@@ -836,9 +839,9 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
     let rows = &rows[..k];
     let cells = (ctx, g_level, g_pairs_scratch, node_idx, row_base);
     if k == 1 {
-        row_cells::<true, L, R>(&mut out, rows, cells, (left, right), gate)
+        row_cells::<true, L, R, _>(&mut out, rows, cells, (left, right), gate)
     } else {
-        row_cells::<false, L, R>(&mut out, rows, cells, (left, right), gate)
+        row_cells::<false, L, R, _>(&mut out, rows, cells, (left, right), gate)
     }
 }
 
@@ -847,8 +850,8 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
 /// `rows.len() == 1` as a constant, so a row of one f pair, the common
 /// case, runs a loop with every test on `k` folded away.
 #[inline(always)]
-fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup>(
-    out: &mut ArenaRow<'_>,
+fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup, N: Lane>(
+    out: &mut ArenaRow<'_, N>,
     rows: &[(L::Row, R::Row)],
     (ctx, g_level, g_pairs_scratch, node_idx, row_base): (
         &CellCtx<'_>,
@@ -901,9 +904,9 @@ fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup>(
         // line, and the row then passed to it in memory.
         if m == 1 {
             let q = &g_pairs[0];
-            for &f_rows in rows {
+            for (t, &f_rows) in rows.iter().enumerate() {
                 // Safety: the cell fits its `k * m` candidates.
-                unsafe { push_candidate(out, (left, right), (node_idx, node_idx), f_rows, q) };
+                unsafe { push_candidate(out, (left, right), (node_idx, node_idx), (f_rows, t), q) };
             }
         } else {
             let (l, r) = rows[0];
@@ -911,7 +914,7 @@ fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup>(
             let (ln, rn) = (crate::isa::defined_here(ln), crate::isa::defined_here(rn));
             for q in g_pairs {
                 // Safety: as above.
-                unsafe { push_candidate(out, (left, right), (ln, rn), (l, r), q) };
+                unsafe { push_candidate(out, (left, right), (ln, rn), ((l, r), 0), q) };
             }
         }
         // Safety: the row was opened for a node a column.
@@ -923,18 +926,18 @@ fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup>(
 }
 
 /// Store in `out`'s open cell the candidate of the child rows `(l, r)` of
-/// the slabs `(ln, rn)` against the g pair `q`, unless a side has no
-/// product there.
+/// the slabs `(ln, rn)`, those of f pair `t` of the row, against the g pair
+/// `q`, unless a side has no product there.
 ///
 /// # Safety
 ///
 /// The open cell fits the candidate.
 #[inline(always)]
-unsafe fn push_candidate<L: ChildLookup, R: ChildLookup>(
-    out: &mut ArenaRow<'_>,
+unsafe fn push_candidate<L: ChildLookup, R: ChildLookup, N: Lane>(
+    out: &mut ArenaRow<'_, N>,
     (left, right): (&L, &R),
     (ln, rn): (&[u32], &[u32]),
-    (l, r): (L::Row, R::Row),
+    ((l, r), t): ((L::Row, R::Row), usize),
     q: &ChildPair,
 ) {
     let lc = left.get_in_row(ln, l, q.left.0);
@@ -946,5 +949,5 @@ unsafe fn push_candidate<L: ChildLookup, R: ChildLookup>(
         return;
     }
     // Safety: as the caller's.
-    unsafe { out.push(lc, rc) };
+    unsafe { out.push(lc, rc, t) };
 }

@@ -469,7 +469,7 @@ fn walk_one_side<const SWAPPED: bool>(
             .iter()
             .enumerate()
             .all(|(i, e)| e.prod_idx.0 as usize == i);
-    if itself && f_level.stored().is_some() {
+    if itself && f_level.stored().is_some() && f_level.pair_counts_column().is_none() {
         // Each walked child's g parent: its one product's one g pair's.
         let parents = &mut ws.node_owners;
         parents.clear();
@@ -604,10 +604,10 @@ impl OneSide<'_> {
         &self,
         pairs: &[ChildPair],
         other: impl Fn(u32, u32) -> u32,
-        push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         let mut group = [(0u32, 0u32, 0u32); SIDE_GROUP];
-        for chunk in pairs.chunks(SIDE_GROUP) {
+        for (at, chunk) in (0u32..).step_by(SIDE_GROUP).zip(pairs.chunks(SIDE_GROUP)) {
             for (looked, pair) in group.iter_mut().zip(chunk) {
                 let (a, b) = if !SWAPPED {
                     (pair.left.raw(), pair.right.raw())
@@ -618,7 +618,7 @@ impl OneSide<'_> {
                 prefetch_at(self.index.entries, e.g_idx.idx());
                 *looked = (e.g_idx.0, e.prod_idx.0, b);
             }
-            for &(g, through, b) in &group[..chunk.len()] {
+            for (j, &(g, through, b)) in (at..).zip(&group[..chunk.len()]) {
                 let r = &self.index.entries[g as usize];
                 let across = other(b, r.other);
                 if across != NO_PRODUCT {
@@ -627,7 +627,7 @@ impl OneSide<'_> {
                     } else {
                         (across, through)
                     };
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent: r.parent,
                         left_prod,
                         right_prod,
@@ -645,7 +645,7 @@ impl NodeWalk for OneSide<'_> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         if self.direct {
             // A bucket of one product over one `g` pair: two units a pair,
@@ -658,7 +658,7 @@ impl NodeWalk for OneSide<'_> {
             return ticker.poll(2 * pairs.len() as u64 + 1);
         }
         let mut work = 0u64;
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (a, b) = if !SWAPPED {
                 (pair.left.raw(), pair.right.raw())
             } else {
@@ -680,7 +680,7 @@ impl NodeWalk for OneSide<'_> {
                     } else {
                         (across, through)
                     };
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent: r.parent,
                         left_prod,
                         right_prod,
@@ -854,20 +854,20 @@ impl<'a, F: Fn(u32, u32) -> u32, T: Fn(u32, u32)> BothSides<'a, F, T> {
     fn node_pipelined(
         &self,
         pairs: &[ChildPair],
-        push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         let mut group = [(0u32, 0u32, 0u32, 0u32); PAIR_GROUP];
-        for chunk in pairs.chunks(PAIR_GROUP) {
+        for (at, chunk) in (0u32..).step_by(PAIR_GROUP).zip(pairs.chunks(PAIR_GROUP)) {
             for (looked, pair) in group.iter_mut().zip(chunk) {
                 let l = &self.pl.left[pair.left.raw() as usize];
                 let r = &self.pl.right[pair.right.raw() as usize];
                 (self.touch)(l.g_idx.0, r.g_idx.0);
                 *looked = (l.g_idx.0, r.g_idx.0, l.prod_idx.0, r.prod_idx.0);
             }
-            for &(c, d, left_prod, right_prod) in &group[..chunk.len()] {
+            for (j, &(c, d, left_prod, right_prod)) in (at..).zip(&group[..chunk.len()]) {
                 let parent = (self.find)(c, d);
                 if parent != NO_PRODUCT {
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent: parent,
                         left_prod,
                         right_prod,
@@ -885,7 +885,7 @@ impl<F: Fn(u32, u32) -> u32, T: Fn(u32, u32)> NodeWalk for BothSides<'_, F, T> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         if self.one_each && self.pipelined {
             self.node_pipelined(pairs, &mut push)?;
@@ -893,12 +893,12 @@ impl<F: Fn(u32, u32) -> u32, T: Fn(u32, u32)> NodeWalk for BothSides<'_, F, T> {
         }
         if self.one_each {
             // One product a side: two units a pair, as below.
-            for pair in pairs {
+            for (j, pair) in (0u32..).zip(pairs) {
                 let l = &self.pl.left[pair.left.raw() as usize];
                 let r = &self.pl.right[pair.right.raw() as usize];
                 let parent = (self.find)(l.g_idx.0, r.g_idx.0);
                 if parent != NO_PRODUCT {
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent: parent,
                         left_prod: l.prod_idx.0,
                         right_prod: r.prod_idx.0,
@@ -909,7 +909,7 @@ impl<F: Fn(u32, u32) -> u32, T: Fn(u32, u32)> NodeWalk for BothSides<'_, F, T> {
         }
         let (lo, ro) = self.offsets;
         let mut work = 0u64;
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (a, b) = (pair.left.raw() as usize, pair.right.raw() as usize);
             let lefts = &self.pl.left[lo[a] as usize..lo[a + 1] as usize];
             let rights = &self.pl.right[ro[b] as usize..ro[b + 1] as usize];
@@ -918,7 +918,7 @@ impl<F: Fn(u32, u32) -> u32, T: Fn(u32, u32)> NodeWalk for BothSides<'_, F, T> {
                 for r in rights {
                     let parent = (self.find)(l.g_idx.0, r.g_idx.0);
                     if parent != NO_PRODUCT {
-                        push(ParEntry {
+                        push(j, ParEntry {
                             g_parent: parent,
                             left_prod: l.prod_idx.0,
                             right_prod: r.prod_idx.0,

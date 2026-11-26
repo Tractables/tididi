@@ -191,6 +191,22 @@ pub(crate) fn fold_level<F: LevelFold, const PREPARED: bool>(
     let right = Side { col: &*r, view: right_view };
     // A structural level has a slot a node.
     let n = width;
+    if level.pair_counts_column().is_some() {
+        // No fold multiplies by a coefficient: each pair is summed as copies.
+        let mut buf = Vec::new();
+        for i in 0..n {
+            buf.clear();
+            for (p, c) in level.counted_pairs_of_idx(i) {
+                let c = crate::diagram::CountColumn::copies(c)?;
+                eng.limits().reserve(&mut buf, c)?;
+                buf.extend(std::iter::repeat_n(p, c));
+            }
+            gate.poll(buf.len() as u64 + 1)?;
+            let v = f.fold_node(PairsIter::slice(&buf), left, right);
+            f.set(eng, col, i, v)?;
+        }
+        return Ok(());
+    }
     let batch = if F::NODE_WORK { eng.limits().reduce_poll_stride().clamp(1, 256) as usize } else { n };
     let mut start = 0;
     while start < n {

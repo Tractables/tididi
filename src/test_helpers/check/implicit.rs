@@ -61,6 +61,7 @@ pub fn check_implicit_levels(tdd: &Tdd) -> Result<(), String> {
             None => {
                 let len = level.pairs.len();
                 if len < 1 << 31
+                    && level.pair_counts_column().is_none()
                     && (len >= floor() || level.nodes().len() >= floor())
                     && let Some(d) = ImplicitLevel::fit(level)
                     && d.pairs() >= floor()

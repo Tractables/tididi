@@ -109,33 +109,32 @@ pub(crate) fn run_level_rows_complete(
         lookups,
         rows.ctx.sides,
         [Complete, CompleteLeft, CompleteRight],
-        |l, r, const BOTH| run_complete_or_lone::<BOTH, _, _>(eng, rows, scratch, (l, r), sink)
+        |l, r, const BOTH| run_complete_or_lone::<BOTH, _, _, _>(eng, rows, scratch, (l, r), sink)
     )?;
     level.leave_written_pairs(inline);
     Ok(())
 }
 
 /// [`run_level_rows_complete`] through [`EmitLoneColumns`] when every g node
-/// has one pair, or [`Emit`] otherwise.
+/// has one pair, or [`Emit`] otherwise; returns the sink.
 #[inline(always)]
-fn run_complete_or_lone<const DENSE: bool, L: ChildLookup, R: ChildLookup>(
+pub(super) fn run_complete_or_lone<const DENSE: bool, L: ChildLookup, R: ChildLookup, S: PairSink>(
     eng: &Engine,
     rows: RowLoop<'_>,
     scratch: RowScratch<'_>,
     (left, right): (&L, &R),
-    sink: EmitSink<'_>,
-) -> Result<(), OperationError> {
+    sink: S,
+) -> Result<S, OperationError> {
     match lone_columns(eng, rows, &mut *scratch.g_pairs)? {
-        Some(lone) => run_level_rows::<DENSE, _, _, _>(
-            eng,
-            rows,
-            scratch,
-            left,
-            right,
-            &mut EmitLoneColumns { sink, lone: &lone },
-        ),
+        Some(lone) => {
+            let mut action = EmitLoneColumns { sink, lone: &lone };
+            run_level_rows::<DENSE, _, _, _>(eng, rows, scratch, left, right, &mut action)?;
+            Ok(action.sink)
+        }
         None => {
-            run_level_rows::<DENSE, _, _, _>(eng, rows, scratch, left, right, &mut Emit { sink })
+            let mut action = Emit { sink };
+            run_level_rows::<DENSE, _, _, _>(eng, rows, scratch, left, right, &mut action)?;
+            Ok(action.sink)
         }
     }
 }
@@ -165,13 +164,14 @@ fn lone_columns<'e>(
 
 /// [`Emit`] on a level with a complete side whose every column holds one g
 /// pair, `lone[j]` column `j`'s: a cell is [`cell_pairs`] on its row's f
-/// pairs and that pair, with no column read.
-struct EmitLoneColumns<'a, 'l> {
-    sink: EmitSink<'l>,
+/// pairs and that pair, with no column read. On a sink that writes
+/// coefficients the cursor kernels take the rows whose coefficients are 1.
+struct EmitLoneColumns<'a, S> {
+    sink: S,
     lone: &'a [ChildPair],
 }
 
-impl<L: ChildLookup, R: ChildLookup> CellAction<L, R> for EmitLoneColumns<'_, '_> {
+impl<L: ChildLookup, R: ChildLookup, S: PairSink> CellAction<L, R> for EmitLoneColumns<'_, S> {
     const DENSE_SLAB: bool = true;
     const WHOLE_ROWS: bool = true;
     const ROW_RUNS: bool = true;
@@ -190,8 +190,8 @@ impl<L: ChildLookup, R: ChildLookup> CellAction<L, R> for EmitLoneColumns<'_, '_
             return Ok(0);
         }
         match row.f_pairs.len() {
-            1 => lone_row::<1, L, R>(&mut self.sink, self.lone, row),
-            2 => lone_row::<2, L, R>(&mut self.sink, self.lone, row),
+            1 => lone_row::<1, L, R, S>(&mut self.sink, self.lone, row),
+            2 => lone_row::<2, L, R, S>(&mut self.sink, self.lone, row),
             _ => Ok(0),
         }
     }
@@ -212,6 +212,9 @@ impl<L: ChildLookup, R: ChildLookup> CellAction<L, R> for EmitLoneColumns<'_, '_
 
     #[inline(always)]
     fn cell(&mut self, eng: &Engine, a: CellArgs<'_, '_, L, R>) -> Result<(), OperationError> {
+        if S::COEFS {
+            self.sink.row(a.i);
+        }
         cell_pairs::<_, _, _>(
             (eng, a.ctx),
             (a.j, a.row_base + a.j),
@@ -231,8 +234,8 @@ impl<L: ChildLookup, R: ChildLookup> CellAction<L, R> for EmitLoneColumns<'_, '_
 /// node, and the gate charged for the row as a poll a cell would charge
 /// it.
 #[inline(always)]
-fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup>(
-    sink: &mut EmitSink<'_>,
+fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup, S: PairSink>(
+    sink: &mut S,
     lone: &[ChildPair],
     row: WholeRow<'_, '_, L, R>,
 ) -> Result<usize, OperationError> {
@@ -240,6 +243,7 @@ fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup>(
     let WholeRow {
         row_base,
         f_pairs,
+        ctx,
         node_idx,
         left,
         right,
@@ -249,6 +253,9 @@ fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup>(
     let Ok(f) = <&[ChildPair; K]>::try_from(f_pairs) else {
         return Ok(0);
     };
+    if S::COEFS && !sink.row_ones((row_base - ctx.output_grid_base) / lone.len()) {
+        return Ok(0);
+    }
     let width = lone.len();
     // A cell of one f pair is a node held inline: it writes no pair to the
     // pair arena.
@@ -271,6 +278,10 @@ fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup>(
     // Safety: the row was opened for its cells, which `node_idx` holds.
     unsafe { lone_cells::<K, _, _>(&mut cursor, (left, right), rows, (node_idx, row_base), 0, lone) };
     out.set_cursor(cursor);
+    #[cfg(test)]
+    if S::COEFS {
+        crate::apply::conjoin::tests::count_column::note_dense_counted(7);
+    }
     Ok(width)
 }
 
@@ -396,8 +407,8 @@ unsafe fn lone_cells_apart<const K: usize, L: ChildLookup, R: ChildLookup>(
 /// `due_in`. The first row of more than two f pairs, or that the arenas
 /// have no room for, is left to the row loop with the rows after it.
 #[inline(always)]
-fn lone_rows<L: ChildLookup, R: ChildLookup>(
-    sink: &mut EmitSink<'_>,
+fn lone_rows<L: ChildLookup, R: ChildLookup, S: PairSink>(
+    sink: &mut S,
     lone: &[ChildPair],
     rows: WholeRows<'_, '_, L, R>,
 ) -> Result<usize, OperationError> {
@@ -446,6 +457,9 @@ fn lone_rows<L: ChildLookup, R: ChildLookup>(
         if k > 2 || cursor.node_room() < width || cursor.pair_room() < pairs {
             break;
         }
+        if S::COEFS && !out.row_ones(i) {
+            break;
+        }
         // The row's cells, `k` units each, and the row loop's unit a cell.
         let units = (width * (k + 1)) as u64;
         if units < due {
@@ -472,6 +486,10 @@ fn lone_rows<L: ChildLookup, R: ChildLookup>(
         i += 1;
     }
     out.set_cursor(cursor);
+    #[cfg(test)]
+    if S::COEFS && i > 0 {
+        crate::apply::conjoin::tests::count_column::note_dense_counted(7);
+    }
     gate.add_short(due_at - due);
     Ok(i)
 }

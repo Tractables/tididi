@@ -269,6 +269,7 @@ pub fn under(vtree: &Vtree, t: VtreeIdx, root: VtreeIdx) -> bool {
 /// product of its sides, a marginal side is its count and a leaf side is its
 /// label's truth under the assignment.
 pub fn node_value(f: &Tdd, id: TddNodeId, rejected: &dyn Fn(TddNodeId) -> bool, assignment: &[bool]) -> BigUint {
+    let f = &*crate::test_helpers::check::uncounted(f);
     fn side(
         f: &Tdd, rejected: &dyn Fn(TddNodeId) -> bool, assignment: &[bool],
         memo: &mut HashMap<TddNodeId, BigUint>, child: VtreeIdx, raw: EncodedChildRef,

@@ -4,6 +4,7 @@ use super::identity::level_marginal_is_constant_true;
 mod borrowed;
 mod cap;
 mod complete;
+pub(crate) mod count_column;
 mod conjunction;
 mod described_sums;
 pub(in crate::apply::conjoin) mod i1_routes;

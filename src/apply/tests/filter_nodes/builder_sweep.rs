@@ -102,10 +102,12 @@ fn copy_markers(g: &mut Tdd, f: &Tdd) {
 }
 
 /// Satisfiable structural and marginal operands, each with a sparse
-/// rejection.
+/// rejection; with their coefficients written as copies, the form the
+/// public entry gives the sweep.
 fn cases() -> impl Iterator<Item = (Tdd, impl Fn(TddNodeId) -> bool)> {
     let marginal = marginal_diagrams(0xb5e2, 80, 8..12).into_iter().map(|(f, _)| f);
-    random_diagrams(0xb5e1, 60, 8..13).into_iter().chain(marginal).filter(|f| !f.is_zero()).enumerate()
+    random_diagrams(0xb5e1, 60, 8..13).into_iter().chain(marginal).filter(|f| !f.is_zero())
+        .map(|f| crate::test_helpers::check::uncounted(&f).into_owned()).enumerate()
         .map(|(k, f)| { let keep = sparing_output(&f, k as u64, 10); (f, keep) })
 }
 

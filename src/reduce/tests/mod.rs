@@ -37,6 +37,7 @@ fn edited_marginal_diagram(eng: &Engine) -> crate::Tdd {
 }
 
 mod canonicity;
+pub(crate) mod count_column;
 mod close;
 mod fixpoint;
 mod marginal;

@@ -163,6 +163,8 @@ fn add_on(eng: &Engine, f: Tdd, g: Tdd) -> Result<Tdd, OperationError> {
         return overlay_on(eng, Overlay::Add, f, g);
     }
     let [f, g] = crate::apply::extend::on_one_sharing(eng, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
+    let f = Tdd::uncounted(eng.limits(), Cow::Owned(f))?.into_owned();
+    let g = Tdd::uncounted(eng.limits(), Cow::Owned(g))?.into_owned();
     eng.limits().check_stop()?;
     let mut result = match (f.is_zero(), g.is_zero()) {
         (true, _) => g,

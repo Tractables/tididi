@@ -23,8 +23,8 @@ use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 /// # Errors
 ///
 /// `Err(OperationError::OverBudget)` when `lim` refuses the move of an
-/// implicit parent's references; the leaf and its parent are then as they
-/// were.
+/// implicit parent's references, or the list of a counted parent's scaled
+/// pairs; the leaf and its parent are then as they were.
 pub(crate) fn marginalize_leaf_inline(
     lim: &Limits,
     tdd: &mut Tdd,
@@ -38,8 +38,12 @@ pub(crate) fn marginalize_leaf_inline(
     // The inline range must hold the largest leaf count (One→2).
     const _: () = assert!(crate::diagram::MARGINAL_INLINE_MAX >= 2);
     if let Some((parent, side)) = structural_parent(&tdd.levels, vtree, leaf) {
+        let scaled = scaled_leaf_counts(lim, &tdd.levels[parent.idx()], side)?;
         tdd.rewrite_level(parent, |plevel| {
             inline_leaf_refs_at_parent(lim, plevel, side)?;
+            if plevel.pair_counts_column().is_some() {
+                plevel.settle_counted_side(side, &scaled);
+            }
             plevel.set_has_value_refs(side, true);
             Ok::<(), OperationError>(())
         })?;
@@ -48,6 +52,32 @@ pub(crate) fn marginalize_leaf_inline(
     // at the parent).
     tdd.levels[leaf.idx()].become_marginal(Vec::new(), None);
     Ok(())
+}
+
+/// The arena slot of each pair of `plevel` with a coefficient above 1, with
+/// the inline reference to its leaf's count times that coefficient, the
+/// value the pair names once the leaf is summed out.
+///
+/// # Errors
+///
+/// `Err(OperationError::OverBudget)` where some product does not fit
+/// inline: the leaf's store stays empty, and writing that pair as copies
+/// takes at least 2^29 of them.
+fn scaled_leaf_counts(lim: &Limits, plevel: &TddLevel, side: ChildSide) -> Result<Vec<(usize, u32)>, OperationError> {
+    let mut scaled = Vec::new();
+    if plevel.pair_counts_column().is_none() {
+        return Ok(scaled);
+    }
+    for (slot, pair, c) in plevel.counted_slots() {
+        let label = side.pick(pair.left, pair.right).0;
+        debug_assert!(label <= 2, "a pair names a leaf label");
+        let crate::value::CountRead::Fast(c) = c else { return Err(OperationError::OverBudget) };
+        let Some(raw) = leaf_count(LeafLabel::from_idx(label as usize)).checked_mul(c).and_then(ValueRef::inline_raw) else {
+            return Err(OperationError::OverBudget);
+        };
+        lim.try_push(&mut scaled, (slot, raw))?;
+    }
+    Ok(scaled)
 }
 
 /// `leaf`'s parent and the side `leaf` sits on, when the parent's level is

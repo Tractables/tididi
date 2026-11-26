@@ -14,7 +14,7 @@ mod data;
 mod plan;
 mod rewrite;
 
-use data::{InOrder, in_order_pairs, rebuild_in_order, rebuild_level, reserve_rebuilt};
+use data::{InOrder, in_order_pairs, rebuild_counted, rebuild_in_order, rebuild_level, reserve_rebuilt};
 pub(in crate::reduce::contract) use plan::{GroupAction, GroupPlan};
 use plan::{MergePolicy, compute_has_marginal_below_into, plan_groups};
 use rewrite::rewrite_parent;
@@ -155,7 +155,7 @@ pub(super) fn contract_twins(
         gather_words(bufs, tdd.levels[t1.idx()].nodes.stored());
     }
     let arenas = reserve_rebuilt(lim, &tdd.levels[t1.idx()], remap, bufs, unnamed, in_order)?;
-    let t1_pairs = arenas.live;
+    let mut t1_pairs = arenas.live;
     let parent_room = match tdd.levels[parent.idx()].pairs.implicit() {
         Some(_) => Some(tdd.levels[parent.idx()].store_room(lim)?),
         None => None,
@@ -186,6 +186,13 @@ pub(super) fn contract_twins(
             }
         }
     }
+    // Under a marginal child the record is pair fusion's, which a union of
+    // members can undo; elsewhere it says no node repeats a pair, which the
+    // counted rebuild keeps (below).
+    let collected = tdd.dirty.is_fused(t1.0) && {
+        let (left, right) = tdd.vtree.children(t1);
+        !tdd.levels[left.idx()].is_marginal() && !tdd.levels[right.idx()].is_marginal()
+    };
     if merged_members == 0 {
         tdd.invalidate_shrunk(t1);
     } else {
@@ -223,6 +230,22 @@ pub(super) fn contract_twins(
                 check_disjoint,
             );
         }
+        None if tdd.levels[t1.idx()].pair_counts_column().is_some() => {
+            t1_pairs = rebuild_counted(lim, &mut tdd.levels[t1.idx()], arenas, remap, bufs)?;
+            // Each union is collected and every other survivor copied, and
+            // the merge renames no reference of t1 into its children.
+            if collected {
+                tdd.dirty.keep_fused(t1.0);
+                #[cfg(test)]
+                tests::counted::note_kept();
+                debug_assert_eq!(
+                    tdd.levels[t1.idx()].clone().collect_pair_counts(&crate::limits::Limits::new()).ok(),
+                    Some(0),
+                    "count level {} kept its record through a twin merge and repeats a pair",
+                    t1.0
+                );
+            }
+        }
         None => rebuild_level(
             &mut tdd.levels[t1.idx()],
             arenas,
@@ -235,8 +258,7 @@ pub(super) fn contract_twins(
     // leaves in node order, stay so for the rest of the sweep
     // (`Listing::ordered`), and a later rewrite of either reads no order.
     let known = !diagram_marginal && listing.ordered(parent.idx());
-    let (ordered, parent_pairs) =
-        rewrite_parent(tdd, parent, t1_side, remap, parent_room, known);
+    let (ordered, parent_pairs) = rewrite_parent(lim, tdd, parent, t1_side, remap, parent_room, known)?;
     if !diagram_marginal {
         listing.set_ordered(t1.idx());
         if ordered {
@@ -259,7 +281,8 @@ pub(super) fn contract_twins(
         tdd.output.local = survivor(&remap.final_remap, tdd.output.local.idx());
     }
     // The merge's two levels are left their live pairs: t1's counted as
-    // its arenas were reserved, the parent's as it was rewritten.
+    // its arenas were reserved, or as collected on a counted level, the
+    // parent's as it was rewritten.
     tdd.levels[t1.idx()].leave_live_pairs(t1_pairs);
     tdd.levels[parent.idx()].leave_live_pairs(parent_pairs);
     Ok(merged_members + unnamed.len())

@@ -1,5 +1,6 @@
 use super::*;
 
+pub(crate) mod counted_home;
 mod home;
 mod home_root;
 mod projection;
@@ -42,14 +43,14 @@ impl crate::vtree::Vtree {
     ///
     /// [`TddBuildError::MissingVariableWeight`] when the table has no weight
     /// for a leaf's variable; [`TddBuildError::IncompatibleWeights`] on a
-    /// home's root or a projection, and on a root that already has other
-    /// weights.
+    /// home's root or a projection, on a counted root, and on a root that
+    /// already has other weights.
     pub(crate) fn with_weights(mut self, weights: crate::diagram::Weights) -> Result<Vtree, crate::diagram::TddBuildError> {
-        if self.home.is_some() || self.is_home() || self.weights().is_some_and(|own| *own != weights) {
+        if self.home.is_some() || self.is_home() || self.index.form().1 || self.weights().is_some_and(|own| *own != weights) {
             return Err(crate::diagram::TddBuildError::IncompatibleWeights);
         }
         weights.check_variables(self.leaf_bottomup().map(|(_, var)| var))?;
-        self.index = super::home::RootIndex::new(None, Some(weights));
+        self.index = super::home::RootIndex::new(None, Some(weights), false);
         Ok(self)
     }
 }

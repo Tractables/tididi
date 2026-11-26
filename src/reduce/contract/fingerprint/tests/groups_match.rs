@@ -1200,3 +1200,105 @@ fn a_screened_twin_free_level_lists_its_unnamed_nodes() {
         }
     }
 }
+
+/// Counted parent levels with planted twin classes: a class's coefficient
+/// on a context is now and then split over records of 1 in the same parent
+/// node, and every parent node's records are shuffled, so twins differ as
+/// written. Some rounds give each node one context, one of them past the
+/// single-entry width. The search finds the groups a listing of every
+/// node's contexts, coefficients summed, gives.
+#[test]
+fn counted_levels_are_grouped_by_contexts_and_coefficients() {
+    let eng = Engine::new();
+    let vtree = Arc::new(Vtree::balanced(4));
+    let root = VtreeIdx((vtree.num_nodes() - 1) as u32);
+    let (v_left, v_right) = vtree.children(root);
+    let mut rng = Lcg::new(41);
+    let mut scratch = ContractScratch::default();
+    let (mut with_groups, mut split, mut singles) = (0, 0, 0);
+    for round in 0..rounds(40, 4) {
+        let wide = round == 37;
+        let single = wide || round % 4 == 1;
+        let width = if wide { groups::SINGLE_ENTRY_MIN_WIDTH as u32 + 999 } else { 2 + rng.below(2000) as u32 };
+        let siblings = 1 + rng.below(4) as u32;
+        let parents = 1 + rng.below(6);
+        let classes = 1 + rng.below(u64::from(width) / 3 + 1);
+        let contexts: Vec<Vec<(usize, u32, u32)>> = (0..classes)
+            .map(|_| {
+                let k = if single { 1 } else { 1 + rng.below(3) };
+                let mut ctx: Vec<_> = (0..k)
+                    .map(|_| (rng.below(parents) as usize, rng.below(u64::from(siblings)) as u32, 1 + rng.below(3) as u32))
+                    .collect();
+                ctx.sort_unstable();
+                ctx.dedup_by_key(|&mut (p, s, _)| (p, s));
+                ctx
+            })
+            .collect();
+        let mut by_parent: Vec<Vec<(ChildPair, u32)>> = vec![Vec::new(); parents as usize];
+        for t in 0..width {
+            for &(p, s, c) in &contexts[rng.below(classes) as usize] {
+                let pair = ChildPair::new(NodeIdx(t), NodeIdx(s));
+                if !single && c > 1 && rng.below(3) == 0 {
+                    split += 1;
+                    by_parent[p].extend((0..c).map(|_| (pair, 1)));
+                } else {
+                    by_parent[p].push((pair, c));
+                }
+            }
+        }
+        by_parent.retain(|records| !records.is_empty());
+        for records in &mut by_parent {
+            for i in (1..records.len()).rev() {
+                records.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+        }
+        let mut levels = empty_levels(&vtree, (v_left, width), (v_right, siblings));
+        levels[root.idx()] = TddLevel::build_counted(eng.limits(), &TddLevel::new(), by_parent.len(), |i, buf, _| {
+            buf.extend_from_slice(&by_parent[i]);
+            Ok(())
+        })
+        .expect("build_counted");
+        let parent = &levels[root.idx()];
+        if parent.pair_counts_column().is_none() {
+            continue;
+        }
+        let mut listed: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); width as usize];
+        parent.for_each_counted_node(|p, pairs, cs| {
+            for (pair, &c) in pairs.iter().zip(cs) {
+                listed[pair.left.0 as usize].push((p as u32, pair.right.0, c));
+            }
+        });
+        let mut by_contexts: HashMap<Vec<(u32, u32, u32)>, Vec<u32>> = HashMap::new();
+        for (t, mut ctx) in listed.into_iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            ctx.sort_unstable();
+            let mut summed: Vec<(u32, u32, u32)> = Vec::new();
+            for (p, s, c) in ctx {
+                match summed.last_mut() {
+                    Some(last) if (last.0, last.1) == (p, s) => last.2 += c,
+                    _ => summed.push((p, s, c)),
+                }
+            }
+            by_contexts.entry(summed).or_default().push(t as u32);
+        }
+        let mut want: Vec<Vec<u32>> = by_contexts.into_values().filter(|g| g.len() > 1).collect();
+        want.sort();
+        let entries = ContextEntries { parent_level: parent, t1_side: ChildSide::Left, early_stop: round % 2 == 0 };
+        assert!(entries.counted());
+        if single {
+            singles += 1;
+            scratch.flat_groups.clear();
+            scratch.group_starts.clear();
+            let found = groups::group_single_entries(&eng, &entries, width as usize, &mut scratch)
+                .expect("group_single_entries")
+                .expect("one context a node is grouped by sorting");
+            assert_eq!(found, !want.is_empty(), "round {round}");
+            assert_eq!(if found { scratch_groups(&scratch) } else { Vec::new() }, want, "round {round}");
+        }
+        let found = group_twins_by_entries(&eng, &entries, width as usize, &mut scratch).expect("group_twins_by_entries");
+        let got = if found { scratch_groups(&scratch) } else { Vec::new() };
+        assert_eq!(got, want, "round {round}");
+        with_groups += usize::from(found);
+    }
+    assert!(cfg!(miri) || (with_groups > 20 && split > 100 && singles >= 8),
+        "with groups {with_groups}, split {split}, singles {singles}");
+}

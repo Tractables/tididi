@@ -274,6 +274,24 @@ impl Engine {
     }
 
     /// The model count over the leaves of the diagram's own vtree.
+    /// The model count of a diagram with a count column, by the value
+    /// domain's fold, which reads the coefficients.
+    fn counted_model_count(&self, tdd: &Tdd) -> Result<BigUint, OperationError> {
+        use crate::value::{FoldInput, IntFold, Retention, ValueDomain};
+        let n = tdd.vtree.num_nodes();
+        let mut computed: Vec<Option<CountVec>> = Vec::new();
+        self.limits().reserve_exact(&mut computed, n)?;
+        computed.resize_with(n, || None);
+        let marginal = |i: usize| tdd.levels[i].is_marginal();
+        let root = tdd.output.vtree;
+        let input = FoldInput { vtree: &tdd.vtree, levels: &tdd.levels, store: &() };
+        let mut gate = self.limits().gate();
+        IntFold::ensure(self, root, input, &mut computed, &marginal, Retention::All, |units| gate.poll(units))?;
+        gate.flush()?;
+        let col = computed[root.idx()].as_ref().expect("the output's level is structural where a count column is");
+        Ok(col.get(tdd.output.local.idx()).to_biguint())
+    }
+
     fn own_model_count(&self, tdd: &Tdd) -> Result<BigUint, OperationError> {
         let _op = self.limits().enter()?;
         if tdd.is_zero() { return Ok(BigUint::ZERO); }
@@ -288,6 +306,9 @@ impl Engine {
             if counts.any() {
                 return self.model_count_from_kept(tdd, counts);
             }
+        }
+        if tdd.has_pair_counts() {
+            return self.counted_model_count(tdd);
         }
         // The shared counter fold with no pin storage, releasing each child
         // column once its parent has read it.

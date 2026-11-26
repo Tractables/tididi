@@ -30,15 +30,15 @@ use num_traits::ToPrimitive;
 use crate::Engine;
 use crate::build::constant_without_leaf;
 use crate::diagram::{
-    rewrite_stored_side, ChildDecoder, ChildPair, ChildSide, EncodedChildRef, EncodedNode, LevelCounts, NodeIdx, StoreRoom, Tdd, TddLevel, TddNodeId,
+    rewrite_stored_side, ChildDecoder, ChildPair, ChildSide, EncodedChildRef, EncodedNode, LevelCounts, NodeIdx, PairCount, StoreRoom, Tdd, TddLevel, TddNodeId,
     NEG_LEAF_IDX, ONE_LEAF_IDX, POS_LEAF_IDX, ValueRef,
 };
 use rustc_hash::FxHashMap;
 
 use crate::diagram::{weight_key, MarginalStorage, WeightKey};
 use crate::limits::{OperationError, PollGate};
-use crate::value::slots::{push_count_slot, sum_marginal_counts};
-use crate::value::{Count, CountRead, CountVec};
+use crate::value::slots::push_count_slot;
+use crate::value::{Count, CountRead, CountVec, IntFold};
 use crate::vtree::{Home, Vtree, VtreeIdx, VtreeNode};
 
 /// A node of `e` that no node of its chain's top holds.
@@ -163,7 +163,7 @@ pub(crate) fn keeps_every_leaf(f: &Tdd) -> bool {
         return f.output.local != ONE_LEAF_IDX;
     }
     vtree.internal_bottomup().all(|(t, left, right)| {
-        let Some(first) = f.levels[t.idx()].pairs_iter_of_idx(0).next() else { return false };
+        let Some((first, _)) = f.levels[t.idx()].counted_pairs_of_idx(0).next() else { return false };
         [(left, ChildSide::Left), (right, ChildSide::Right)]
             .into_iter()
             .all(|(c, side)| !vtree.node(c).is_leaf() || side_ref(first, side) != ONE_LEAF_IDX.0)
@@ -305,7 +305,7 @@ impl Shape {
                 shape.adds[t.idx()] = true;
                 continue;
             }
-            let first = level.pairs_iter_of_idx(0).next().expect("a node holds a pair");
+            let first = level.counted_pairs_of_idx(0).next().expect("a node holds a pair").0;
             let marginal = |c: VtreeIdx| summed && f.levels[c.idx()].is_marginal();
             let over_values = |c: VtreeIdx| marginal(c) || shape.values.get(c.idx()).is_some_and(|v| !v.is_empty());
             // A region whose sibling stands for values is kept: dropping it
@@ -341,7 +341,7 @@ impl Shape {
                 (false, false) => {
                     // A node of a level whose subtree goes is true only with
                     // one pair; more stand for a multiple a full region held.
-                    if summed && full_under[t.idx()] && (0..level.slot_count()).any(|i| level.pairs_iter_of_idx(i).len() > 1) {
+                    if summed && full_under[t.idx()] && (0..level.slot_count()).any(|i| held_pairs(level, i) > 1) {
                         shape.multiplied = true;
                     }
                     Kind::True
@@ -368,16 +368,15 @@ impl Shape {
                         let mut held = Vec::new();
                         lim.try_resize(&mut held, level.slot_count(), 0u8)?;
                         for (i, h) in held.iter_mut().enumerate() {
-                            let pairs = level.pairs_iter_of_idx(i);
-                            gate.poll(pairs.len() as u64)?;
-                            let mut read = 0;
-                            for p in pairs.filter(|&p| Some(side_ref(p, other(side))) != twin) {
-                                read += 1;
+                            gate.poll(level.pair_count_at(i) as u64)?;
+                            let mut read = 0u64;
+                            for (p, k) in level.counted_pairs_of_idx(i).filter(|&(p, _)| Some(side_ref(p, other(side))) != twin) {
+                                read = read.saturating_add(level.coef_u64(k).unwrap_or(u64::MAX));
                                 let bits = shape.bits(vtree, c, side_ref(p, side));
                                 // With every region kept, a level over a chain
                                 // to a leaf has no summed-out level under it
                                 // and holds no label twice.
-                                shape.multiplied |= summed && !keep_full && *h & bits != 0;
+                                shape.multiplied |= summed && !keep_full && (*h & bits != 0 || k > 1);
                                 *h |= bits;
                             }
                             shape.merged |= read > 1;
@@ -417,10 +416,9 @@ impl Shape {
         let mut held = Vec::new();
         eng.limits().reserve_exact(&mut held, level.slot_count())?;
         for i in 0..level.slot_count() {
-            let pairs = level.pairs_iter_of_idx(i);
-            gate.poll(pairs.len() as u64)?;
-            let mut pairs = pairs.filter(|&p| Some(side_ref(p, other(side))) != twin);
-            let (Some(p), None) = (pairs.next(), pairs.next()) else {
+            gate.poll(level.pair_count_at(i) as u64)?;
+            let mut pairs = level.counted_pairs_of_idx(i).filter(|&(p, _)| Some(side_ref(p, other(side))) != twin);
+            let (Some((p, 1)), None) = (pairs.next(), pairs.next()) else {
                 held.clear();
                 self.regroup(eng, f, t, c, side, &mut held, gate)?;
                 return Ok(held);
@@ -456,11 +454,12 @@ impl Shape {
         let (level, below) = (&f.levels[t.idx()], &self.values[c.idx()]);
         let twin = negative_half(vtree, t, side);
         let mut refs = Vec::new();
-        let mut node_refs = |i: usize, refs: &mut Vec<u32>| -> Result<(), OperationError> {
+        // Each reference with the coefficient of the pair that holds it.
+        let mut node_refs = |i: usize, refs: &mut Vec<(u32, PairCount)>| -> Result<(), OperationError> {
             refs.clear();
-            for p in level.pairs_iter_of_idx(i).filter(|&p| Some(side_ref(p, other(side))) != twin) {
+            for (p, k) in level.counted_pairs_of_idx(i).filter(|&(p, _)| Some(side_ref(p, other(side))) != twin) {
                 let r = side_ref(p, side);
-                lim.try_push(refs, if below.is_empty() { r } else { below[r as usize] })?;
+                lim.try_push(refs, (if below.is_empty() { r } else { below[r as usize] }, k))?;
             }
             gate.poll(refs.len() as u64)
         };
@@ -470,7 +469,12 @@ impl Shape {
             let mut slots: FxHashMap<Count, u32> = FxHashMap::default();
             for i in 0..level.slot_count() {
                 node_refs(i, &mut refs)?;
-                let sum = sum_marginal_counts(counts, &refs);
+                // The coefficient rides as the right side, read as a count.
+                let sum = IntFold::fold(
+                    refs.iter().map(|&(r, k)| ChildPair::new(EncodedChildRef::from_raw(r), EncodedChildRef::from_raw(k))),
+                    |r| counts.read(ChildDecoder::marginal(), r),
+                    |k| level.coef(k.raw()),
+                );
                 let inline = match sum {
                     Count::Fast(v) => ValueRef::inline_raw(v),
                     Count::Big(_) => None,
@@ -497,10 +501,12 @@ impl Shape {
             for i in 0..level.slot_count() {
                 node_refs(i, &mut refs)?;
                 let mut sum = ws.wzero();
-                for &raw in &refs {
+                for &(raw, k) in &refs {
                     let r = EncodedChildRef::from_raw(raw);
                     if !r.is_reserved() {
-                        sum.add_assign(&values[ChildDecoder::marginal().index(r)]);
+                        for _ in 0..k {
+                            sum.add_assign(&values[ChildDecoder::marginal().index(r)]);
+                        }
                     }
                 }
                 let key = weight_key(&sum);
@@ -532,6 +538,11 @@ impl Shape {
     }
 }
 
+/// The pairs node `i` of `level` holds, each as many times as its coefficient.
+fn held_pairs(level: &TddLevel, i: usize) -> u64 {
+    level.counted_pairs_of_idx(i).map(|(_, k)| level.coef_u64(k).unwrap_or(u64::MAX)).fold(0, u64::saturating_add)
+}
+
 /// Whether every reference into integer region `t` from its parent's pairs
 /// names 2^|extent|: the region is then true over its extent and is dropped,
 /// its variables free again. A weighted region is never dropped: with signed
@@ -547,9 +558,8 @@ fn names_only_full_counts(f: &Tdd, t: VtreeIdx, gate: &mut PollGate<'_>) -> Resu
     let side = if vtree.children(parent).0 == t { ChildSide::Left } else { ChildSide::Right };
     let (decoder, above) = (level.child_decoder(), &f.levels[parent.idx()]);
     for i in 0..above.slot_count() {
-        let pairs = above.pairs_iter_of_idx(i);
-        gate.poll(pairs.len() as u64)?;
-        for p in pairs {
+        gate.poll(above.pair_count_at(i) as u64)?;
+        for (p, _) in above.counted_pairs_of_idx(i) {
             let full = match decoder.value(EncodedChildRef::from_raw(side_ref(p, side))) {
                 ValueRef::Inline(v) => width < 32 && v == 1 << width,
                 ValueRef::Slot(slot) => full_slot(slot),
@@ -574,16 +584,26 @@ fn distinct_forms(held: &[u8]) -> bool {
     !(seen[usize::from(BOTH)] && (seen[usize::from(POS)] || seen[usize::from(NEG)]))
 }
 
-/// Whether two pairs of `level`, in one node or in two, are equal.
+/// Whether `level` holds a pair twice: two equal pairs, in one node or in
+/// two, or one pair with a coefficient above 1.
 #[cold]
 #[inline(never)]
-fn repeats_a_pair(eng: &Engine, level: &TddLevel, gate: &mut PollGate<'_>) -> Result<bool, OperationError> {
+pub(super) fn repeats_a_pair(eng: &Engine, level: &TddLevel, gate: &mut PollGate<'_>) -> Result<bool, OperationError> {
+    let lim = eng.limits();
     let mut pairs = Vec::new();
-    eng.limits().reserve_exact(&mut pairs, level.pair_counts().sum())?;
-    level.for_each_node_pair(|_, p| pairs.push((p.left.raw(), p.right.raw())));
+    lim.reserve_exact(&mut pairs, level.pair_counts().sum())?;
+    let mut multiple = false;
+    for i in 0..level.nodes().len() {
+        for (p, k) in level.counted_pairs_of_idx(i) {
+            multiple |= k > 1;
+            pairs.push(p);
+        }
+    }
     gate.poll(pairs.len() as u64)?;
-    pairs.sort_unstable();
-    Ok(pairs.windows(2).any(|w| w[0] == w[1]))
+    if multiple {
+        return Ok(true);
+    }
+    crate::diagram::repeats_a_pair(lim, &pairs, &mut Vec::new())
 }
 
 /// How the level of an own internal node is had from the levels of `f`.
@@ -650,6 +670,11 @@ pub(crate) fn trim(eng: &Engine, f: &mut Tdd, home: &Home, dropped: Option<&[Vtr
         return Ok(true);
     }
     let summed = f.has_marginal_level();
+    // Without a summed-out level the reads below find a multiple only as a
+    // repeated pair.
+    if !summed {
+        f.expand_pair_counts(lim)?;
+    }
     // A dropped node that holds what it keeps more than once stands for a
     // multiple of it. Above a summed-out level the chain's end holds the
     // multiple as a repeated pair; elsewhere only a full region the drop
@@ -964,11 +989,10 @@ fn merge(
         let level = &f.levels[t.idx()];
         for (i, &o) in owner.iter().enumerate() {
             if o != UNNAMED {
-                let pairs = level.pairs_iter_of_idx(i);
-                gate.poll(pairs.len() as u64)?;
-                for p in pairs.filter(|&p| Some(side_ref(p, other(side))) != twin) {
+                gate.poll(level.pair_count_at(i) as u64)?;
+                for (p, k) in level.counted_pairs_of_idx(i).filter(|&(p, _)| Some(side_ref(p, other(side))) != twin) {
                     let named = &mut below[side_ref(p, side) as usize];
-                    if *named != UNNAMED {
+                    if *named != UNNAMED || k > 1 {
                         gate.flush()?;
                         return merge_counted(eng, f, shape, top, end, sides, keep_full);
                     }
@@ -1057,9 +1081,9 @@ fn merge_counted(
         for o in 0..width {
             let from = next.len();
             for &(i, k) in &members[starts[o] as usize..starts[o + 1] as usize] {
-                let pairs = level.pairs_iter_of_idx(i as usize);
-                gate.poll(pairs.len() as u64)?;
-                for p in pairs.filter(|&p| Some(side_ref(p, other(side))) != twin) {
+                gate.poll(level.pair_count_at(i as usize) as u64)?;
+                for (p, c) in level.counted_pairs_of_idx(i as usize).filter(|&(p, _)| Some(side_ref(p, other(side))) != twin) {
+                    let k = level.coef_u64(c).and_then(|c| k.checked_mul(c)).ok_or(OperationError::OverBudget)?;
                     lim.try_push(&mut next, (side_ref(p, side), k))?;
                 }
             }
@@ -1094,8 +1118,8 @@ fn merge_counted(
 }
 
 /// `end`'s level in `top`'s numbering: node `o` holds the pairs of each node
-/// of `members[starts[o]..starts[o + 1]]` as many times as it is listed with,
-/// their sides read through `sides`.
+/// of `members[starts[o]..starts[o + 1]]`, their coefficients multiplied by
+/// the multiplicity it is listed with, their sides read through `sides`.
 fn built(
     eng: &Engine,
     f: &Tdd,
@@ -1111,20 +1135,29 @@ fn built(
         Some(map) => NodeIdx(map[r.raw() as usize]).into(),
         None => r,
     };
-    let mut level = TddLevel::new();
-    let mut pairs = Vec::new();
-    for range in starts.windows(2) {
-        pairs.clear();
-        for &(j, k) in &members[range[0] as usize..range[1] as usize] {
-            for _ in 0..k {
-                for p in source.pairs_iter_of_idx(j as usize) {
-                    lim.try_push(&mut pairs, ChildPair::new(side(&sides[0], p.left), side(&sides[1], p.right)))?;
+    // Off a counted vtree every pair is a copy.
+    let column_on = f.vtree().counted();
+    let mut level = TddLevel::build_counted(lim, source, starts.len() - 1, |o, pairs, column| {
+        for &(j, k) in &members[starts[o] as usize..starts[o + 1] as usize] {
+            for (p, c) in source.counted_pairs_of_idx(j as usize) {
+                let p = ChildPair::new(side(&sides[0], p.left), side(&sides[1], p.right));
+                if column_on {
+                    let c = match source.coef(c) {
+                        CountRead::Fast(c) => c.checked_mul(u128::from(k)).map_or_else(|| Count::Big(num_bigint::BigUint::from(c) * k), Count::from_u128),
+                        CountRead::Big(c) => Count::Big(c * k),
+                    };
+                    lim.try_push(pairs, (p, column.word(lim, c)?))?;
+                    continue;
+                }
+                let copies = source.coef_u64(c).and_then(|c| k.checked_mul(c)).ok_or(OperationError::OverBudget)?;
+                for _ in 0..copies {
+                    lim.try_push(pairs, (p, 1))?;
                 }
             }
         }
-        gate.poll(pairs.len() as u64)?;
-        level.push_node(lim, &pairs)?;
-    }
+        gate.poll(pairs.len() as u64)
+    })?;
+    level.value_ref_sides = 0;
     gate.flush()?;
     Ok(Form::Built(level))
 }

@@ -203,6 +203,7 @@ impl TddLevel {
             && pairs < 1 << 31
             && nodes != 0
             && self.pairs.implicit().is_none()
+            && self.pairs.counts().is_none()
             && !stored_levels_forced()
             && matches!(self.state, LevelState::Structural(_))
             && {

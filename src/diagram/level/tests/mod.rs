@@ -1,6 +1,30 @@
 use super::*;
 
+mod count_column_runs;
+mod pair_repeats;
 mod support;
+
+/// `CountColumn::extend_at` reads each place as `get` does, over a run of
+/// slots that crosses chunks, one of them absent.
+#[test]
+fn coefficients_read_at_ascending_places_match_get() {
+    let eng = crate::Engine::new();
+    let chunk = pair_counts::COUNT_CHUNK;
+    let mut column = CountColumn::default();
+    for slot in (chunk - 5..chunk + 9).chain(3 * chunk..3 * chunk + 4) {
+        column.set(eng.limits(), slot, 2 + slot as PairCount % 7).unwrap();
+    }
+    let start = chunk - 6;
+    let places: Vec<u32> = [0, 1, 1, 4, 6, 7, 14, 15, chunk + 9, 2 * chunk + 6, 2 * chunk + 8, 2 * chunk + 8]
+        .iter()
+        .map(|&j| j as u32)
+        .collect();
+    let mut read = Vec::new();
+    column.extend_at(start, &places, &mut read);
+    let want: Vec<PairCount> = places.iter().map(|&j| column.get(start + j as usize)).collect();
+    assert_eq!(read, want);
+    assert!(want.contains(&1) && want.iter().any(|&c| c > 1));
+}
 
 /// Growing a pair list charges each arena's capacity increase exactly once.
 #[test]

@@ -18,7 +18,8 @@ impl Engine {
         let _op = self.limits().enter()?;
         f.require_structure()?;
         g.require_structure()?;
-        let [f, g] = crate::apply::extend::on_one(self, [Cow::Borrowed(f), Cow::Borrowed(g)])?;
+        let (f, g) = (Tdd::uncounted(self.limits(), Cow::Borrowed(f))?, Tdd::uncounted(self.limits(), Cow::Borrowed(g))?);
+        let [f, g] = crate::apply::extend::on_one(self, [f, g])?;
         if f.is_zero() || g.is_zero() {
             return Ok(f.is_zero() == g.is_zero());
         }

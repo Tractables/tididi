@@ -660,6 +660,7 @@ impl crate::Engine {
         f: Tdd,
         clause: &[L],
     ) -> Result<Tdd, OperationError> {
+        let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         conjoin_clause_on(self, f, clause)
     }
 }

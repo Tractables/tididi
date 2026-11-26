@@ -16,7 +16,7 @@
 use crate::diagram::Pass;
 use crate::Engine;
 use crate::diagram::ChildSide;
-use crate::diagram::{EncodedChildRef, ChildPair, NodeKind, Tdd, ONE_LEAF_IDX, POS_LEAF_IDX, NEG_LEAF_IDX};
+use crate::diagram::{EncodedChildRef, ChildPair, NodeKind, Tdd, TddLevel, ONE_LEAF_IDX, POS_LEAF_IDX, NEG_LEAF_IDX};
 use crate::limits::{Limits, OperationError, Transient};
 use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 
@@ -129,6 +129,9 @@ fn try_contract_leaf_twins(
 ) -> Result<bool, OperationError> {
     let level = &tdd.levels[parent_vi.idx()];
     if level.slot_count() == 0 { return Ok(false); }
+    if level.pair_counts_column().is_some() {
+        return try_contract_counted(eng.limits(), level, side);
+    }
     // A stored level's nodes are read as slices of its arena.
     let Some(stored) = level.stored() else {
         return try_contract_described(eng, tdd, parent_vi, side);
@@ -312,6 +315,57 @@ fn classify(
     Ok(finish_classify(pos, neg, has_one))
 }
 
+/// [`try_contract_leaf_twins`] on a level with a count column: a node's
+/// `Pos` and `Neg` partners are compared as multisets, each partner with the
+/// sum of its pairs' coefficients.
+fn try_contract_counted(lim: &Limits, level: &TddLevel, side: ChildSide) -> Result<bool, OperationError> {
+    let mut pos: Transient<'_, Vec<(EncodedChildRef, u64)>> = Transient::new(lim, Vec::new());
+    let mut neg: Transient<'_, Vec<(EncodedChildRef, u64)>> = Transient::new(lim, Vec::new());
+    let mut any_literal = false;
+    for i in 0..level.nodes().len() {
+        pos.clear();
+        neg.clear();
+        let mut has_one = false;
+        for (p, c) in level.counted_pairs_of_idx(i) {
+            let (label, partner) = split_leaf_side(p, side);
+            // A coefficient past `u64` leaves the level as it is.
+            let Some(c) = level.coef_u64(c) else { return Ok(false) };
+            if label == POS_LEAF_IDX.into() {
+                lim.try_push(&mut pos, (partner, c))?;
+            } else if label == NEG_LEAF_IDX.into() {
+                lim.try_push(&mut neg, (partner, c))?;
+            } else if label == ONE_LEAF_IDX.into() {
+                has_one = true;
+            } else {
+                return Ok(false);
+            }
+        }
+        let has_literal = !pos.is_empty() || !neg.is_empty();
+        if has_literal && has_one {
+            return Ok(false);
+        }
+        let mut past = false;
+        for list in [&mut *pos, &mut *neg] {
+            list.sort_unstable_by_key(|&(r, _)| r);
+            list.dedup_by(|later, kept| {
+                let same = later.0 == kept.0;
+                if same {
+                    kept.1 = kept.1.checked_add(later.1).unwrap_or_else(|| {
+                        past = true;
+                        0
+                    });
+                }
+                same
+            });
+        }
+        if past || *pos != *neg {
+            return Ok(false);
+        }
+        any_literal |= has_literal;
+    }
+    Ok(any_literal)
+}
+
 /// Whether `parent`'s level holds a node and every node names its leaf on
 /// `side` by a literal only, holding `(Pos, S)` exactly as often as
 /// `(Neg, S)`: a side the rewrite below would name true. An empty level, such
@@ -380,6 +434,9 @@ pub(crate) fn assert_no_full_twin_side(tdd: &Tdd) {
 /// `Err(OperationError::OverBudget)` when that room is refused; the level is
 /// then as it was.
 fn rewrite_level(lim: &Limits, tdd: &mut Tdd, parent_vi: VtreeIdx, side: ChildSide) -> Result<(), OperationError> {
+    if tdd.levels[parent_vi.idx()].pair_counts_column().is_some() {
+        return rewrite_counted_level(lim, tdd, parent_vi, side);
+    }
     // A contracted level leaves the description: an implicit one that
     // admits the rewrite is built stored where its pairs lie, and the close
     // at the end of the operation describes what is affine again.
@@ -452,5 +509,35 @@ fn rewrite_level(lim: &Limits, tdd: &mut Tdd, parent_vi: VtreeIdx, side: ChildSi
         pairs
     });
     tdd.levels[parent_vi.idx()].leave_live_pairs(pairs);
+    Ok(())
+}
+
+/// [`rewrite_level`] of a level with a count column, into a level of its
+/// own: each `(Pos, S)` becomes `(One, S)` with its coefficient, and each
+/// `(Neg, S)` is dropped. Repeated pairs stay repeated.
+///
+/// # Errors
+///
+/// `Err(OperationError::OverBudget)` when an allocation is refused; the
+/// level is then as it was.
+fn rewrite_counted_level(lim: &Limits, tdd: &mut Tdd, parent_vi: VtreeIdx, side: ChildSide) -> Result<(), OperationError> {
+    let old = &tdd.levels[parent_vi.idx()];
+    let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
+        for (p, c) in old.counted_pairs_of_idx(i) {
+            let c = column.import(lim, c, old.pair_counts_column().expect("a counted level has a column"))?;
+            let (label, _) = split_leaf_side(p, side);
+            if label == NEG_LEAF_IDX.into() {
+                continue;
+            }
+            let p = if label == POS_LEAF_IDX.into() {
+                side.pick(ChildPair::new(ONE_LEAF_IDX, p.right), ChildPair::new(p.left, ONE_LEAF_IDX))
+            } else {
+                p
+            };
+            lim.try_push(buf, (p, c))?;
+        }
+        Ok(())
+    })?;
+    tdd.rewrite_level(parent_vi, |level| *level = fresh);
     Ok(())
 }

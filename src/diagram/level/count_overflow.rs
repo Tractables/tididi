@@ -3,7 +3,7 @@
 use num_bigint::BigUint;
 
 use crate::Engine;
-use crate::limits::OperationError;
+use crate::limits::{Limits, OperationError};
 
 /// The exact `BigUint` value of every count slot whose fast `u128` cell holds
 /// the `u128::MAX` overflow sentinel — the overflow half of a marginal count
@@ -80,7 +80,13 @@ impl CountOverflow {
         slot: usize,
         v: BigUint,
     ) -> Result<(), OperationError> {
-        eng.limits().reserve(&mut self.entries, 1)?;
+        self.try_insert_within(eng.limits(), slot, v)
+    }
+
+    /// [`try_insert`](Self::try_insert) charged to `lim`.
+    #[inline]
+    pub(crate) fn try_insert_within(&mut self, lim: &Limits, slot: usize, v: BigUint) -> Result<(), OperationError> {
+        lim.reserve(&mut self.entries, 1)?;
         self.insert(slot, v);
         Ok(())
     }

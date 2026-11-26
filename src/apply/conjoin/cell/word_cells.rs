@@ -603,12 +603,15 @@ fn sample_cells<L: ChildLookup, R: ChildLookup>(
 /// one pair needs no reading). A row whose bits would take many words
 /// against its live candidates ([`BITS_SHARE`]) sorts them by column
 /// instead and writes its live cells off the sorted list.
+///
+/// Given a lane, the sink writes f's coefficients as the pairs' (a level
+/// of [`run_counted_rows`]).
 pub(crate) fn run_level_rows_words(
     eng: &Engine,
     rows: RowLoop<'_>,
     scratch: RowScratch<'_>,
     words: &mut WordScratch,
-    level: &mut TddLevel,
+    (level, lane): (&mut TddLevel, Option<&mut Vec<crate::diagram::PairCount>>),
     lookups: PlainLookups,
     f_rows: Sides<usize>,
 ) -> Result<(), OperationError> {
@@ -622,11 +625,24 @@ pub(crate) fn run_level_rows_words(
         charged: lookups.charged(),
         inline: &mut inline,
     };
-    // A level of two complete sides kills no candidate.
-    with_lookups!(lookups, rows.ctx.sides, [Grid, CompleteLeft, CompleteRight], |l, r| {
+    let Some(lane) = lane else {
+        // A level of two complete sides kills no candidate.
+        with_lookups!(lookups, rows.ctx.sides, [Grid, CompleteLeft, CompleteRight], |l, r| {
+            rows_by_words::<true, _, _, _>(eng, (rows, scratch), (words, f_rows), (l, r), sink).map(drop)
+        })?;
+        level.leave_written_pairs(inline);
+        return Ok(());
+    };
+    let lim = eng.limits();
+    let sink = super::coefs::Counted::new(lim, sink, rows.f_level, lane)?;
+    let sink = with_lookups!(lookups, rows.ctx.sides, [Grid, CompleteLeft, CompleteRight], |l, r| {
         rows_by_words::<true, _, _, _>(eng, (rows, scratch), (words, f_rows), (l, r), sink)
     })?;
+    let column = sink.finish(lim)?.1;
     level.leave_written_pairs(inline);
+    if !column.is_trivial() || column.has_wide() {
+        *level.pairs.stored_counted_mut().1 = column;
+    }
     Ok(())
 }
 
@@ -658,7 +674,7 @@ pub(crate) fn run_level_rows_marginal_sparse_words(
         base: rows.ctx.output_grid_base,
         row: 0,
     };
-    rows_by_words::<false, _, _, _>(eng, (rows, scratch), (words, f_rows), (&left, &right), sink)?;
+    rows_by_words::<false, _, _, _>(eng, (rows, scratch), (words, f_rows), (&left, &right), sink).map(drop)?;
     level.leave_written_pairs(inline);
     Ok(())
 }
@@ -676,7 +692,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
     (words, f_rows): (&mut WordScratch, Sides<usize>),
     (left, right): (&L, &R),
     sink: S,
-) -> Result<(), OperationError> {
+) -> Result<S, OperationError> {
     let mut a: ByWords<'_, S, SLAB> = ByWords::new(
         eng,
         rows,
@@ -689,7 +705,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
     if rows.ctx.masked {
         run_level_rows::<false, _, _, _>(eng, rows, scratch, left, right, &mut a)?;
         a.finish();
-        return Ok(());
+        return Ok(a.sink);
     }
     let RowLoop {
         f_level,
@@ -822,7 +838,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
     }
     poll.flush()?;
     a.finish();
-    Ok(())
+    Ok(a.sink)
 }
 
 /// The vectors and the sink of [`rows_by_words`].
@@ -1503,6 +1519,9 @@ impl<'w, S: PairSink, const SLAB: bool> ByWords<'w, S, SLAB> {
         };
         if n1 == 1 && n2 == 1 {
             let (lc, rc) = product(cell[0], node_idx);
+            if S::COEFS {
+                self.sink.f_pair(0);
+            }
             return self.sink.single(eng, node_idx, grid_pos, lc, rc);
         }
         let begin = self.sink.begin();
@@ -1511,10 +1530,11 @@ impl<'w, S: PairSink, const SLAB: bool> ByWords<'w, S, SLAB> {
         } else {
             None
         };
-        match runs {
+        let entries = match runs {
             None => {
                 let node_idx = &*node_idx;
                 push_kept(eng, &mut self.sink, cell, false, |&e| product(e, node_idx))?;
+                cell
             }
             Some(runs) => {
                 super::super::note_word_cells(super::super::WordNote::Grouped);
@@ -1542,6 +1562,16 @@ impl<'w, S: PairSink, const SLAB: bool> ByWords<'w, S, SLAB> {
                 push_kept(eng, &mut self.sink, &w.grouped, false, |&e| {
                     product(e, node_idx)
                 })?;
+                &w.grouped[..]
+            }
+        };
+        if S::COEFS {
+            // Every candidate is live, so candidate `t` is at slot `begin + t`.
+            let (lane, coefs) = self.sink.lane_ptrs();
+            for (t, &e) in entries.iter().enumerate() {
+                // Safety: the slots were written, so the lane holds them, and
+                // `coefs` holds the row's f pairs.
+                unsafe { *lane.add(begin + t) = *coefs.add(f_of(e)) };
             }
         }
         self.sink.end(eng, node_idx, grid_pos, begin)

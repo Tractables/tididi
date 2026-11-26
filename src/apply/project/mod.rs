@@ -100,6 +100,7 @@ impl crate::Engine {
     /// the output-node cap return [`OperationError::Stopped`],
     /// [`OperationError::OverBudget`] and [`OperationError::OutputCap`], respectively.
     pub fn exists_vars(&self, f: Tdd, vars: &[VarId]) -> Result<Tdd, OperationError> {
+        let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         exists_vars_on(self, f, vars, None)
     }
 

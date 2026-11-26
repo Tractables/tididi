@@ -45,7 +45,7 @@ mod cell;
 use cell::{
     RightColumns, CellCtx, ChildPlan, ColumnSlice,
     run_level_described_stream, run_level_rows_complete, run_level_rows_marginal, run_level_rows_marginal_sparse, run_level_rows_plain,
-    run_level_rows_pairs, run_level_rows_single, run_level_rows_stream_count, run_level_rows_stream_words, run_level_rows_words, words_pay,
+    run_counted_rows, run_level_rows_pairs, run_level_rows_single, run_level_rows_stream_count, run_level_rows_stream_words, run_level_rows_words, words_pay,
     run_level_rows_marginal_sparse_words, words_pay_marginal,
     PlainLookups, RowLoop, RowScratch, WordScratch,
 };
@@ -85,6 +85,7 @@ mod scratch;
 pub(crate) use scratch::ApplyScratch;
 pub(crate) use setup::VtreeMask;
 mod route;
+mod counted;
 use route::*;
 mod grid_arena;
 mod price;
@@ -247,10 +248,52 @@ fn return_levels_of(eng: &Engine, tdd: &mut Tdd) {
     }
 }
 
+/// The operands of [`read_counts`] and its guard.
+type CountsRead<'a, 'b> = (Cow<'a, Tdd>, Cow<'b, Tdd>, Option<StructuralReads>);
+
+/// `f` and `g` with the coefficients their conjunction summing `targets`
+/// does not read written as copies, and, where some are left, what lets the
+/// conjunction read the structure of their levels.
+fn read_counts<'a, 'b>(
+    eng: &Engine,
+    f: Cow<'a, Tdd>,
+    g: Cow<'b, Tdd>,
+    targets: VtreeMask<'_>,
+) -> Result<CountsRead<'a, 'b>, OperationError> {
+    if !(f.vtree().counted() || g.vtree().counted()) || !(f.has_pair_counts() || g.has_pair_counts()) {
+        debug_assert!(!f.has_pair_counts() && !g.has_pair_counts(), "coefficients on a vtree that is not counted");
+        return Ok((f, g, None));
+    }
+    let f = counted::expand_unread(eng.limits(), f, &g, targets)?;
+    let g = counted::expand_unread(eng.limits(), g, &f, targets)?;
+    let left = f.has_pair_counts() || g.has_pair_counts();
+    Ok((f, g, left.then(StructuralReads::begin)))
+}
+
 /// [`Engine::and`] after its entry, for operands each owned or borrowed
 /// ([`conjoin_cow`]).
 pub(crate) fn conjoin_either(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>) -> Result<Tdd, OperationError> {
-    if !Arc::ptr_eq(f.vtree(), g.vtree()) || f.vtree().num_nodes() == 0 {
+    // Answered before `read_counts`, which would write every coefficient of
+    // the other operand as copies (two vtrees) only for it to be returned.
+    if f.vtree().num_nodes() == 0 || g.vtree().num_nodes() == 0 {
+        return projected::conjoin_constant(eng, f, g);
+    }
+    // The routes for two vtrees read pairs without coefficients; placed on
+    // one, the operands keep theirs.
+    let place = (f.vtree().counted() || g.vtree().counted())
+        && (f.has_pair_counts() || g.has_pair_counts())
+        && extend::needed([&*f, &*g]);
+    let [f, g] = if place {
+        if f.has_marginal_level() || g.has_marginal_level() {
+            Vtree::leaf_sets(f.vtree(), g.vtree())?;
+            projected::check_summed_leaves(&f, &g)?;
+        }
+        extend::on_one(eng, [f, g])?
+    } else {
+        [f, g]
+    };
+    let (f, g, _structural) = read_counts(eng, f, g, VtreeMask::default())?;
+    if !Arc::ptr_eq(f.vtree(), g.vtree()) {
         return projected::conjoin_projections(eng, f, g);
     }
     if f.vtree().has_regions() {
@@ -952,7 +995,7 @@ impl crate::Engine {
             // the integer count cannot read.
             return self.model_count(&self.and(f, g)?);
         }
-        let [mut f, mut g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
+        let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
         let vtree = Arc::clone(f.vtree());
         let summed = |t: VtreeIdx| f.level(t).is_marginal() || g.level(t).is_marginal();
         let (mut mask, _) = crate::marginal::finished(self, &vtree, summed, &summable)?;
@@ -963,6 +1006,8 @@ impl crate::Engine {
         // With no target left the sweep is given none, so no route reads a
         // set mask that names nothing as one that sums levels out.
         let summed = if mask.contains(&true) { VtreeMask::new(Some(&mask)) } else { VtreeMask::default() };
+        let (f, g, _structural) = read_counts(self, Cow::Owned(f), Cow::Owned(g), summed)?;
+        let (mut f, mut g) = (f.into_owned(), g.into_owned());
         // The swap and the self-conjunction shortcut of `conjoin_checked`.
         if g.max_width() > f.max_width() {
             std::mem::swap(&mut f, &mut g);
@@ -1022,6 +1067,7 @@ fn marginalizing_where(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>, summable:
         true => VtreeMask::new(Some(&mask)),
         false => VtreeMask::default(),
     };
+    let (f, g, _structural) = read_counts(eng, f, g, summed)?;
     let mut out = conjoin_cow(eng, f, g, summed)?;
     if !out.is_zero() && !maximal.is_empty() {
         debug_assert!(Arc::ptr_eq(out.vtree(), &vtree), "the conjunction is on its operands' vtree");
@@ -1029,6 +1075,7 @@ fn marginalizing_where(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>, summable:
         tests::region::note_swept(maximal.iter().filter(|&&t| out.level(t).is_marginal()).count());
         crate::marginal::sum_out(eng, &mut out, &maximal)?;
     }
+    counted::fold_marginal_parents(eng, &mut out)?;
     extend::trimmed(eng, out)
 }
 

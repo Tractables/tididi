@@ -16,12 +16,12 @@ pub(super) fn forced_thresholds() -> Option<SparseThresholds> {
 
 /// Thresholds in force on this thread until the guard drops, which restores
 /// whatever was in force before it.
-pub(super) struct ForcedThresholds {
+pub(in crate::apply::conjoin) struct ForcedThresholds {
     prior: Option<SparseThresholds>,
 }
 
 impl ForcedThresholds {
-    pub(super) fn install(thresholds: SparseThresholds) -> ForcedThresholds {
+    pub(in crate::apply::conjoin) fn install(thresholds: SparseThresholds) -> ForcedThresholds {
         ForcedThresholds { prior: FORCED.with(|c| c.replace(Some(thresholds))) }
     }
 }

@@ -56,6 +56,7 @@ pub fn reachable_true_labels(tdd: &Tdd) -> Result<Option<String>, String> {
 ///
 /// Cost: O(diagram size).
 pub fn check_trimmed(tdd: &Tdd, minimized: bool) -> Result<(), String> {
+    let tdd = &*super::uncounted(tdd);
     let vtree = tdd.vtree();
     let on_home = vtree.on_home();
     if !on_home {

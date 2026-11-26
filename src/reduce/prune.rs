@@ -1590,7 +1590,7 @@ fn move_node(level: &mut TddLevel, i: usize, left: impl Fn(u32) -> u32, right: i
         }
         _ => {
             if let Some(range) = level.arena_range(kind) {
-                for pair in &mut level.pairs.stored_mut()[range] {
+                for pair in &mut level.pairs.slots_mut()[range] {
                     pair.left = EncodedChildRef::from_raw(left(pair.left.raw()));
                     pair.right = EncodedChildRef::from_raw(right(pair.right.raw()));
                 }
@@ -1743,7 +1743,7 @@ pub(crate) fn drop_clause_orphans(
 /// Mark in `marks` the left (`L`) and the right (`R`, block at word `base`)
 /// child slots the stored level `parent` names. Returns the pairs read.
 fn mark_named<const L: bool, const R: bool>(parent: &TddLevel, marks: &mut [u64], base: usize) -> u64 {
-    let stored = parent.stored().expect("a rebuilt level stores its pairs");
+    let stored = parent.stored_counted().expect("a rebuilt level stores its pairs");
     let mut left = Marker::new(0);
     let mut read = 0;
     for node in parent.nodes.stored() {
@@ -1919,7 +1919,7 @@ fn mark_sides<const LEFT: bool, const RIGHT: bool>(
             (None, None) => unreachable!(),
         };
     }
-    let stored = level.stored().expect("a level is stored or implicit");
+    let stored = level.stored_counted().expect("a level is stored or implicit");
     let (mut left_marks, mut right_marks) = (Marker::new(left_base), Marker::new(right_base));
     let mut read = 0;
     for_each_marked_beside(width, base, marks, |marks, i| {
@@ -1980,7 +1980,7 @@ fn mark_staged<const LEFT: bool, const RIGHT: bool, const LB: bool, const RB: bo
     bytes: &mut Vec<u8>,
 ) -> Result<usize, OperationError> {
     let level = &tdd.levels[t.idx()];
-    let stored = level.stored().expect("a staged level is stored");
+    let stored = level.stored_counted().expect("a staged level is stored");
     let width = level.slot_count();
     let used = n[0] + n[1];
     if bytes.len() < used {
@@ -2738,7 +2738,7 @@ fn move_past<const N: usize, const LEFT: bool, const RIGHT: bool>(
     let past = |side: EncodedChildRef, dropped: &[u32; N]| {
         EncodedChildRef::from_raw(side.0 - slots_below(side.0, dropped))
     };
-    for pair in level.pairs.stored_mut() {
+    for pair in level.pairs.slots_mut() {
         if LEFT {
             pair.left = past(pair.left, left);
         }

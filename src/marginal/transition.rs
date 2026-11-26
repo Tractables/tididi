@@ -1,8 +1,9 @@
 //! Installing marginal columns and settling the levels that refer to them.
 
-use crate::diagram::{Tdd, TddLevel, Weights, WeightValue, assert_can_make_marginal};
+use crate::Engine;
+use crate::diagram::{ChildDecoder, ChildSide, EncodedChildRef, Tdd, TddLevel, Weights, WeightValue, assert_can_make_marginal};
 use crate::limits::{Limits, OperationError};
-use crate::value::{CountVec, FloatCol, FloatFold, IntFold, WeightFold, ValueDomain};
+use crate::value::{Count, CountRead, CountVec, FloatCol, FloatFold, IntFold, WeightFold, ValueDomain};
 use crate::vtree::{Vtree, VtreeIdx};
 
 /// A vtree index that is known to be an internal node.
@@ -50,6 +51,13 @@ pub(crate) trait MarginalDomain: ValueDomain {
         col: Self::Col,
         store: &Self::Store,
     ) -> Option<Self::Col>;
+
+    /// Append to `col` the value of its slot `s` taken `c` times, and return
+    /// the new slot; `None`, with nothing appended, in a domain whose
+    /// diagrams hold no coefficients when they are summed out.
+    fn push_multiple(_eng: &Engine, _col: &mut Self::Col, _s: usize, _c: CountRead<'_>) -> Result<Option<usize>, OperationError> {
+        Ok(None)
+    }
 
     /// Ready a finished column for [`Self::install`] on a finished diagram,
     /// and say how the slot numbering changed.
@@ -118,6 +126,16 @@ impl MarginalDomain for IntFold {
     /// remap.
     fn dedup(col: &mut CountVec) -> Option<Vec<u32>> {
         Some(col.dedup())
+    }
+
+    fn push_multiple(eng: &Engine, col: &mut CountVec, s: usize, c: CountRead<'_>) -> Result<Option<usize>, OperationError> {
+        let v = match (col.get(s), &c) {
+            (CountRead::Fast(v), &CountRead::Fast(c)) => v.checked_mul(c).map(Count::from_u128),
+            _ => None,
+        };
+        let v = v.unwrap_or_else(|| crate::diagram::count_of(col.get(s).to_biguint() * c.to_biguint()));
+        col.push(eng, v)?;
+        Ok(Some(col.len() - 1))
     }
 
     fn install(
@@ -250,16 +268,19 @@ impl MarginalDomain for FloatFold {
 }
 
 /// Install `col` as `t`'s marginal store and settle the diagram around it:
-/// rewrite the parent's references if the domain minted new slots, mark the
-/// parent for re-contraction, and free the children `t` now subsumes.
+/// rewrite the parent's references if the domain minted new slots, move a
+/// counted parent's coefficients into the values its pairs name
+/// ([`scale_counted_parent`]), mark the parent for re-contraction, and free
+/// the children `t` now subsumes.
 ///
 /// # Errors
 ///
 /// `Err(OperationError::OverBudget)` when `lim` refuses the move of an
-/// implicit parent's references. It is planned before anything is installed,
-/// so `t` is then still structural and its parent as it was.
+/// implicit parent's references or the scaled values. Both are planned
+/// before anything is installed, so `t` is then still structural and its
+/// parent as it was.
 pub(crate) fn install_finished<K: MarginalDomain>(
-    lim: &Limits,
+    eng: &Engine,
     tdd: &mut Tdd,
     vtree: &Vtree,
     level: InternalLevel,
@@ -269,12 +290,53 @@ pub(crate) fn install_finished<K: MarginalDomain>(
     let t = level.vtree_idx();
     assert_can_make_marginal(&tdd.levels, vtree, t);
 
+    let scaled = scale_counted_parent::<K>(eng, tdd, vtree, t, &mut col)?;
     let remap = K::dedup(&mut col);
-    tdd.install_marginal_level(lim, t, remap.as_deref(), |storage| K::install(storage, level, col, store))?;
+    tdd.install_marginal_level(eng.limits(), t, remap.as_deref(), |storage| K::install(storage, level, col, store))?;
+    if let Some((parent, side, mut scaled)) = scaled {
+        for (_, at) in &mut scaled {
+            *at = match &remap {
+                Some(remap) => ChildDecoder::marginal().remap(EncodedChildRef::from_raw(*at), remap).0,
+                None => *at,
+            };
+        }
+        tdd.levels[parent.idx()].settle_counted_side(side, &scaled);
+        tdd.levels.mark_changed(parent);
+    }
 
     // `t` now subsumes its children — free their dead stores (O(1)).
     free_subsumed_marginal_children(&mut tdd.levels, vtree, t);
     Ok(())
+}
+
+/// Where `t`'s parent has a count column, append to `col`, for each pair
+/// of coefficient `c` above 1, the value of the node of `t` it names taken
+/// `c` times, and return the parent, the side `t` is on and each such
+/// pair's arena slot with the slot appended for it: a sum-out writes the
+/// coefficients into the values it leaves the parent naming.
+#[allow(clippy::type_complexity)]
+fn scale_counted_parent<K: MarginalDomain>(
+    eng: &Engine,
+    tdd: &Tdd,
+    vtree: &Vtree,
+    t: VtreeIdx,
+    col: &mut K::Col,
+) -> Result<Option<(VtreeIdx, ChildSide, Vec<(usize, u32)>)>, OperationError> {
+    let Some(parent) = vtree.node(t).parent() else { return Ok(None) };
+    let level = &tdd.levels[parent.idx()];
+    if level.pair_counts_column().is_none() {
+        return Ok(None);
+    }
+    let side = ChildSide::of(vtree, parent, t);
+    let mut scaled = Vec::new();
+    for (slot, pair, c) in level.counted_slots() {
+        let s = side.pick(pair.left, pair.right);
+        debug_assert!(!s.is_reserved(), "a stored pair names a node");
+        let at = K::push_multiple(eng, col, s.0 as usize, c)?
+            .expect("a domain whose diagrams hold coefficients scales its values");
+        eng.limits().try_push(&mut scaled, (slot, at as u32))?;
+    }
+    Ok(Some((parent, side, scaled)))
 }
 
 /// Install a streamed column without renumbering slots, then release its
@@ -324,6 +386,7 @@ pub(crate) trait InstallTarget {
 /// A finished diagram as a cascade's target, with the levels the cascade
 /// made marginal, in install order.
 pub(crate) struct Finished<'a> {
+    pub(crate) eng: &'a Engine,
     pub(crate) tdd: &'a mut Tdd,
     pub(crate) made_marginal: &'a mut Vec<VtreeIdx>,
 }
@@ -337,14 +400,14 @@ impl InstallTarget for Finished<'_> {
 
     fn install<K: MarginalDomain>(
         &mut self,
-        lim: &Limits,
+        _lim: &Limits,
         vtree: &Vtree,
         t: InternalLevel,
         col: K::Col,
         _computed: &mut [Option<K::Col>],
         store: &K::Store,
     ) -> Result<(), OperationError> {
-        install_finished::<K>(lim, self.tdd, vtree, t, col, store)?;
+        install_finished::<K>(self.eng, self.tdd, vtree, t, col, store)?;
         self.made_marginal.push(t.vtree_idx());
         Ok(())
     }

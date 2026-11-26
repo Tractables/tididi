@@ -16,7 +16,7 @@ use super::Tdd;
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use super::{TddLevel, TddNodeId};
 use crate::value::CountVec;
 
@@ -51,11 +51,51 @@ impl CachedSize {
     }
 }
 
+/// Each count level's [`copies_beyond_pairs`](TddLevel::copies_beyond_pairs),
+/// kept as a level keeps its live pairs: entry `t` holds the live pairs
+/// level `t` kept when it was read, and is trusted while the level keeps
+/// that count. Forgotten wherever a kept count may be, and for a level an
+/// edit marks, so a kept count from a later read never meets an old entry.
+/// Not on the level, which [`TddLevel`]'s size bound keeps out.
+#[derive(Default)]
+struct KeptCopies(std::sync::OnceLock<Box<[(AtomicU64, AtomicU64)]>>);
+
+impl Clone for KeptCopies {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl KeptCopies {
+    fn forget_all(&mut self) { self.0.take(); }
+
+    fn forget(&mut self, t: usize) {
+        if let Some((key, _)) = self.0.get_mut().and_then(|table| table.get_mut(t)) {
+            *key.get_mut() = u64::MAX;
+        }
+    }
+
+    fn beyond_pairs(&self, levels: &[TddLevel], t: usize) -> usize {
+        let level = &levels[t];
+        let Some(kept) = level.kept_pairs() else { return level.copies_beyond_pairs() };
+        let table = self.0.get_or_init(|| (0..levels.len()).map(|_| (AtomicU64::new(u64::MAX), AtomicU64::new(0))).collect());
+        let Some((key, beyond)) = table.get(t) else { return level.copies_beyond_pairs() };
+        if key.load(Acquire) == kept as u64 {
+            let n = beyond.load(Relaxed) as usize;
+            debug_assert_eq!(n, level.copies_beyond_pairs(), "level {t}: kept copies other than its own");
+            return n;
+        }
+        let n = level.copies_beyond_pairs();
+        beyond.store(n as u64, Relaxed);
+        key.store(kept as u64, Release);
+        n
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Summary {
     nodes: CachedSize,
     width: CachedSize,
     pairs: CachedSize,
+    copies: CachedSize,
     marginal: CachedSize,
 }
 
@@ -68,6 +108,7 @@ impl Summary {
     fn forget_shape(&mut self) {
         self.nodes.forget();
         self.width.forget();
+        self.copies.forget();
         self.marginal.forget();
     }
 }
@@ -102,6 +143,7 @@ pub(crate) struct LevelStorage {
     changed: Vec<VtreeIdx>,
     counts_hold: bool,
     summary: Summary,
+    kept_copies: KeptCopies,
     /// Boxed: most diagrams keep none, and every move of a diagram moves
     /// this storage.
     counts: Option<Box<LevelCounts>>,
@@ -170,6 +212,26 @@ impl LevelStorage {
         // forgets it at.
         debug_assert_eq!(total, self.levels.iter().map(TddLevel::live_pairs).sum::<usize>(), "a kept pair total differs from the levels'");
         total
+    }
+
+    /// The levels' [`pair_copies`](TddLevel::pair_copies), kept while
+    /// they are closed.
+    pub(crate) fn pair_copies(&self) -> usize {
+        if self.closed {
+            let level = |t: usize| {
+                let pairs = self.levels[t].live_pairs_closed();
+                match self.levels[t].pair_counts_column() {
+                    None => pairs,
+                    Some(_) => pairs + self.kept_copies.beyond_pairs(&self.levels, t),
+                }
+            };
+            return self.summary.copies.read(|| (0..self.levels.len()).map(level).sum());
+        }
+        let level = |t: usize| match self.levels[t].pair_counts_column() {
+            None => self.known_live_pairs(t).unwrap_or_else(|| self.levels[t].live_pairs()),
+            Some(_) => self.levels[t].pair_copies(),
+        };
+        (0..self.levels.len()).map(level).sum()
     }
 
     /// Keep the pair total of closed levels: `beside`, the live pairs of
@@ -265,6 +327,7 @@ impl LevelStorage {
         }
         self.changed.push(t);
         self.levels[t.idx()].forget_held_pairs();
+        self.kept_copies.forget(t.idx());
     }
 
     /// Forget the live pairs left on the levels for a close that will not
@@ -284,6 +347,7 @@ impl LevelStorage {
     /// them to its output, and that consumes this storage or swaps them back
     /// before it is read again.
     pub(crate) fn swap_arenas(&mut self, t: usize, level: &mut TddLevel) {
+        self.kept_copies.forget(t);
         let own = &mut self.levels[t];
         std::mem::swap(&mut own.nodes, &mut level.nodes);
         std::mem::swap(&mut own.pairs, &mut level.pairs);
@@ -294,6 +358,7 @@ impl LevelStorage {
     /// them back or a renumbering moves them.
     pub(crate) fn reinstate_closed(&mut self) {
         self.summary.forget();
+        self.kept_copies.forget_all();
         self.now_closed();
     }
 
@@ -308,6 +373,7 @@ impl LevelStorage {
     /// copy of them.
     pub(crate) fn copy_closed_from(&mut self, from: &LevelStorage) {
         self.summary.clone_from(&from.summary);
+        self.kept_copies.forget_all();
         self.closed = from.closed;
         self.changed.clone_from(&from.changed);
     }
@@ -317,6 +383,7 @@ impl LevelStorage {
     /// certified.
     pub(crate) fn close(&mut self) {
         self.summary.forget();
+        self.kept_copies.forget_all();
         for level in &mut self.levels {
             level.close();
             level.close_held_pairs();
@@ -329,6 +396,7 @@ impl LevelStorage {
     pub(crate) fn close_changed(&mut self, changed: &[VtreeIdx]) {
         self.summary.forget();
         for &t in changed {
+            self.kept_copies.forget(t.idx());
             self.levels[t.idx()].close();
             self.levels[t.idx()].close_held_pairs();
         }
@@ -348,9 +416,10 @@ impl LevelStorage {
         }
         let beside = *self.summary.pairs.0.get_mut();
         self.summary.forget();
-        let Self { levels, changed, .. } = self;
+        let Self { levels, changed, kept_copies, .. } = self;
         let all = changed.len() >= levels.len();
         if all {
+            kept_copies.forget_all();
             for level in levels.iter_mut() {
                 level.close();
                 level.settle_held_pairs();
@@ -391,6 +460,7 @@ impl LevelStorage {
     /// as they were then.
     pub(crate) fn reinstate_known(&mut self, known: Known) {
         self.summary.forget();
+        self.kept_copies.forget_all();
         let Known { canonical_output, closed, changed, counts } = known;
         (self.canonical_output, self.closed, self.changed, self.counts) = (canonical_output, closed, changed, counts);
     }
@@ -1109,7 +1179,7 @@ impl Dirty {
     /// Set `level`'s fusion record again, after a push that dropped it, for
     /// an edit that keeps it: the bit's word is there already.
     #[inline]
-    fn keep_fused(&mut self, level: u32) {
+    pub(crate) fn keep_fused(&mut self, level: u32) {
         self.fused[level as usize / 64] |= 1 << (level % 64);
     }
 

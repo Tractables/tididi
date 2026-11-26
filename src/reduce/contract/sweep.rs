@@ -518,7 +518,7 @@ fn debug_assert_loose_listed(tdd: &Tdd) {
                 continue;
             }
             let mut named = vec![false; tdd.levels[c.idx()].slot_count()];
-            tdd.levels[p.idx()].for_each_node_pair(|_, pair| {
+            tdd.levels[p.idx()].for_each_node_pair_ignoring_counts(|_, pair| {
                 let r = match side {
                     ChildSide::Left => pair.left,
                     ChildSide::Right => pair.right,

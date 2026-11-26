@@ -56,8 +56,20 @@ fn live(f: &Tdd) -> Tdd {
             }
         }
         let blank = ChildPair::new(EncodedChildRef::from_raw(0), EncodedChildRef::from_raw(0));
-        for (pair, &owned) in level.pairs.stored_mut().iter_mut().zip(owned.iter()) {
-            if !owned { *pair = blank; }
+        let (pairs, mut counts) = match level.pairs.counts() {
+            Some(_) => {
+                let (pairs, counts) = level.pairs.stored_counted_mut();
+                (pairs, Some(counts))
+            }
+            None => (level.pairs.stored_mut(), None),
+        };
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            if !owned[i] {
+                *pair = blank;
+                if let Some(counts) = counts.as_mut() {
+                    counts.set(&crate::limits::Limits::new(), i, 1).unwrap();
+                }
+            }
         }
     }
     g

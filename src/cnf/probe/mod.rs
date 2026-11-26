@@ -278,6 +278,7 @@ impl Engine {
     ) -> Result<ProbeOutcome, OperationError> {
         let lim = self.limits();
         let _op = lim.enter()?;
+        let f = &*Tdd::uncounted(lim, std::borrow::Cow::Borrowed(f))?;
         walk::probe(self, f, encoding, order, rounds, witness, host)
     }
 }

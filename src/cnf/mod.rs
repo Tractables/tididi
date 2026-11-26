@@ -270,6 +270,7 @@ impl Engine {
         let lim = self.limits();
         let _op = lim.enter()?;
         encode::check_literal(activation)?;
+        let f = &*Tdd::uncounted(lim, std::borrow::Cow::Borrowed(f))?;
         if let Some(level) = f.levels.iter().position(|level| level.is_weight_marginal()) {
             return Err(OperationError::MarginalLevel(VtreeIdx(level as u32)));
         }

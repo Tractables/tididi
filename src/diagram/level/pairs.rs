@@ -7,7 +7,7 @@ use crate::diagram::marginal_ref::ChildDecoder;
 use crate::diagram::PairsIter;
 use crate::diagram::primitives::{ChildPair, EncodedNode, NodeKind};
 use super::implicit::{LevelPairs, NodeChunks, NodeCursor};
-use super::{ImplicitLevel, LevelState, TddLevel};
+use super::{CountColumn, ImplicitLevel, LevelState, PairCount, TddLevel};
 
 /// A level's pairs as the level holds them: stored in its arena, or, on an
 /// implicit level, as their description. Code that reads pairs one node at a
@@ -234,6 +234,11 @@ impl<'a> StoredPairs<'a> {
         true
     }
 
+    /// Whether the level has a count column.
+    pub(crate) fn counted(self) -> bool {
+        self.level.pairs.counts().is_some()
+    }
+
     /// The pairs a level's nodes hold in its arena, and any a node gave up.
     #[inline]
     pub(crate) fn arena(self) -> &'a [ChildPair] {
@@ -250,10 +255,51 @@ impl<'a> StoredPairs<'a> {
 }
 
 impl TddLevel {
+    /// Fail fast, in a debug build, in a reader that drops the pairs'
+    /// coefficients, on a level that has some.
+    #[inline(always)]
+    #[track_caller]
+    pub(crate) fn assert_uncounted(&self) {
+        debug_assert!(
+            self.pairs.counts().is_none() || super::pair_counts::structural_reads(),
+            "a pair reader without coefficients on a level with a count column"
+        );
+    }
+
+    /// The coefficients of the level's arena slots, where any is not 1.
+    #[inline]
+    pub(crate) fn pair_counts_column(&self) -> Option<&CountColumn> {
+        self.pairs.counts()
+    }
+
+    /// The pairs of node `idx` with their coefficients: 1 on a level
+    /// without a count column and for a node's inline pair.
+    #[inline]
+    pub(crate) fn counted_pairs_of_idx(&self, idx: usize) -> impl Iterator<Item = (ChildPair, PairCount)> + Clone + '_ {
+        debug_assert!(!self.is_marginal(), "counted_pairs_of_idx({idx}) called on marginal level");
+        let (pairs, start) = match self.nodes.stored().get(idx) {
+            Some(node) => {
+                let start = self.arena_range(node.kind()).map(|r| r.start);
+                (self.read_node_counted(node, |start| described_iter(self.described_pairs(start))), start)
+            }
+            None => (described_iter(self.implied_start(idx)), None),
+        };
+        let counts = self.pairs.counts().zip(start);
+        pairs.enumerate().map(move |(i, p)| (p, counts.map_or(1, |(c, s)| c.get(s + i))))
+    }
+
     /// The level's pairs, stored or described. Not valid on a marginal
     /// level, whose arena is empty and reads as stored.
     #[inline]
     pub fn pair_view(&self) -> Pairs<'_> {
+        self.assert_uncounted();
+        self.pair_view_counted()
+    }
+
+    /// [`pair_view`](Self::pair_view) for a reader that reads the
+    /// coefficients beside it ([`pair_counts`](Self::pair_counts_column)).
+    #[inline]
+    pub(crate) fn pair_view_counted(&self) -> Pairs<'_> {
         match self.pairs.stored() {
             Some(arena) => Pairs::Stored(StoredPairs { level: self, arena }),
             None => Pairs::Implicit(self.pairs.implicit().expect("an arena is stored or described")),
@@ -263,7 +309,15 @@ impl TddLevel {
     /// The level's pairs when it stores them; `None` on an implicit level.
     #[inline]
     pub fn stored(&self) -> Option<StoredPairs<'_>> {
-        match self.pair_view() {
+        self.assert_uncounted();
+        self.stored_counted()
+    }
+
+    /// [`stored`](Self::stored) for a reader that reads the coefficients
+    /// beside it.
+    #[inline]
+    pub(crate) fn stored_counted(&self) -> Option<StoredPairs<'_>> {
+        match self.pair_view_counted() {
             Pairs::Stored(s) => Some(s),
             Pairs::Implicit(_) => None,
         }
@@ -281,8 +335,17 @@ impl TddLevel {
     /// level's generated from its description a chunk of nodes at a time,
     /// out of line ([`NodeChunks`]); `f` is called in a loop here either way.
     #[inline]
-    pub(crate) fn for_each_node_pair(&self, mut f: impl FnMut(usize, ChildPair)) {
-        let _: Result<(), std::convert::Infallible> = self.try_for_each_node(0..self.nodes().len(), |i, pairs| {
+    pub(crate) fn for_each_node_pair(&self, f: impl FnMut(usize, ChildPair)) {
+        self.assert_uncounted();
+        self.for_each_node_pair_ignoring_counts(f);
+    }
+
+    /// [`for_each_node_pair`](Self::for_each_node_pair) for a reader that
+    /// asks which nodes the pairs name, not how often: a pair with a
+    /// coefficient is read once.
+    #[inline]
+    pub(crate) fn for_each_node_pair_ignoring_counts(&self, mut f: impl FnMut(usize, ChildPair)) {
+        let _: Result<(), std::convert::Infallible> = self.try_for_each_node_ignoring_counts(0..self.nodes().len(), |i, pairs| {
             for &pair in pairs {
                 f(i, pair);
             }
@@ -320,9 +383,21 @@ impl TddLevel {
     pub(crate) fn try_for_each_node<E>(
         &self,
         range: std::ops::Range<usize>,
+        f: impl FnMut(usize, &[ChildPair]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.assert_uncounted();
+        self.try_for_each_node_ignoring_counts(range, f)
+    }
+
+    /// [`try_for_each_node`](Self::try_for_each_node) for a reader that
+    /// asks which nodes the pairs name, not how often.
+    #[inline]
+    pub(crate) fn try_for_each_node_ignoring_counts<E>(
+        &self,
+        range: std::ops::Range<usize>,
         mut f: impl FnMut(usize, &[ChildPair]) -> Result<(), E>,
     ) -> Result<(), E> {
-        match self.stored() {
+        match self.stored_counted() {
             Some(stored) => {
                 let start = range.start;
                 for (j, node) in stored.nodes()[range].iter().enumerate() {
@@ -459,6 +534,14 @@ impl TddLevel {
     /// [`PairArena::slots`]: super::PairArena::slots
     #[inline(always)]
     fn read_node<'a>(&'a self, node: &'a EncodedNode, described: impl FnOnce(usize) -> PairsIter<'a>) -> PairsIter<'a> {
+        self.assert_uncounted();
+        self.read_node_counted(node, described)
+    }
+
+    /// [`read_node`](Self::read_node) for a reader that takes each pair's
+    /// coefficient as well.
+    #[inline(always)]
+    fn read_node_counted<'a>(&'a self, node: &'a EncodedNode, described: impl FnOnce(usize) -> PairsIter<'a>) -> PairsIter<'a> {
         match node.kind() {
             NodeKind::Inline(_) => PairsIter::slice(inline_pair(node)),
             NodeKind::Multi { .. } | NodeKind::MultiRanged(_) => {
@@ -476,6 +559,7 @@ impl TddLevel {
     /// arena's bounds check.
     #[inline(always)]
     pub(crate) fn stored_of<'a>(&'a self, node: &'a EncodedNode) -> Option<&'a [ChildPair]> {
+        self.assert_uncounted();
         match node.kind() {
             NodeKind::Inline(_) => Some(inline_pair(node)),
             NodeKind::Multi { .. } | NodeKind::MultiRanged(_) => self.pairs.slots(self.multi_range(node)),
@@ -976,7 +1060,8 @@ impl TddLevel {
     /// and a node's pairs are the (left class, right class) products it
     /// holds, so the classes do not depend on which child is called left and
     /// the swapped level is canonical when this one is. Node indices do not
-    /// move. Dead arena slots are swapped too; nothing reads them.
+    /// move, and each pair keeps its coefficient. Dead arena slots are
+    /// swapped too; nothing reads them.
     pub(crate) fn swap_sides(&mut self) {
         for node in self.nodes.stored_mut() {
             if matches!(node.kind(), NodeKind::Inline(_)) {
@@ -986,7 +1071,7 @@ impl TddLevel {
         if self.pairs.implicit().is_some() {
             self.pairs.swap_described_sides();
         } else {
-            for pair in self.pairs.stored_mut().iter_mut() {
+            for pair in self.pairs.slots_mut().iter_mut() {
                 std::mem::swap(&mut pair.left, &mut pair.right);
             }
         }

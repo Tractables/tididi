@@ -55,6 +55,8 @@ impl Engine {
         if f.is_zero() || f.is_one() {
             return f.try_clone_on(self);
         }
+        let f = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(f))?;
+        let f = &*f;
         let numbering = number(self, f)?;
         let result = copy(self, f, &numbering);
         for row in numbering.new.into_iter().chain(numbering.old) {

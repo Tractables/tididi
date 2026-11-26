@@ -133,7 +133,8 @@ fn true_marginal_care_multiregion() -> Vec<Tdd> {
                 first_violation = Some((case, before.to_string(), after.to_string()));
             }
         }
-        let (gp, fp) = (reachable_pairs(&g), reachable_pairs(&fm));
+        let copies = |t: &Tdd| reachable_pairs(&crate::test_helpers::check::uncounted(t));
+        let (gp, fp) = (copies(&g), copies(&fm));
         assert!(gp <= fp, "restrict_to_care larger than f at case {case}: {gp} > {fp}");
         if gp < fp {
             pruned += 1;
@@ -306,7 +307,8 @@ fn restrict_marginal_care_same_regions(
         let after_proj = (and2(&g_proj, &care_proj)).model_count().unwrap();
         assert_eq!(before, after_proj, "restricting by ∃R.care changed #(f ∧ ∃R.care) at case {case}: {before} != {after_proj}");
 
-        let (gp, fp) = (reachable_pairs(&g), reachable_pairs(&fm));
+        let copies = |t: &Tdd| reachable_pairs(&crate::test_helpers::check::uncounted(t));
+        let (gp, fp) = (copies(&g), copies(&fm));
         assert!(gp <= fp, "restrict_to_care larger than f at case {case}: {gp} > {fp}");
         if gp < fp {
             pruned += 1;

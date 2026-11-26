@@ -203,29 +203,56 @@ impl TddLevel {
 
     /// Rewrite every pair of a stored level whose ranges are in node order
     /// ([`ranges_in_node_order`](Self::ranges_in_node_order)) through `f`,
-    /// in one pass in node order. `f(seg, from)` rewrites the pairs
-    /// `seg[from..]` of one node, writes the kept ones in order from
-    /// `seg[0]`, and returns how many it kept; `seg[..from]` is free. Each
-    /// node's kept pairs move down to a write cursor,
-    /// which never overtakes a range not yet read, and the node is
-    /// re-encoded as the moved range (two pairs or more), its sole kept pair
-    /// inline, or the empty placeholder, as
-    /// [`reencode_shrunk`](Self::reencode_shrunk) leaves them. An inline
-    /// node's pair is rewritten in its word by `one`, and must be kept. The
-    /// arena is left with the kept pairs only and no dead pairs; a node in
-    /// the ranged encoding keeps its `ranges` entry. Allocates nothing.
-    /// Returns the level's live pairs: the moved pairs, and one for each
-    /// node inline before or after, counted in the arms that leave a node
-    /// inline.
+    /// in one pass in node order. `f(seg, from, cursor, counts)` rewrites
+    /// the pairs `seg[from..]` of one node, writes the kept ones in order
+    /// from `seg[0]`, the arena slot `cursor`, and returns how many it kept;
+    /// `seg[..from]` is free. On a level with a count column `f` is given it
+    /// and moves the kept pairs' coefficients with them. Each node's kept
+    /// pairs move down to a write cursor, which never overtakes a range not
+    /// yet read, and the node is re-encoded as the moved range (two pairs
+    /// or more, or one of coefficient above 1), its sole kept pair inline,
+    /// or the empty placeholder, as
+    /// [`reencode_shrunk`](Self::reencode_shrunk) and
+    /// [`shrink_counted_node`](Self::shrink_counted_node) leave them. An
+    /// inline node's pair is rewritten in its word by `one`, and must be
+    /// kept. The arena is left with the kept pairs only and no dead pairs; a
+    /// node in the ranged encoding keeps its `ranges` entry. Returns the
+    /// level's live pairs: the moved pairs, and one for each node inline
+    /// before or after, counted in the arms that leave a node inline.
+    ///
+    /// # Errors
+    ///
+    /// What `f` returns, or `Err(OperationError::OverBudget)` when the
+    /// range table's growth for a lone counted pair is refused; the level
+    /// is then left mid-rewrite and must be discarded. Without a count
+    /// column it allocates nothing.
     #[inline]
     pub(crate) fn slide_pairs(
         &mut self,
+        lim: &Limits,
+        one: impl FnMut(ChildPair) -> ChildPair,
+        f: impl FnMut(&mut [ChildPair], usize, usize, Option<&mut super::pair_counts::CountColumn>) -> Result<usize, OperationError>,
+    ) -> Result<usize, OperationError> {
+        match self.pairs.counts().is_some() {
+            false => self.slide_pairs_with::<false>(lim, one, f),
+            true => self.slide_pairs_with::<true>(lim, one, f),
+        }
+    }
+
+    /// [`slide_pairs`](Self::slide_pairs) on a level with a count column
+    /// (`COUNTED`) or without: the plain slide is compiled apart, so it
+    /// tests no coefficient per node.
+    #[inline(always)]
+    fn slide_pairs_with<const COUNTED: bool>(
+        &mut self,
+        lim: &Limits,
         mut one: impl FnMut(ChildPair) -> ChildPair,
-        mut f: impl FnMut(&mut [ChildPair], usize) -> usize,
-    ) -> usize {
+        mut f: impl FnMut(&mut [ChildPair], usize, usize, Option<&mut super::pair_counts::CountColumn>) -> Result<usize, OperationError>,
+    ) -> Result<usize, OperationError> {
         debug_assert!(self.ranges_in_node_order(), "a slide reads the ranges in node order");
         let TddLevel { nodes, pairs, ranges, dead_pairs, .. } = self;
-        let pairs = pairs.stored_mut();
+        let (pairs, counts) = pairs.stored_with_counts_mut();
+        let mut counts = if COUNTED { counts } else { None };
         let nodes = nodes.stored_mut();
         let (mut cursor, mut inline) = (0usize, 0usize);
         for node in nodes.iter_mut() {
@@ -242,12 +269,13 @@ impl TddLevel {
                 }
             };
             debug_assert!(cursor <= start, "the write cursor stays behind the reads");
-            let kept_here = f(&mut pairs[cursor..start + len], start - cursor);
+            let kept_here = f(&mut pairs[cursor..start + len], start - cursor, cursor, counts.as_deref_mut())?;
             debug_assert!(kept_here <= len, "a node keeps at most its pairs");
             let write = cursor + kept_here;
+            let lone = kept_here == 1 && counts.as_deref().is_some_and(|c| c.get(cursor) > 1);
             *node = match kept_here {
                 0 => EncodedNode::multi_pair(0, 0),
-                1 => {
+                1 if !lone => {
                     // A node left one pair holds it inline, past the cursor.
                     inline += 1;
                     EncodedNode::inline(pairs[cursor])
@@ -260,14 +288,26 @@ impl TddLevel {
                             *node
                         }
                         // At most the old start, which fit the packed form.
-                        None => EncodedNode::multi_pair(at as u32, kept as u32),
+                        None if !lone => EncodedNode::multi_pair(at as u32, kept as u32),
+                        None => {
+                            ranges.grow(lim, 1)?;
+                            let r = ranges.len();
+                            ranges.push(PairRange { start: at as u64, len: 1 });
+                            EncodedNode::multi_ranged(r as u32)
+                        }
                     }
                 }
             };
         }
         pairs.truncate(cursor);
+        if let Some(c) = counts {
+            c.reset_from(cursor);
+        }
         *dead_pairs = 0;
-        cursor + inline
+        if COUNTED {
+            self.pairs.drop_trivial_counts();
+        }
+        Ok(cursor + inline)
     }
 
     /// Whether every nonempty pair range of the level starts at or past the
@@ -439,6 +479,16 @@ impl TddLevel {
     /// Surviving ranges keep their pair content and its relative order
     /// byte-for-byte, so every reader observes exactly what it did before.
     fn slide_ranges_down(&mut self, order: &[u64]) {
+        match self.pairs.counts().is_some() {
+            false => self.slide_ranges_down_with::<false>(order),
+            true => self.slide_ranges_down_with::<true>(order),
+        }
+    }
+
+    /// [`slide_ranges_down`](Self::slide_ranges_down) with the coefficients
+    /// moved along (`COUNTED`) or on a level without them.
+    #[inline(always)]
+    fn slide_ranges_down_with<const COUNTED: bool>(&mut self, order: &[u64]) {
         let mut write = 0usize;
         for &key in order {
             let node_idx = key as u32 as usize;
@@ -447,7 +497,13 @@ impl TddLevel {
             // An implicit level's nodes hold the leading ranges in order, so
             // only a stored arena has ranges to slide, and nodes to repoint.
             if start > write {
-                self.pairs.stored_mut().copy_within(start..start + len, write);
+                if COUNTED {
+                    let (pairs, counts) = self.pairs.stored_counted_mut();
+                    pairs.copy_within(start..start + len, write);
+                    counts.copy_within(start..start + len, write).expect("out of memory moving pair coefficients");
+                } else {
+                    self.pairs.stored_mut().copy_within(start..start + len, write);
+                }
                 self.set_multi_start(node_idx, write);
             }
             write += len;
@@ -538,6 +594,28 @@ impl TddLevel {
         };
         self.nodes.stored_mut().push(node);
         Ok(idx)
+    }
+
+    /// Append a node of the one pair `pair` held in the arena, with a range
+    /// of length 1: the form of a lone pair whose coefficient is above 1,
+    /// as an inline pair has no slot to hold one. Returns the node and the
+    /// pair's slot. On a level without a count column.
+    pub(crate) fn push_lone_ranged(&mut self, lim: &Limits, pair: ChildPair) -> Result<(NodeIdx, usize), OperationError> {
+        self.store_if_implicit(lim)?;
+        let idx = self.ensure_node_slot(lim)?;
+        if self.ranges.len() == self.ranges.capacity() {
+            self.ranges.grow(lim, 1)?;
+        }
+        let arena = self.pairs.stored_mut();
+        let start = arena.len();
+        if arena.capacity() == start {
+            lim.grow(arena, 1)?;
+        }
+        arena.push(pair);
+        let r = self.ranges.len();
+        self.ranges.push(crate::diagram::primitives::PairRange { start: start as u64, len: 1 });
+        self.nodes.stored_mut().push(EncodedNode::multi_ranged(r as u32));
+        Ok((idx, start))
     }
 
     /// [`push_node`](Self::push_node) of one single-pair node per pair, in

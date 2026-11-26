@@ -33,4 +33,4 @@ use probe::probe_level;
 pub(crate) use probe::CellLookup;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

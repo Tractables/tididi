@@ -144,6 +144,9 @@ impl Engine {
         if tdd.holds_weights() {
             return Err(RestructureError::Weighted);
         }
+        if !target.counted() {
+            tdd.expand_pair_counts(self.limits())?;
+        }
         let narrowed;
         let mut target = target;
         if let Some(home) = target.home()

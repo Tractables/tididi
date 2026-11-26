@@ -2,8 +2,10 @@
 //!
 //! `f.restrict_to_care(care)?` returns `g`, a **structural subgraph of `f`** — every node
 //! of `g` is a node of `f` keeping a subset of its pairs — with
-//! `g ∧ care == f ∧ care`. It never grows the diagram (`g.pair_count() ≤ f.pair_count()`):
+//! `g ∧ care == f ∧ care`. It never grows the diagram (`g.pair_copies() ≤ f.pair_copies()`):
 //! it deletes pairs and nodes that produce no model under `care`, nothing else.
+//! Where `f` holds pair coefficients the walk runs on its expansion, so `g`
+//! may store more pairs than `f`.
 //! The result is orphan-free but otherwise non-canonical, so a caller that
 //! needs a reduced diagram runs `minimize` on it.
 //!
@@ -121,6 +123,19 @@ impl RestrictionOutcome {
 
 /// Restrict a non-false `f` to `care`.
 fn restrict_prepared(eng: &Engine, f: Tdd, care: &Tdd) -> Result<RestrictionOutcome, OperationError> {
+    if !f.has_pair_counts() && !care.has_pair_counts() {
+        return restrict_uncounted(eng, f, care);
+    }
+    let care = Tdd::uncounted(eng.limits(), Cow::Borrowed(care))?;
+    let expanded = Tdd::uncounted(eng.limits(), Cow::Borrowed(&f))?.into_owned();
+    Ok(match restrict_uncounted(eng, expanded, &care)? {
+        RestrictionOutcome::Shrunk(g) if g.pair_copies() < f.pair_copies() => RestrictionOutcome::Shrunk(g),
+        RestrictionOutcome::Unsatisfiable(g) => RestrictionOutcome::Unsatisfiable(g),
+        _ => RestrictionOutcome::Unchanged(f),
+    })
+}
+
+fn restrict_uncounted(eng: &Engine, f: Tdd, care: &Tdd) -> Result<RestrictionOutcome, OperationError> {
     if care.is_zero() {
         return Ok(RestrictionOutcome::Unsatisfiable(crate::build::constant_like(eng, &f, false)?));
     }

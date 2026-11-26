@@ -336,6 +336,38 @@ pub fn check_store_counts(counts: &[u128], big: Option<&CountOverflow>) -> Resul
     }
     Ok(())
 }
+/// Item 25: a level holds pair coefficients only in an unweighted diagram on
+/// a counted vtree ([`Home::counted`](crate::vtree::Home::counted)), and only
+/// a structural level with a summed-out level under it. So an operation that
+/// refuses every summed-out level reads no coefficient.
+///
+/// # Errors
+///
+/// Names the first level that breaks it.
+pub fn check_pair_counts_placed(tdd: &Tdd) -> Result<(), String> {
+    if !tdd.has_pair_counts() {
+        return Ok(());
+    }
+    if !tdd.vtree().counted() {
+        return Err("a level holds coefficients on a vtree that is not counted".to_string());
+    }
+    if tdd.weight_table().is_some() {
+        return Err("a weighted diagram holds coefficients".to_string());
+    }
+    let vtree = tdd.vtree();
+    let mut below = vec![false; vtree.num_nodes()];
+    for &t in vtree.internal_bottomup_slice() {
+        let (l, r) = vtree.children(t);
+        let marginal = |c: VtreeIdx| tdd.levels[c.idx()].is_marginal();
+        below[t.idx()] = marginal(l) || marginal(r) || below[l.idx()] || below[r.idx()];
+        let level = &tdd.levels[t.idx()];
+        if level.pair_counts_column().is_some() && (level.is_marginal() || !below[t.idx()]) {
+            return Err(format!("level {} holds coefficients and is summed out or has no summed-out level under it", t.idx()));
+        }
+    }
+    Ok(())
+}
+
 
 /// Invariant 24: a marginal level whose parent is marginal holds no value store. The parent's
 /// aggregate is all a reader above can reach, so the marginalization pass and the

@@ -124,7 +124,7 @@ fn a_shrunk_extended_parent_node_inlines_its_survivor() {
     // T1 twins {0, 1} merged into 0: the parent's second pair is dropped.
     let remap = remap_of(&[0, 0], &[]);
 
-    rewrite_parent(&mut tdd, root, ChildSide::Left, &remap, None, false);
+    rewrite_parent(&Limits::new(), &mut tdd, root, ChildSide::Left, &remap, None, false).unwrap();
 
     let parent = &tdd.levels[root.idx()];
     assert_eq!(parent.ranges.len(), 1, "no range entry is added for an inlined survivor");
@@ -161,7 +161,7 @@ fn rewritten_parent(len: usize, place: &[(Option<usize>, Vec<ChildPair>)]) -> Td
     let output = TddNodeId { vtree: root, local: NodeIdx(0) };
     let mut tdd = Tdd::from_levels_unchecked(vtree, levels, output);
     let remap = remap_of(&[0, 0, 2, 3, 3], &[]);
-    rewrite_parent(&mut tdd, root, ChildSide::Left, &remap, None, false);
+    rewrite_parent(&Limits::new(), &mut tdd, root, ChildSide::Left, &remap, None, false).unwrap();
     tdd.levels[root.idx()].clone()
 }
 
@@ -189,6 +189,106 @@ fn a_parent_in_node_order_is_rewritten_without_dead_pairs() {
     assert_eq!(content(&parent), vec![vec![p(0, 10), p(1, 11)], vec![p(2, 12)]]);
     assert_eq!(parent.pairs.len(), 5, "the arena is not moved");
     assert_eq!(parent.dead_pairs, 3, "node 0's tail and node 1's whole range are dead");
+}
+
+/// Random counted parents, their ranges in node order (slid) and in reverse
+/// (rewritten in place), against the pairs and coefficients each node
+/// keeps: the unit tests' chunks of 8 slots put runs in one chunk, across
+/// two and across a chunk's end, with chunks absent and present.
+#[test]
+fn a_counted_parent_keeps_each_pair_with_its_coefficient() {
+    let mut rng = crate::test_helpers::Lcg::new(0xC0_17ED);
+    for round in 0..300 {
+        let width = 2 + rng.below(10) as usize;
+        let targets: Vec<u32> = (0..width).map(|i| if i > 0 && rng.below(3) == 0 { rng.below(i as u64) as u32 } else { i as u32 }).collect();
+        let targets: Vec<u32> = targets.iter().map(|&t| targets[t as usize]).collect();
+        let redirected: Vec<usize> = (0..width).filter(|&i| targets[i] as usize != i && rng.below(4) == 0).collect();
+        let remap = remap_of(&targets, &redirected);
+        let canonical: Vec<u32> = (0..width as u32).filter(|&i| targets[i as usize] == i).collect();
+        let ones = rng.below(2) == 0;
+        let nodes: Vec<Vec<(ChildPair, PairCount)>> = (0..1 + rng.below(40))
+            .map(|_| {
+                let len = match rng.below(4) { 0 => 1, 1 => 2 + rng.below(3), _ => 2 + rng.below(14) } as usize;
+                let mut pairs: Vec<(ChildPair, PairCount)> = (0..len)
+                    .map(|j| {
+                        let t1 = if len == 1 { canonical[rng.below(canonical.len() as u64) as usize] } else { rng.below(width as u64) as u32 };
+                        let c = if ones || rng.below(3) > 0 { 1 } else { 2 + rng.below(4) as u32 };
+                        (ChildPair::new(NodeIdx(t1), NodeIdx(100 + j as u32)), c)
+                    })
+                    .collect();
+                if len == 1 && rng.below(2) == 0 {
+                    pairs[0].1 = 2 + rng.below(4) as u32;
+                }
+                pairs
+            })
+            .collect();
+        let expected: Vec<Vec<(ChildPair, PairCount)>> = nodes
+            .iter()
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .filter(|(p, _)| remap.final_remap[p.left.0 as usize].0 & DROPPED == 0)
+                    .map(|&(mut p, c)| {
+                        p.left = NodeIdx(remap.final_remap[p.left.0 as usize].0).into();
+                        (p, c)
+                    })
+                    .collect()
+            })
+            .collect();
+        for reversed in [false, true] {
+            let vtree = std::sync::Arc::new(crate::vtree::Vtree::balanced(2));
+            let root = vtree.root();
+            let mut levels: Vec<TddLevel> = (0..vtree.num_nodes()).map(|_| TddLevel::new()).collect();
+            let lim = Limits::new();
+            let parent = &mut levels[root.idx()];
+            let order: Vec<usize> = if reversed { (0..nodes.len()).rev().collect() } else { (0..nodes.len()).collect() };
+            let mut arena = Vec::new();
+            let mut counts = Vec::new();
+            let mut encoded = vec![EncodedNode::multi_pair(0, 0); nodes.len()];
+            let mut ranges = Vec::new();
+            for &i in &order {
+                arena.extend((0..rng.below(3)).map(|_| ChildPair::new(NodeIdx(0), NodeIdx(99))));
+                counts.resize(arena.len(), 1);
+                let start = arena.len();
+                arena.extend(nodes[i].iter().map(|&(p, _)| p));
+                counts.extend(nodes[i].iter().map(|&(_, c)| c));
+                encoded[i] = match nodes[i].len() {
+                    1 if nodes[i][0].1 == 1 => {
+                        arena.pop();
+                        counts.pop();
+                        EncodedNode::inline(nodes[i][0].0)
+                    }
+                    1 => {
+                        ranges.push(PairRange { start: start as u64, len: 1 });
+                        EncodedNode::multi_ranged(ranges.len() as u32 - 1)
+                    }
+                    n => EncodedNode::multi_pair(start as u32, n as u32),
+                };
+            }
+            parent.pairs = arena.into();
+            parent.ranges = ranges.into();
+            parent.nodes = encoded.into();
+            let (_, column) = parent.pairs.stored_counted_mut();
+            for (slot, &c) in counts.iter().enumerate() {
+                column.set(&lim, slot, c).unwrap();
+            }
+            let output = TddNodeId { vtree: root, local: NodeIdx(0) };
+            let mut tdd = Tdd::from_levels_unchecked(vtree, levels, output);
+            let (ordered, live) = rewrite_parent(&lim, &mut tdd, root, ChildSide::Left, &remap, None, false).unwrap();
+            let parent = &tdd.levels[root.idx()];
+            assert_eq!(ordered, !reversed || nodes.len() < 2 || parent.ranges_in_node_order(), "round {round}");
+            for (i, want) in expected.iter().enumerate() {
+                let got: Vec<(ChildPair, PairCount)> = parent.counted_pairs_of_idx(i).collect();
+                assert_eq!(&got, want, "round {round}, reversed {reversed}, node {i}");
+                let inline = matches!(parent.node(i).kind(), NodeKind::Inline(_));
+                assert_eq!(inline, want.len() == 1 && want[0].1 == 1, "round {round}, reversed {reversed}, node {i}: {:?}", parent.node(i).kind());
+            }
+            assert_eq!(live, expected.iter().map(Vec::len).sum::<usize>(), "round {round}");
+            if !reversed {
+                assert_eq!(parent.dead_pairs, 0);
+            }
+        }
+    }
 }
 
 /// A 4-variable balanced vtree diagram with two twin nodes `a` and `b` at

@@ -32,6 +32,11 @@ smallvec = { version = "1", features = ["union"] }
 # would, so this is how they reach `test_helpers`.
 tididi = { path = ".", features = ["testing"] }
 
+[lints.rust]
+# `--cfg tididi_counted` makes every unweighted vtree counted, as
+# `Home::counted` makes a home: the counted test suite.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tididi_counted)"] }
+
 [[bench]]
 name = "projected_and"
 harness = false

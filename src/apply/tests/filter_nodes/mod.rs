@@ -122,7 +122,7 @@ fn sparing_output(f: &Tdd, seed: u64, every: u64) -> impl Fn(TddNodeId) -> bool 
 fn renumbering_is_monotone_and_pair_lists_keep_their_order() {
     let marginal = marginal_diagrams(0x51f8, 20, 8..12).into_iter().map(|(f, _)| f);
     for (k, f) in random_diagrams(0x51f7, 40, 8..13).into_iter().chain(marginal).enumerate() {
-        let f = &f;
+        let f = &*crate::test_helpers::check::uncounted(&f);
         let eng = Engine::new();
         let Some(mut remap) = ask(&eng, f, sparse_rejection(k as u64, 3)).unwrap() else { continue };
         let (assembly, _) = sweep(&eng, f, &mut remap).unwrap();

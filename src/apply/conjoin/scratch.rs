@@ -70,6 +70,8 @@ pub(crate) struct ApplyWorkspace {
     pub(super) g_identity: Vec<bool>,
     pub(super) f_pairs_scratch: Vec<ChildPair>,
     pub(super) g_pairs_scratch: Vec<ChildPair>,
+    /// The coefficients a counted level's build writes, by arena slot.
+    pub(super) coef_lane: Vec<crate::diagram::PairCount>,
     pub(super) products: products::Products,
     pub(super) stream_cache: StreamCache,
     pub(super) prefilter_masks: liveness::PrefilterMaskScratch,
@@ -95,6 +97,7 @@ impl Buffers for ApplyWorkspace {
         visit(&mut self.g_identity);
         visit(&mut self.f_pairs_scratch);
         visit(&mut self.g_pairs_scratch);
+        visit(&mut self.coef_lane);
         self.products.buffers(visit);
         self.stream_cache.buffers(visit);
         self.prefilter_masks.buffers(visit);

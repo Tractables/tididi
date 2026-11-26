@@ -1,6 +1,7 @@
 //! The sparse route's whole-level entry point.
 
 use super::*;
+use crate::apply::conjoin::counted::FPairs;
 use crate::apply::conjoin::held::Held;
 use crate::apply::conjoin::marginal_plan::{Carrier, SidePlan};
 use crate::apply::conjoin::setup::LevelShape;
@@ -232,6 +233,9 @@ impl std::ops::DerefMut for WsGuard<'_> {
 /// output other than this one, may be marginal: pair lists may then be
 /// multisets feeding a sum.
 ///
+/// A walk of f's nodes into the level's nodes writes each output pair's f
+/// pair into `f_pairs`, where given.
+///
 /// Returns what was made, and whether the leaf arm joined the level under a
 /// vtree leaf with each live product of the other child held for every
 /// label ([`SparseWorkspace::outer_held`]): each f pair of that child meets
@@ -242,7 +246,7 @@ pub(crate) fn apply_sparse_level(
     (f, g): (&mut Held<'_>, &Held<'_>),
     (levels, marginal): (&mut [TddLevel], bool),
     (lists, cells): (ProductLists<'_>, Sides<CellLookup<'_>>),
-    thresholds: SparseThresholds,
+    (thresholds, mut f_pairs): (SparseThresholds, Option<&mut FPairs>),
     (passthrough, complete): (Option<Passthrough>, Option<Complete>),
 ) -> Result<(Made, bool), OperationError> {
     let t_idx = shape.t.idx();
@@ -330,6 +334,7 @@ pub(crate) fn apply_sparse_level(
             out: &mut *pl_output,
             thresholds,
             live: &mut live,
+            f_pairs: f_pairs.as_deref_mut(),
         };
         if let Some(made) =
             probe_level(eng, ws, (f, g), shape, (pl, listed, cells), multisets, emit)?
@@ -353,6 +358,7 @@ pub(crate) fn apply_sparse_level(
         out: pl_output,
         thresholds,
         live: &mut live,
+        f_pairs,
     };
     let made = scatter_level(
         eng,

@@ -3,11 +3,18 @@
 //! and only the sink differs.
 
 use super::*;
+use crate::diagram::PairCount;
 use crate::limits::PollGate;
 
 /// Per-pair action of the cell product walk. All hooks are `#[inline(always)]`
 /// in impls, so each kernel instantiation monomorphizes to a specialized walk.
 pub(crate) trait PairSink {
+    /// Where the cells and rows the sink opens put each survivor's
+    /// coefficient ([`Lane`]).
+    type Lane<'a>: Lane
+    where
+        Self: 'a;
+
     /// 1×1 cell fast path: the cell's single surviving pair. The emit impl
     /// writes `node_idx[grid_pos]` and builds the node directly, without a
     /// push-then-pop round trip through the pair arena.
@@ -51,6 +58,30 @@ pub(crate) trait PairSink {
         start: usize,
     ) -> Result<(), OperationError>;
 
+    /// Whether the sink takes f's coefficient of each pair it is given
+    /// ([`f_pair`](Self::f_pair)), which the kernels then report.
+    const COEFS: bool = false;
+
+    /// The pairs given from here to the next call come from f pair `j` of
+    /// the current f row, on a sink that takes coefficients
+    /// (`COEFS`).
+    #[inline(always)]
+    fn f_pair(&mut self, _j: usize) {}
+
+    /// Give the slots from `from` to `to`, written past the sink's
+    /// [buffer](Self::buf) since the last [`f_pair`](Self::f_pair), that f
+    /// pair's coefficient, on a sink that takes coefficients.
+    #[inline(always)]
+    fn lane_fill(&mut self, _from: usize, _to: usize) {}
+
+    /// The lane of a sink that takes coefficients, indexed by arena slot,
+    /// and the current f row's coefficients, indexed by f pair; null
+    /// elsewhere. Valid until the next call on the sink.
+    #[inline(always)]
+    fn lane_ptrs(&mut self) -> (*mut PairCount, *const PairCount) {
+        (std::ptr::null_mut(), std::ptr::null())
+    }
+
     /// Whether f row `i`'s cells sit in grid row `i`; `false` for a sink
     /// that builds every row in grid row 0 and records where each cell
     /// sits ([`row`](Self::row)).
@@ -61,12 +92,20 @@ pub(crate) trait PairSink {
     #[inline(always)]
     fn row(&mut self, _i: usize) {}
 
+    /// [`row`](Self::row) `i`, and whether every coefficient of f row `i`
+    /// is 1, so that a kernel that writes no coefficients may write it.
+    #[inline(always)]
+    fn row_ones(&mut self, i: usize) -> bool {
+        self.row(i);
+        true
+    }
+
     /// A cell of at most `bound` pairs written straight into the level the
     /// sink builds, where the sink builds one and has [room](Self::room)
     /// for them all; `None` sends the cell through [`begin`](Self::begin),
     /// [`pair`](Self::pair) and [`end`](Self::end).
     #[inline(always)]
-    fn open_cell(&mut self, _bound: usize) -> Option<ArenaCell<'_>> {
+    fn open_cell(&mut self, _bound: usize) -> Option<ArenaCell<'_, Self::Lane<'_>>> {
         None
     }
 
@@ -78,7 +117,7 @@ pub(crate) trait PairSink {
     ///
     /// [`Limits::level_width_cap`]: crate::limits::Limits::level_width_cap
     #[inline(always)]
-    fn open_row(&mut self, _pairs: usize, _nodes: usize, _width_cap: usize) -> Option<ArenaRow<'_>> {
+    fn open_row(&mut self, _pairs: usize, _nodes: usize, _width_cap: usize) -> Option<ArenaRow<'_, Self::Lane<'_>>> {
         None
     }
 
@@ -140,6 +179,8 @@ pub(crate) struct EmitSink<'a> {
 }
 
 impl PairSink for EmitSink<'_> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     #[inline(always)]
     fn single(
         &mut self,
@@ -207,17 +248,17 @@ impl PairSink for EmitSink<'_> {
     /// A cell the meter's schedule leaves room for: one that would reach
     /// `charged` goes through [`pair`](PairSink::pair), which charges it.
     #[inline(always)]
-    fn open_cell(&mut self, bound: usize) -> Option<ArenaCell<'_>> {
+    fn open_cell(&mut self, bound: usize) -> Option<ArenaCell<'_, NoLane>> {
         let room = self.room();
-        ArenaCell::open(self.level, self.inline, room, bound)
+        ArenaCell::open((self.level, NoLane), self.inline, room, bound)
     }
 
     /// A row the meter's schedule leaves room for, as
     /// [`open_cell`](PairSink::open_cell).
     #[inline(always)]
-    fn open_row(&mut self, pairs: usize, nodes: usize, width_cap: usize) -> Option<ArenaRow<'_>> {
+    fn open_row(&mut self, pairs: usize, nodes: usize, width_cap: usize) -> Option<ArenaRow<'_, NoLane>> {
         let room = self.room();
-        ArenaRow::open(self.level, self.inline, (room, pairs, nodes), width_cap)
+        ArenaRow::open((self.level, NoLane), self.inline, (room, pairs, nodes), width_cap)
     }
 }
 
@@ -309,6 +350,11 @@ impl<'a> ProjectedEmitSink<'a> {
             rows: 0,
             row: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn level_mut(&mut self) -> &mut TddLevel {
+        self.sink.level
     }
 
     /// The arenas sized for the row loop from the `done` rows written: to
@@ -447,6 +493,8 @@ fn grow_projected(
 }
 
 impl PairSink for ProjectedEmitSink<'_> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     #[inline(always)]
     fn single(
         &mut self,
@@ -517,15 +565,15 @@ impl PairSink for ProjectedEmitSink<'_> {
     }
 
     #[inline(always)]
-    fn open_cell(&mut self, bound: usize) -> Option<ArenaCell<'_>> {
+    fn open_cell(&mut self, bound: usize) -> Option<ArenaCell<'_, NoLane>> {
         let room = self.room();
-        ArenaCell::open(self.sink.level, self.sink.inline, room, bound)
+        ArenaCell::open((self.sink.level, NoLane), self.sink.inline, room, bound)
     }
 
     #[inline(always)]
-    fn open_row(&mut self, pairs: usize, nodes: usize, width_cap: usize) -> Option<ArenaRow<'_>> {
+    fn open_row(&mut self, pairs: usize, nodes: usize, width_cap: usize) -> Option<ArenaRow<'_, NoLane>> {
         let room = self.room();
-        ArenaRow::open(self.sink.level, self.sink.inline, (room, pairs, nodes), width_cap)
+        ArenaRow::open((self.sink.level, NoLane), self.sink.inline, (room, pairs, nodes), width_cap)
     }
 }
 
@@ -563,6 +611,8 @@ impl ListSink<'_> {
 }
 
 impl PairSink for ListSink<'_> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     const SLAB: bool = false;
 
     #[inline(always)]

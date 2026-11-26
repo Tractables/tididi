@@ -64,6 +64,8 @@ fn condition_targets(
     targets: &mut [(VtreeIdx, bool)],
 ) -> Result<Tdd, OperationError> {
     for &(leaf, _) in targets.iter() { check_conditionable(&tdd, leaf)?; }
+    // The rewrite moves pairs without their coefficients.
+    tdd.expand_pair_counts(eng.limits())?;
     if let Some(&(_, keep_positive)) = targets.iter().find(|&&(leaf, _)| leaf == tdd.output.vtree) {
         return condition_leaf_output(eng, &tdd, keep_positive);
     }
@@ -179,6 +181,7 @@ impl crate::Engine {
     /// Returns the linked operation's errors, [`OperationError::Stopped`] on
     /// cancellation, or [`OperationError::OverBudget`] on allocation refusal.
     pub fn condition(&self, f: Tdd, assignment: impl IntoIterator<Item = impl TryInto<crate::diagram::Literal, Error: Into<OperationError>>>) -> Result<Tdd, OperationError> {
+        let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         condition_on(self, f, assignment)
     }
 

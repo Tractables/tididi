@@ -89,6 +89,8 @@ mod complete_rows;
 pub(super) use complete_rows::*;
 mod pair_rows;
 pub(super) use pair_rows::run_level_rows_pairs;
+mod coefs;
+pub(super) use coefs::run_counted_rows;
 mod word_cells;
 pub(super) use word_cells::{run_level_rows_marginal_sparse_words, run_level_rows_words, words_pay, words_pay_marginal, WordScratch};
 

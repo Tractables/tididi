@@ -25,8 +25,116 @@ pub(super) fn build_twin_groups_after_collision<E: TwinEntries>(
     // skipping it keeps an empty signature range and its own representative
     // without a hash slot. A false-positive fingerprint match is separated by
     // the exact signature compare in the grouping.
-    materialize_candidate_signatures(eng, entries, child_width, scratch)?;
-    group_by_hashed_signature(eng, child_width, scratch, E::EMPTY_TWINS)
+    let counted = entries.counted();
+    if counted {
+        materialize_counted_signatures(eng, entries, child_width, scratch)?;
+    } else {
+        materialize_candidate_signatures(eng, entries, child_width, scratch)?;
+    }
+    group_by_hashed_signature(eng, child_width, scratch, E::EMPTY_TWINS, counted)
+}
+
+/// [`materialize_candidate_signatures`] of counted entries: each
+/// candidate's records in the order they arrive, two words a record, the
+/// entry and its coefficient. Entries that do not come node by node are
+/// gathered, the candidates' records only, in one walk, and placed by a
+/// counting pass over those.
+fn materialize_counted_signatures(
+    eng: &Engine,
+    entries: &impl TwinEntries,
+    child_width: usize,
+    scratch: &mut ContractScratch,
+) -> Result<(), OperationError> {
+    let lim = eng.limits();
+    let ContractScratch {
+        is_candidate,
+        candidate_entries,
+        candidate_nodes,
+        counts,
+        entries: signatures,
+        ..
+    } = &mut *scratch;
+    if entries.place_signatures(lim, is_candidate, child_width, counts, signatures)? {
+        return Ok(());
+    }
+    candidate_entries.clear();
+    candidate_nodes.clear();
+    entries.gather_counted(lim, is_candidate, candidate_nodes, candidate_entries)?;
+    if candidate_entries.len() >= u32::MAX as usize {
+        return Err(OperationError::IndexOverflow);
+    }
+    lim.try_resize(counts, child_width + 1, 0u32)?;
+    counts[..child_width].fill(0);
+    for &node in candidate_nodes.iter() {
+        counts[node as usize] += 2;
+    }
+    let mut end = 0u32;
+    for c in &mut counts[..child_width] {
+        end += *c;
+        *c = end;
+    }
+    counts[child_width] = end;
+    lim.try_resize(signatures, candidate_entries.len(), 0u64)?;
+    let (records, _) = candidate_entries.as_chunks::<2>();
+    for (&node, r) in candidate_nodes.iter().zip(records).rev() {
+        let at = &mut counts[node as usize];
+        *at -= 2;
+        signatures[*at as usize..*at as usize + 2].copy_from_slice(r);
+    }
+    Ok(())
+}
+
+/// Sort the records of one counted signature by entry and sum the
+/// coefficients of equal entries into one record, moving the records down
+/// over what that frees. Returns the words the signature then holds.
+fn collect_signature(signature: &mut [u64]) -> usize {
+    let (records, _) = signature.as_chunks_mut::<2>();
+    if !records.windows(2).all(|r| r[0][0] < r[1][0]) {
+        records.sort_unstable_by_key(|r| r[0]);
+    }
+    let mut w = 0;
+    for k in 0..records.len() {
+        let [e, c] = records[k];
+        if w > 0 && records[w - 1][0] == e {
+            records[w - 1][1] += c;
+        } else {
+            records[w] = [e, c];
+            w += 1;
+        }
+    }
+    2 * w
+}
+
+/// The bit of a counted candidate's signature end
+/// ([`same_counted_signature`]) set once its records are collected.
+const COLLECTED: u64 = 1 << 32;
+
+/// Whether counted candidates `a` and `b`, of ranks `ka` and `kb`, have
+/// equal signatures as multisets. `ends[k]` is the end of rank `k`'s
+/// signature in `entries`, with [`COLLECTED`] set once
+/// [`collect_signature`] has run on it. Equal as they stand, they are
+/// equal; otherwise each is collected, once, and compared again.
+fn same_counted_signature(
+    entries: &mut [u64],
+    sig_offsets: &[u32],
+    ends: &mut [u64],
+    (a, b): (usize, usize),
+    (ka, kb): (usize, usize),
+) -> bool {
+    let view = |ends: &[u64], n: usize, k: usize| sig_offsets[n] as usize..(ends[k] & !COLLECTED) as usize;
+    if entries[view(ends, a, ka)] == entries[view(ends, b, kb)] {
+        return true;
+    }
+    let mut changed = false;
+    for (n, k) in [(a, ka), (b, kb)] {
+        if ends[k] & COLLECTED == 0 {
+            let r = view(ends, n, k);
+            let len = collect_signature(&mut entries[r.clone()]);
+            ends[k] = (r.start + len) as u64 | COLLECTED;
+            changed = true;
+        }
+    }
+    changed && entries[view(ends, a, ka)] == entries[view(ends, b, kb)]
 }
 
 /// Place each twin-candidate node's signature in `scratch.entries`, its
@@ -109,8 +217,7 @@ fn same_signature(
     entries: &mut [u64],
     sig_offsets: &[u32],
     tables: &mut SortCounts,
-    a: usize,
-    b: usize,
+    (a, b): (usize, usize),
 ) -> Result<bool, OperationError> {
     let range = |n: usize| sig_offsets[n] as usize..sig_offsets[n + 1] as usize;
     if entries[range(a)] == entries[range(b)] {
@@ -294,12 +401,14 @@ fn sort_by_counting(lim: &Limits, piece: &mut [u64], tables: &mut SortCounts) ->
 /// and grouped, in ascending index order, which gives the groups and their
 /// order that grouping every node would. The nodes of empty signature are a
 /// group only with `empty_twins`; without, the candidates among them are put
-/// in `scratch.unnamed`, ascending.
+/// in `scratch.unnamed`, ascending. `counted` signatures are compared by
+/// [`same_counted_signature`].
 fn group_by_hashed_signature(
     eng: &Engine,
     child_width: usize,
     scratch: &mut ContractScratch,
     empty_twins: bool,
+    counted: bool,
 ) -> Result<bool, OperationError> {
     let lim = eng.limits();
     // The candidates in ascending order, and their fingerprints moved to the
@@ -315,6 +424,7 @@ fn group_by_hashed_signature(
         is_candidate,
         candidates,
         sort_counts,
+        candidate_entries: ends,
         ..
     } = &mut *scratch;
     candidates.clear();
@@ -333,6 +443,12 @@ fn group_by_hashed_signature(
     // A refused sort table ends each later probe at once and is returned
     // after the loop.
     let sig_offsets: &[u32] = counts;
+    // The gather's records are placed by now, so its buffer holds the ends.
+    if counted {
+        ends.clear();
+        lim.reserve_exact(ends, n)?;
+        ends.extend(candidates.iter().map(|&node| u64::from(sig_offsets[node as usize + 1])));
+    }
     let mut sorted = Ok(());
     // Time tests by entries compared: one candidate's compare can read and
     // sort a signature of millions of entries.
@@ -350,7 +466,11 @@ fn group_by_hashed_signature(
                     sorted = Err(e);
                     return true;
                 }
-                match same_signature(lim, entries, sig_offsets, sort_counts, a, b) {
+                let same = match counted {
+                    true => Ok(same_counted_signature(entries, sig_offsets, ends, (a, b), (k, j))),
+                    false => same_signature(lim, entries, sig_offsets, sort_counts, (a, b)),
+                };
+                match same {
                     Ok(same) => {
                         if same {
                             cursors[k] = j as u32;
@@ -431,8 +551,9 @@ fn group_by_hashed_signature(
 pub(super) const SINGLE_ENTRY_MIN_WIDTH: usize = 1 << 16;
 
 /// Twin groups of a level each of whose nodes has exactly one entry, where a
-/// signature is that entry: the nodes sorted by entry with a radix sort
-/// ([`crate::sort::Radix`]) of `(entry, node)` packed into one word,
+/// signature is that entry, on a counted level with its coefficient: the
+/// nodes sorted by signature with a radix sort ([`crate::sort::Radix`]) of
+/// `(entry, coefficient, node)` packed into one word,
 /// and each run of two or more equal entries a group. Starting from the nodes
 /// in index order, a run lists its members ascending, and the groups are put
 /// in the order of their lowest members, which is what the fingerprint path
@@ -450,7 +571,7 @@ pub(super) fn group_single_entries(
     let total = entries.len();
     debug_assert_eq!(total, {
         let mut n = 0;
-        entries.for_each(|_, _| n += 1);
+        entries.for_each_counted(|_, _, _| n += 1);
         n
     });
     if total != width {
@@ -458,6 +579,7 @@ pub(super) fn group_single_entries(
     }
     let ContractScratch {
         fingerprints: records,
+        counts: excess,
         refine_radix: radix,
         twin_named,
         candidates,
@@ -465,34 +587,50 @@ pub(super) fn group_single_entries(
         group_starts,
         ..
     } = &mut *scratch;
-    // Each node's entry at its index. With as many entries as nodes, a node
-    // named twice leaves another unnamed.
+    // Each node's entry at its index, and on a counted level its coefficient
+    // less 1. With as many entries as nodes, a node named twice leaves
+    // another unnamed.
     lim.try_resize(records, width, 0u64)?;
     let twin_named = bits::cleared(lim, twin_named, width)?;
     let mut repeated = false;
-    entries.for_each(|node, entry| {
+    let mut name = |node: u32, entry: u64| {
         repeated |= bits::has(twin_named, node);
         bits::insert(twin_named, node);
         records[node as usize] = entry;
-    });
+    };
+    let mut over = 0u32;
+    if entries.counted() {
+        lim.try_resize(excess, width, 0u32)?;
+        entries.for_each_counted(|node, entry, c| {
+            name(node, entry);
+            excess[node as usize] = c - 1;
+            over |= c - 1;
+        });
+    } else {
+        entries.for_each(name);
+    }
     if repeated {
         return Ok(None);
     }
-    // The entry's halves, each cut to the bits its largest value needs, and
-    // the node index below them.
+    // The entry's halves and the coefficient, each cut to the bits its
+    // largest value needs, and the node index below them.
     let (mut hi, mut lo) = (0u32, 0u32);
     for &entry in &records[..width] {
         hi |= (entry >> 32) as u32;
         lo |= entry as u32;
     }
     let bits = |x: u32| u32::BITS - x.leading_zeros();
-    let (lo_bits, node_bits) = (bits(lo), bits(width as u32 - 1));
-    let key_bits = bits(hi) + lo_bits;
+    let (lo_bits, c_bits, node_bits) = (bits(lo), bits(over), bits(width as u32 - 1));
+    let key_bits = bits(hi) + lo_bits + c_bits;
     if key_bits + node_bits > u64::BITS {
         return Ok(None);
     }
     for (node, record) in records[..width].iter_mut().enumerate() {
         let key = ((*record >> 32) << lo_bits) | (*record & u64::from(u32::MAX));
+        let key = match c_bits {
+            0 => key,
+            _ => (key << c_bits) | u64::from(excess[node]),
+        };
         *record = (key << node_bits) | node as u64;
     }
 

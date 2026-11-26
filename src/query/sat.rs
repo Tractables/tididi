@@ -21,6 +21,6 @@ impl Engine {
         // unsatisfiable, so the output node decides. Conditioning asks before
         // its reduction, when a node it emptied may still be stored.
         let out_i = f.output.local.idx();
-        Ok(out_level.pairs_iter_of(&out_level.node(out_i)).next().is_some())
+        Ok(out_level.counted_pairs_of_idx(out_i).next().is_some())
     }
 }

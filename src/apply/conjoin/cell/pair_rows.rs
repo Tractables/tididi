@@ -76,7 +76,7 @@ pub(crate) fn run_level_rows_pairs(
 }
 
 /// [`run_level_rows_pairs`] on its lookups and sink.
-fn pair_rows<L, R, S>(
+pub(super) fn pair_rows<L, R, S>(
     eng: &Engine,
     rows: RowLoop<'_>,
     scratch: RowScratch<'_>,
@@ -351,6 +351,8 @@ where
         }
         _ => TwoRows::Neither,
     };
+    // On a level that writes coefficients, its loop takes the rows whose
+    // coefficients are all 1.
     let two = (W == 2 && !matches!(two_rows, TwoRows::Neither)).then(|| TwoColumns {
         left_words,
         right_words,
@@ -382,15 +384,23 @@ where
                 && let Some(o) = out.as_mut()
             {
                 let rows = &f_scratch[..f_width * k];
-                let (to, units, cursor) = two_column_rows(
-                    two,
-                    |j| described_two(rows, k, j),
-                    (left, right),
-                    slab,
-                    o.cursor(),
-                    (next, f_width, poll.due_in()),
-                );
+                let (cursor, at) = (o.cursor(), (next, f_width, poll.due_in()));
+                let (to, units, cursor) = match S::COEFS {
+                    true => two_column_rows(
+                        two,
+                        |j| o.row_ones(j).then(|| described_two(rows, k, j)).flatten(),
+                        (left, right),
+                        slab,
+                        cursor,
+                        at,
+                    ),
+                    false => two_column_rows(two, |j| described_two(rows, k, j), (left, right), slab, cursor, at),
+                };
                 o.set_cursor(cursor);
+                #[cfg(test)]
+                if S::COEFS && to > at.0 {
+                    crate::apply::conjoin::tests::count_column::note_dense_counted(6);
+                }
                 poll.add_short(units);
                 next = to;
                 if next == f_width {
@@ -424,19 +434,32 @@ where
                 && let Some(o) = out.as_mut()
             {
                 let (nodes, arena) = (&stored.nodes()[..f_width], stored.arena());
-                let at = (i, f_width, poll.due_in());
-                let (to, units, cursor) = match left_view.is_marginal() || right_view.is_marginal() {
-                    true => two_column_rows(
+                let (cursor, at) = (o.cursor(), (i, f_width, poll.due_in()));
+                let views = (left_view.is_marginal() || right_view.is_marginal()).then_some((left_view, right_view));
+                let (to, units, cursor) = match (S::COEFS, views.is_some()) {
+                    (true, _) => two_column_rows(
+                        two,
+                        |j| o.row_ones(j).then(|| stored_two(nodes, arena, views, j)).flatten(),
+                        (left, right),
+                        slab,
+                        cursor,
+                        at,
+                    ),
+                    (false, true) => two_column_rows(
                         two,
                         |j| stored_two(nodes, arena, Some((left_view, right_view)), j),
                         (left, right),
                         slab,
-                        o.cursor(),
+                        cursor,
                         at,
                     ),
-                    false => two_column_rows(two, |j| stored_two(nodes, arena, None, j), (left, right), slab, o.cursor(), at),
+                    (false, false) => two_column_rows(two, |j| stored_two(nodes, arena, None, j), (left, right), slab, cursor, at),
                 };
                 o.set_cursor(cursor);
+                #[cfg(test)]
+                if S::COEFS && to > i {
+                    crate::apply::conjoin::tests::count_column::note_dense_counted(6);
+                }
                 if to > i {
                     poll.add_short(units);
                     next = to;
@@ -505,6 +528,7 @@ where
             if let Some(o) = out
                 .as_mut()
                 .filter(|o| o.has_room(n1 * if ONE { width } else { g_flat.len() }, width))
+                && o.enter(i)
             {
                 if W > 0 {
                     let mut row = [NO_PRODUCT; W];
@@ -520,6 +544,7 @@ where
                                     o.push(
                                         left.get(slab, p.left.0, q.left.0),
                                         right.get(slab, p.right.0, q.right.0),
+                                        super::coefs::index_in(f_pairs, p),
                                     )
                                 };
                             }
@@ -559,10 +584,10 @@ where
                             (g_flat, j, col),
                             node_idx,
                             (left, right),
-                            |lc, rc| {
+                            |k, lc, rc| {
                                 // Safety: the arenas have room for a pair an
                                 // f pair and a g pair.
-                                unsafe { o.push(lc, rc) };
+                                unsafe { o.push(lc, rc, k) };
                                 Ok(())
                             },
                         );
@@ -586,6 +611,9 @@ where
                     let (p, q) = (&f_pairs[0], &g_flat[col.trailing_zeros() as usize]);
                     let lc = left.get(node_idx, p.left.0, q.left.0);
                     let rc = right.get(node_idx, p.right.0, q.right.0);
+                    if S::COEFS {
+                        sink.f_pair(0);
+                    }
                     sink.single(eng, node_idx, grid_pos, lc, rc)?;
                     continue;
                 }
@@ -602,10 +630,10 @@ where
                             (g_flat, j, col),
                             node_idx,
                             (left, right),
-                            |lc, rc| {
+                            |k, lc, rc| {
                                 // Safety: the cell was opened for each f pair
                                 // against each of the column's pairs.
-                                unsafe { cell.push(lc, rc) };
+                                unsafe { cell.push(lc, rc, k) };
                                 Ok(())
                             },
                         );
@@ -618,7 +646,12 @@ where
                     (g_flat, j, col),
                     node_idx,
                     (left, right),
-                    |lc, rc| sink.pair(eng, lc, rc),
+                    |k, lc, rc| {
+                        if S::COEFS {
+                            sink.f_pair(k);
+                        }
+                        sink.pair(eng, lc, rc)
+                    },
                 )?;
                 sink.end(eng, node_idx, grid_pos, start)?;
             }
@@ -629,16 +662,18 @@ where
     Ok(())
 }
 
-/// Call `emit(lc, rc)` for each live candidate of a cell at column `j` with
-/// column mask `col` against `f_pairs` and their row masks `ands`.
+/// Call `emit(k, lc, rc)` for each live candidate of a cell at column `j`
+/// with column mask `col` against `f_pairs` and their row masks `ands`, `k`
+/// the index of the candidate's f pair.
 #[inline(always)]
 fn try_for_each_cell_candidate<const ONE: bool, L: ChildLookup, R: ChildLookup, E>(
     (f_pairs, ands): (&[ChildPair], &[u64]),
     (g_flat, j, col): (&[ChildPair], usize, u64),
     node_idx: &[u32],
     (left, right): (&L, &R),
-    mut emit: impl FnMut(u32, u32) -> Result<(), E>,
+    mut emit: impl FnMut(usize, u32, u32) -> Result<(), E>,
 ) -> Result<(), E> {
+    let at = |p: &ChildPair| super::coefs::index_in(f_pairs, p);
     if ONE {
         // Read once here: read in the loop, the compiler reloads it after
         // each `emit`, whose writes go through raw pointers.
@@ -646,6 +681,7 @@ fn try_for_each_cell_candidate<const ONE: bool, L: ChildLookup, R: ChildLookup, 
         for (p, &and) in f_pairs.iter().zip(ands) {
             if and & col != 0 {
                 emit(
+                    at(p),
                     left.get(node_idx, p.left.0, q.left.0),
                     right.get(node_idx, p.right.0, q.right.0),
                 )?;
@@ -663,6 +699,7 @@ fn try_for_each_cell_candidate<const ONE: bool, L: ChildLookup, R: ChildLookup, 
             let q = &g_flat[m.trailing_zeros() as usize];
             m &= m - 1;
             emit(
+                at(p),
                 left.get_in_row(node_idx, lrow, q.left.0),
                 right.get_in_row(node_idx, rrow, q.right.0),
             )?;
@@ -732,9 +769,10 @@ fn stored_two(
 }
 
 /// The rows of a level of two one-pair columns from `next` on, `f_row(i)`
-/// row `i`'s f pairs where there are at most two of them, while its cells
-/// fit `out`'s room and its units fit under `due_in` with those of the rows
-/// before it, written at `c`. Rows, cells, pairs, nodes and units are those
+/// row `i`'s f pairs where there are at most two of them (on a level that
+/// writes coefficients, two whose coefficients are 1, the cursor's slots'),
+/// while its cells fit `out`'s room and its units fit under `due_in` with
+/// those of the rows before it, written at `c`. Rows, cells, pairs, nodes and units are those
 /// the row loop of [`pair_rows_of`] writes and charges. Returns the first
 /// row left to that loop, the units of the rows written, which the caller
 /// adds to its gate, and the write position past them.
@@ -745,7 +783,7 @@ fn stored_two(
 #[inline(never)]
 fn two_column_rows<L, R>(
     two: &TwoColumns<'_>,
-    f_row: impl Fn(usize) -> Option<(ChildPair, ChildPair, u64)>,
+    mut f_row: impl FnMut(usize) -> Option<(ChildPair, ChildPair, u64)>,
     (left, right): (&L, &R),
     slab: &mut Vec<u32>,
     mut c: RowCursor,

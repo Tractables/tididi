@@ -1,6 +1,7 @@
 //! Stored and described pair arenas, including allocation accounting.
 
 use crate::limits::{Charged, Limits, OperationError};
+use super::super::pair_counts::CountColumn;
 use super::{ChildPair, ImplicitLevel, DESCRIBED, REDESCRIBED};
 
 /// A level's pair arena: the pairs, or, on an implicit level, the
@@ -27,12 +28,18 @@ use super::{ChildPair, ImplicitLevel, DESCRIBED, REDESCRIBED};
 /// and writes cost what they cost on a plain vector. The description is
 /// boxed, with the capacity of the node arena of a level whose nodes it
 /// implies.
+///
+/// A stored arena may carry a coefficient per slot ([`counts`](Self::counts)),
+/// in a box of its own. Sharing the description's box would put a tag check
+/// in every length and pair read, which inlined into the conjunction's row
+/// loop cost a few percent there.
 #[derive(Debug, Default)]
 pub(crate) struct PairArena {
     /// The pairs of a stored arena; empty on an implicit one.
     stored: Vec<ChildPair>,
     /// The description of the pairs, on an implicit arena.
     described: Option<Box<Described>>,
+    counts: Option<Box<CountColumn>>,
 }
 
 /// What an implicit arena holds in place of its pairs, and its level in
@@ -51,6 +58,55 @@ struct Described {
 }
 
 impl PairArena {
+    #[inline(always)]
+    fn described(&self) -> Option<&Described> {
+        self.described.as_deref()
+    }
+
+    #[inline(always)]
+    fn described_mut(&mut self) -> Option<&mut Described> {
+        self.described.as_deref_mut()
+    }
+
+    fn set_described(&mut self, d: Described) {
+        debug_assert!(self.counts.is_none(), "a described arena has no coefficients");
+        self.described = Some(Box::new(d));
+    }
+
+    /// The coefficients of a stored arena's slots, where any is not 1.
+    #[inline]
+    pub(crate) fn counts(&self) -> Option<&CountColumn> {
+        self.counts.as_deref()
+    }
+
+    /// The pairs of a stored arena and its coefficients, made where it has
+    /// none, to change together: a pair moved to another slot takes its
+    /// coefficient along.
+    #[track_caller]
+    pub(crate) fn stored_counted_mut(&mut self) -> (&mut Vec<ChildPair>, &mut CountColumn) {
+        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
+        (&mut self.stored, self.counts.get_or_insert_with(Box::default))
+    }
+
+    /// The pairs of a stored arena and its coefficients where it has them.
+    pub(crate) fn stored_with_counts_mut(&mut self) -> (&mut Vec<ChildPair>, Option<&mut CountColumn>) {
+        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
+        (&mut self.stored, self.counts.as_deref_mut())
+    }
+
+    /// Drop the coefficients, all of them, as a caller that moved each into
+    /// a value does.
+    pub(crate) fn drop_counts(&mut self) {
+        self.counts = None;
+    }
+
+    /// Drop the coefficients where every one is 1.
+    pub(crate) fn drop_trivial_counts(&mut self) {
+        if self.counts().is_some_and(CountColumn::is_trivial) {
+            self.counts = None;
+        }
+    }
+
     /// The arena's length, stored or described.
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -80,21 +136,21 @@ impl PairArena {
     /// The description of the pairs, on an implicit arena.
     #[inline]
     pub(crate) fn implicit(&self) -> Option<&ImplicitLevel> {
-        self.described.as_deref().map(|d| &d.level)
+        self.described().map(|d| &d.level)
     }
 
     /// The capacity the node arena of a level whose nodes this description
     /// implies would have; 0 on a stored arena.
     #[inline]
     pub(crate) fn node_capacity(&self) -> usize {
-        self.described.as_ref().map_or(0, |d| d.node_capacity)
+        self.described().map_or(0, |d| d.node_capacity)
     }
 
     /// Set the capacity [`node_capacity`](Self::node_capacity) reads, on
     /// an implicit arena.
     #[inline]
     pub(crate) fn set_node_capacity(&mut self, capacity: usize) {
-        if let Some(d) = self.described.as_mut() {
+        if let Some(d) = self.described_mut() {
             d.node_capacity = capacity;
         }
     }
@@ -112,7 +168,7 @@ impl PairArena {
     /// and zero on an implicit one, whose vector is empty.
     #[inline]
     pub(crate) fn stored_vec_len(&self) -> usize {
-        debug_assert!(self.described.is_none() || self.stored.is_empty(), "an implicit arena stores no pairs");
+        debug_assert!(self.described().is_none() || self.stored.is_empty(), "an implicit arena stores no pairs");
         self.stored.len()
     }
 
@@ -120,7 +176,7 @@ impl PairArena {
     /// Not valid on an implicit arena (a debug build panics).
     #[inline]
     pub(crate) fn stored_len(&self) -> usize {
-        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
+        debug_assert!(self.described().is_none(), "an implicit level's pairs are not stored");
         self.stored.len()
     }
 
@@ -139,11 +195,22 @@ impl PairArena {
     /// Not valid on an implicit arena, whose pairs are not stored (a debug
     /// build panics): code that changes a level's pairs in place takes an
     /// implicit level through its description, and code that builds a level
-    /// starts from a cleared one.
+    /// starts from a cleared one. Not valid on an arena with coefficients
+    /// either (a debug build panics), whose pairs move with them
+    /// ([`stored_counted_mut`](Self::stored_counted_mut)).
     #[inline]
     #[track_caller]
     pub(crate) fn stored_mut(&mut self) -> &mut Vec<ChildPair> {
-        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
+        debug_assert!(self.described.is_none() && self.counts.is_none(), "an implicit level's pairs are not stored, a counted level's move with their coefficients");
+        &mut self.stored
+    }
+
+    /// The pairs of a stored arena, to change in place: each slot keeps its
+    /// coefficient, so a pass that renames references one to one needs no
+    /// other care on a level with a count column.
+    #[inline]
+    pub(crate) fn slots_mut(&mut self) -> &mut [ChildPair] {
+        debug_assert!(self.described().is_none(), "an implicit level's pairs are not stored");
         &mut self.stored
     }
 
@@ -158,7 +225,7 @@ impl PairArena {
         #[cfg(test)]
         crate::test_helpers::note_described();
         self.stored = Vec::new();
-        self.described = Some(Box::new(Described { level: described, len, capacity, node_capacity }));
+        self.set_described(Described { level: described, len, capacity, node_capacity });
     }
 
     /// Hold a stored arena's pairs as their description `described`, keeping
@@ -172,7 +239,7 @@ impl PairArena {
         #[cfg(test)]
         crate::test_helpers::note_described();
         self.stored = Vec::new();
-        self.described = Some(Box::new(Described { level: described, len, capacity, node_capacity }));
+        self.set_described(Described { level: described, len, capacity, node_capacity });
     }
 
     /// Hold `described` in place of an implicit arena's description: what a
@@ -180,7 +247,7 @@ impl PairArena {
     /// arena. The arena keeps its length and capacity, the slots past the
     /// described pairs standing for those the prune dropped.
     pub(crate) fn redescribe(&mut self, described: ImplicitLevel) {
-        let d = self.described.as_mut().expect("redescribe on a stored arena");
+        let d = self.described_mut().expect("redescribe on a stored arena");
         debug_assert!(described.per_node >= 1 && described.arena_len() <= d.len);
         REDESCRIBED.fetch_add(described.arena_len() as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
@@ -199,7 +266,7 @@ impl PairArena {
 
     /// Exchange the two sides of an implicit arena's description.
     pub(crate) fn swap_described_sides(&mut self) {
-        let d = self.described.as_mut().expect("a stored arena swaps its pairs");
+        let d = self.described_mut().expect("a stored arena swaps its pairs");
         d.level = d.level.swapped();
     }
 
@@ -212,7 +279,12 @@ impl PairArena {
     #[track_caller]
     pub(crate) fn truncate(&mut self, len: usize) {
         match &mut self.described {
-            None => self.stored.truncate(len),
+            None => {
+                self.stored.truncate(len);
+                if let Some(c) = &mut self.counts {
+                    c.reset_from(len);
+                }
+            }
             Some(d) => {
                 assert!(len >= d.level.arena_len(), "a truncation into an implicit level's pairs");
                 d.len = d.len.min(len);
@@ -234,18 +306,21 @@ impl PairArena {
     /// caller that caps it checks the capacity anyway.
     #[inline]
     pub(crate) fn clear_keeping(&mut self, max: usize) {
-        match &self.described {
-            None => self.stored.clear(),
-            Some(_) => self.clear_described(max),
+        if self.described.is_none() && self.counts.is_none() {
+            self.stored.clear();
+        } else {
+            self.clear_side(max);
         }
     }
 
-    /// [`clear_keeping`](Self::clear_keeping) on an implicit arena, out of
-    /// line so that a stored one's inlines where it is called.
+    /// [`clear_keeping`](Self::clear_keeping) on an implicit or counted
+    /// arena, out of line so that a plain one's inlines where it is called.
     #[inline(never)]
-    fn clear_described(&mut self, max: usize) {
-        if let Some(d) = self.described.take() {
-            self.stored = kept_capacity(d.capacity, max);
+    fn clear_side(&mut self, max: usize) {
+        self.counts = None;
+        match self.described.take() {
+            Some(d) => self.stored = kept_capacity(d.capacity, max),
+            None => self.stored.clear(),
         }
     }
 
@@ -253,7 +328,7 @@ impl PairArena {
     /// does.
     #[inline]
     pub(crate) fn shrink_to_fit(&mut self) {
-        match &mut self.described {
+        match self.described_mut() {
             None => self.stored.shrink_to_fit(),
             Some(d) => d.capacity = d.len,
         }
@@ -265,18 +340,25 @@ impl PairArena {
     /// description, its length as its capacity and its nodes as their
     /// capacity, and has that length charged.
     pub(crate) fn try_clone_on(&self, lim: &Limits, room: usize) -> Result<PairArena, OperationError> {
-        match &self.described {
+        match self.described() {
             None => {
                 let mut vec = Vec::new();
                 lim.reserve_exact(&mut vec, self.stored.len().saturating_add(room))?;
                 vec.extend_from_slice(&self.stored);
-                Ok(PairArena::from(vec))
+                let counts = match &self.counts {
+                    Some(c) => {
+                        lim.charge_bytes(c.bytes())?;
+                        Some(c.clone())
+                    }
+                    None => None,
+                };
+                Ok(PairArena { stored: vec, described: None, counts })
             }
             Some(d) => {
                 let len = d.len;
                 lim.charge_bytes((len as u64).saturating_mul(std::mem::size_of::<ChildPair>() as u64))?;
                 let described = Described { level: d.level.clone(), len, capacity: len, node_capacity: d.level.nodes };
-                Ok(PairArena { stored: Vec::new(), described: Some(Box::new(described)) })
+                Ok(PairArena { stored: Vec::new(), described: Some(Box::new(described)), counts: None })
             }
         }
     }
@@ -288,20 +370,21 @@ impl Clone for PairArena {
     /// and its nodes as theirs.
     #[inline]
     fn clone(&self) -> Self {
-        match &self.described {
-            None => PairArena { stored: self.stored.clone(), described: None },
-            Some(_) => self.clone_described(),
+        if self.described.is_none() && self.counts.is_none() {
+            PairArena { stored: self.stored.clone(), described: None, counts: None }
+        } else {
+            self.clone_side()
         }
     }
 }
 
 impl PairArena {
-    /// [`clone`](Clone::clone) on an implicit arena, out of line so that a
-    /// stored one's inlines where it is called.
+    /// [`clone`](Clone::clone) on an implicit or counted arena, out of line
+    /// so that a plain one's inlines where it is called.
     #[inline(never)]
-    fn clone_described(&self) -> PairArena {
+    fn clone_side(&self) -> PairArena {
         let described = self.described.as_ref().map(|d| Box::new(Described { level: d.level.clone(), len: d.len, capacity: d.len, node_capacity: d.level.nodes }));
-        PairArena { stored: self.stored.clone(), described }
+        PairArena { stored: self.stored.clone(), described, counts: self.counts.clone() }
     }
 }
 
@@ -326,18 +409,24 @@ pub(crate) fn kept_capacity<T>(capacity: usize, max: usize) -> Vec<T> {
 impl From<Vec<ChildPair>> for PairArena {
     #[inline]
     fn from(vec: Vec<ChildPair>) -> Self {
-        PairArena { stored: vec, described: None }
+        PairArena { stored: vec, described: None, counts: None }
     }
 }
 
 impl PartialEq for PairArena {
-    /// Whether the two arenas are the same: the same stored pairs, or the
-    /// same description at the same length. A level is implicit exactly when
-    /// its pairs as numbered can be described (see [`ImplicitLevel`]), so a
-    /// stored arena and an implicit one never hold the same level's pairs.
+    /// Whether the two arenas are the same: the same stored pairs with the
+    /// same coefficients, or the same description at the same length. A
+    /// level is implicit exactly when its pairs as numbered can be described
+    /// (see [`ImplicitLevel`]), so a stored arena and an implicit one never
+    /// hold the same level's pairs.
     fn eq(&self, other: &PairArena) -> bool {
-        match (&self.described, &other.described) {
-            (None, None) => self.stored == other.stored,
+        match (self.described(), other.described()) {
+            (None, None) => {
+                self.stored == other.stored
+                    && (0..self.stored.len()).all(|i| {
+                        self.counts().map_or(1, |c| c.get(i)) == other.counts().map_or(1, |c| c.get(i))
+                    })
+            }
             (Some(a), Some(b)) => a.len == b.len && a.level == b.level,
             _ => false,
         }
@@ -347,6 +436,8 @@ impl PartialEq for PairArena {
 impl Charged for PairArena {
     #[inline]
     fn charged_bytes(&self) -> u64 {
-        (self.capacity() as u64).saturating_mul(std::mem::size_of::<ChildPair>() as u64)
+        (self.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<ChildPair>() as u64)
+            .saturating_add(self.counts().map_or(0, CountColumn::bytes))
     }
 }

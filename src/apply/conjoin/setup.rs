@@ -241,6 +241,17 @@ pub(super) struct SweepLists {
     /// marginal child, bottom-up: the inlining of marginal references visits
     /// only these.
     pub(super) inline_at: Vec<VtreeIdx>,
+    /// For each level, which operands had a summed-out level under it when
+    /// the conjunction began: bit 0 `f`, bit 1 `g`. Filled only where the
+    /// count column is on and an operand has a summed-out level; empty, no
+    /// operand level has one under it.
+    pub(super) under_marginal: Vec<u8>,
+    /// The levels the coefficient pass left with no node repeating a pair
+    /// (`counted::multiply_level`).
+    pub(super) whole: Vec<VtreeIdx>,
+    /// A walk's f pair of each output pair, empty between levels
+    /// (`counted::FPairs`).
+    pub(super) f_pairs: super::counted::FPairs,
 }
 
 impl SweepLists {
@@ -320,6 +331,8 @@ impl SweepLists {
         self.twin_free.clear();
         self.stack.clear();
         self.inline_at.clear();
+        self.under_marginal.clear();
+        self.whole.clear();
     }
 
     /// Ready the lists for a conjunction over `num_nodes` levels.
@@ -356,6 +369,9 @@ impl SweepLists {
         visit(&mut self.twin_free);
         visit(&mut self.stack);
         visit(&mut self.inline_at);
+        visit(&mut self.under_marginal);
+        visit(&mut self.whole);
+        self.f_pairs.visit(visit);
     }
 }
 
@@ -383,6 +399,7 @@ pub(super) struct ApplyRun<'a, 'r> {
     /// Decode buffers for one cell's pairs, one per operand.
     pub(super) f_pairs_scratch: &'a mut Vec<ChildPair>,
     pub(super) g_pairs_scratch: &'a mut Vec<ChildPair>,
+    pub(super) coef_lane: &'a mut Vec<crate::diagram::PairCount>,
     /// The four dead-pair pre-filter masks, reused across internal levels.
     pub(super) prefilter_masks: &'a mut liveness::PrefilterMaskScratch,
     /// The g-pair vectors of the levels whose cells are read by them.
@@ -1023,6 +1040,7 @@ pub(super) fn apply_and_setup<'a, 'r: 'a>(
         g_identity,
         f_pairs_scratch,
         g_pairs_scratch,
+        coef_lane,
         products,
         stream_cache,
         prefilter_masks,
@@ -1100,7 +1118,9 @@ pub(super) fn apply_and_setup<'a, 'r: 'a>(
     // lists, live counts, bump allocator — is skipped outright. A level under
     // a free level is taken whole with its region, and no level reads its
     // products.
-    products.reset(eng, might_use_sparse, num_nodes, f_widths, g_widths, cone)?;
+    // A level with coefficients takes the sparse route (`counted`).
+    let counted = vtree.counted() && (ops.f.tdd().has_pair_counts() || ops.g.tdd().has_pair_counts());
+    products.reset(eng, might_use_sparse || counted, num_nodes, f_widths, g_widths, cone)?;
 
     Ok(ApplyRun {
         levels,
@@ -1114,6 +1134,7 @@ pub(super) fn apply_and_setup<'a, 'r: 'a>(
         f_identity,
         f_pairs_scratch,
         g_pairs_scratch,
+        coef_lane,
         prefilter_masks,
         words,
         lists,

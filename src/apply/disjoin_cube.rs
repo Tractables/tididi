@@ -355,8 +355,9 @@ pub(crate) fn disjoin_cube_on<L: crate::LiteralInput>(
     Ok(out)
 }
 
-fn disjoin_cube<L: crate::LiteralInput>(eng: &Engine, f: Tdd, lits: &[L]) -> Result<Tdd, OperationError> {
+fn disjoin_cube<L: crate::LiteralInput>(eng: &Engine, mut f: Tdd, lits: &[L]) -> Result<Tdd, OperationError> {
     let lim = eng.limits();
+    f.expand_pair_counts(lim)?;
     let (mut f, cube) = extend_to(eng, f, lits)?;
     let vtree = Arc::clone(&f.vtree);
     let cube = match cube {

@@ -196,6 +196,7 @@ fn fuse_boundary<D: SlotValues>(
     scratch: &mut ContractScratch,
     fused: &mut usize,
 ) -> Result<(), OperationError> {
+    tdd.expand_level_counts(eng.limits(), boundary.parent)?;
     let mut rewrite = ParentRewrite::new(eng.limits(), BITMAP_MIN_PLANS);
     let fused = match listed {
         Some(nodes) => {

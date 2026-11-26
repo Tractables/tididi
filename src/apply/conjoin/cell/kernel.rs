@@ -30,6 +30,9 @@ use crate::limits::PollGate;
 /// which grows the buffer; that is the survivor at which pushing each
 /// survivor in turn would grow it, so the buffer's capacity, and every meter
 /// charged from it, changes at the same pairs as before.
+///
+/// On a sink that takes coefficients every survivor is a candidate of the
+/// last f pair given ([`PairSink::f_pair`]), and gets its coefficient.
 #[inline(always)]
 pub(super) fn push_kept<T, S: PairSink>(
     eng: &Engine,
@@ -65,7 +68,7 @@ pub(super) fn push_kept<T, S: PairSink>(
             "a sink's room is within its buffer's capacity"
         );
         let out = v.as_mut_ptr();
-        let mut len = v.len();
+        let (from, mut len) = (v.len(), v.len());
         for item in run {
             let (lc, rc) = cand(item);
             debug_assert!(
@@ -90,6 +93,56 @@ pub(super) fn push_kept<T, S: PairSink>(
         // Safety: slots below `len` hold the old contents and one written
         // pair per survivor.
         unsafe { v.set_len(len) };
+        if S::COEFS {
+            sink.lane_fill(from, len);
+        }
+    }
+    Ok(())
+}
+
+/// [`push_kept`] over the f pairs `f_pairs` of the row, on a sink that takes
+/// coefficients: each survivor gets its own f pair's coefficient.
+#[inline(always)]
+fn push_kept_each<S: PairSink>(
+    eng: &Engine,
+    sink: &mut S,
+    f_pairs: &[ChildPair],
+    kills: bool,
+    mut cand: impl FnMut(&ChildPair) -> (u32, u32),
+) -> Result<(), OperationError> {
+    let n = f_pairs.len();
+    let mut k = 0;
+    while k < n {
+        let room = sink.room();
+        if room == 0 {
+            let (lc, rc) = cand(&f_pairs[k]);
+            if !kills || rc != NO_PRODUCT {
+                sink.f_pair(k);
+                sink.pair(eng, lc, rc)?;
+            }
+            k += 1;
+            continue;
+        }
+        let end = n.min(k + room);
+        let (lane, coefs) = sink.lane_ptrs();
+        let v = sink.buf();
+        let out = v.as_mut_ptr();
+        let mut len = v.len();
+        for (t, p1) in f_pairs[k..end].iter().enumerate() {
+            let (lc, rc) = cand(p1);
+            if !kills || rc != NO_PRODUCT {
+                // Safety: as in `push_kept`; the lane holds the sink's
+                // room, and `coefs` holds the row's f pairs.
+                unsafe {
+                    out.add(len).write(raw_pair(lc, rc));
+                    *lane.add(len) = *coefs.add(k + t);
+                }
+                len += 1;
+            }
+        }
+        // Safety: as in `push_kept`.
+        unsafe { v.set_len(len) };
+        k = end;
     }
     Ok(())
 }
@@ -129,8 +182,10 @@ where
                 }
                 let rc = right.get_viewed(node_idx, p1.right.0, d);
                 if !right.kills() || rc != NO_PRODUCT {
+                    // Unread, the index still kept this loop from vectorizing.
+                    let j = if S::COEFS { super::coefs::index_in(f_pairs, p1) } else { 0 };
                     // Safety: the cell was opened for a pair a candidate.
-                    unsafe { cell.push(lc, rc) };
+                    unsafe { cell.push(lc, rc, j) };
                 }
             }
         } else {
@@ -144,7 +199,7 @@ where
                 let rc = right.get_in_view(node_idx, rrow, p2.right.0);
                 if !right.kills() || rc != NO_PRODUCT {
                     // Safety: as above.
-                    unsafe { cell.push(lc, rc) };
+                    unsafe { cell.push(lc, rc, 0) };
                 }
             }
         }
@@ -159,26 +214,48 @@ where
         // N×1: the row changes per pair, so each lookup resolves its own.
         let (c, d) = (g_pairs[0].left.0, g_pairs[0].right.0);
         let node_idx = &*node_idx;
-        push_kept(
-            eng,
-            sink,
-            f_pairs,
-            kills,
-            #[inline(always)]
-            |p1| {
-                let lc = left.get_viewed(node_idx, p1.left.0, c);
-                if left.kills() && lc == NO_PRODUCT {
-                    return (lc, lc);
-                }
-                (lc, right.get_viewed(node_idx, p1.right.0, d))
-            },
-        )?;
+        if S::COEFS {
+            // Not shared with the closure below: a closure bound ahead of
+            // the branch changes the code of every other sink's walk.
+            push_kept_each(
+                eng,
+                sink,
+                f_pairs,
+                kills,
+                #[inline(always)]
+                |p1| {
+                    let lc = left.get_viewed(node_idx, p1.left.0, c);
+                    if left.kills() && lc == NO_PRODUCT {
+                        return (lc, lc);
+                    }
+                    (lc, right.get_viewed(node_idx, p1.right.0, d))
+                },
+            )?;
+        } else {
+            push_kept(
+                eng,
+                sink,
+                f_pairs,
+                kills,
+                #[inline(always)]
+                |p1| {
+                    let lc = left.get_viewed(node_idx, p1.left.0, c);
+                    if left.kills() && lc == NO_PRODUCT {
+                        return (lc, lc);
+                    }
+                    (lc, right.get_viewed(node_idx, p1.right.0, d))
+                },
+            )?;
+        }
     } else {
         // 1×N: one f pair fixes both child rows for the whole sweep.
         let p1 = &f_pairs[0];
         let lrow = left.row(p1.left.0);
         let rrow = right.row(p1.right.0);
         let node_idx = &*node_idx;
+        if S::COEFS {
+            sink.f_pair(0);
+        }
         push_kept(
             eng,
             sink,
@@ -285,6 +362,9 @@ where
                     }
                     let rrow = right.row(p1.right.0);
                     let node_idx = &*node_idx;
+                    if S::COEFS {
+                        sink.f_pair(super::coefs::index_in(f_pairs, p1));
+                    }
                     // `lc` is live here, so only the right side can kill.
                     push_kept(eng, sink, g2, right.kills(), |p2| {
                         (lc, right.get_in_view(node_idx, rrow, p2.right.0))
@@ -315,6 +395,9 @@ where
             let lrow = left.row(p1.left.0);
             let rrow = right.row(p1.right.0);
             let node_idx = &*node_idx;
+            if S::COEFS {
+                sink.f_pair(super::coefs::index_in(f_pairs, p1));
+            }
             push_kept(
                 eng,
                 sink,
@@ -565,6 +648,9 @@ where
         if !left.kills() || lc != NO_PRODUCT {
             let rc = right.get_viewed(node_idx, p1.right.0, p2.right.0);
             if !right.kills() || rc != NO_PRODUCT {
+                if S::COEFS {
+                    sink.f_pair(0);
+                }
                 sink.single(eng, node_idx, grid_pos, lc, rc)?;
             }
         }

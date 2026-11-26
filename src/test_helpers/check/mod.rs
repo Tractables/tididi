@@ -43,6 +43,12 @@ fn checked_width(tdd: &Tdd, t: VtreeIdx) -> usize {
     }
 }
 
+/// `tdd` with its pair coefficients written as copies, the form the checkers
+/// read.
+pub(crate) fn uncounted(tdd: &Tdd) -> std::borrow::Cow<'_, Tdd> {
+    Tdd::uncounted(&crate::limits::Limits::new(), std::borrow::Cow::Borrowed(tdd)).expect("an expansion under no limits")
+}
+
 /// Panic naming the checker and the caller's label, or carry on.
 fn require(label: &str, checker: &str, r: Result<(), String>) {
     if let Err(e) = r {
@@ -51,7 +57,7 @@ fn require(label: &str, checker: &str, r: Result<(), String>) {
 }
 
 /// Run the fast checks of what holds after any operation, minimized or not:
-/// vtree structure; the storage checks of
+/// pair coefficients only where item 25 places them; vtree structure; the storage checks of
 /// [`TddBuilder::finish`](crate::diagram::TddBuilder::finish) (determinism as
 /// no repeated pair at every level with no summed-out level under it, and the
 /// leaf form); no
@@ -72,6 +78,8 @@ fn require(label: &str, checker: &str, r: Result<(), String>) {
 ///
 /// Cost: O(diagram size).
 pub fn check_all_fast(tdd: &Tdd, label: &str) {
+    require(label, "pair coefficients", marginal::check_pair_counts_placed(tdd));
+    let tdd = &*uncounted(tdd);
     require(label, "vtree structure", validate_vtree_structure(tdd));
     require(label, "storage", crate::diagram::check_stored(tdd).map_err(|e| e.to_string()));
     require(label, "no_false_nodes", check_no_false_nodes(tdd));

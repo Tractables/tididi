@@ -4,6 +4,7 @@
 use crate::diagram::{EncodedChildRef, EncodedNode, reserve_node_room};
 
 use super::*;
+use crate::apply::conjoin::counted::FPairs;
 use crate::apply::conjoin::marginal_plan::Carrier;
 use crate::apply::conjoin::setup::LevelShape;
 use crate::diagram::Sides;
@@ -49,13 +50,15 @@ pub(super) enum Collect<'a, 'c> {
 }
 
 /// The level the emit writes: its nodes, its product list, the thresholds
-/// the routed walk reads ([`SparseThresholds::pipelined_bytes`]), and the live
-/// pairs of what the walk made, which it sets where it ends.
+/// the routed walk reads ([`SparseThresholds::pipelined_bytes`]), the live
+/// pairs of what the walk made, which it sets where it ends, and where a
+/// walk of f's nodes writes each output pair's f pair, if it does.
 pub(super) struct Emit<'a> {
     pub(super) level: &'a mut TddLevel,
     pub(super) out: &'a mut Vec<ProductEntry>,
     pub(super) thresholds: SparseThresholds,
     pub(super) live: &'a mut Option<usize>,
+    pub(super) f_pairs: Option<&'a mut FPairs>,
 }
 
 /// A walked f parent's output arenas and candidate start.
@@ -611,43 +614,27 @@ pub(super) fn walk_nodes<const SWAPPED: bool, W: NodeWalk>(
     // already covers it.
     let mut ticker = lim.gate_with(super::super::budget::APPLY_POLL_STRIDE);
     match collect {
-        // Each candidate's pair goes straight to the level's pair arena and
-        // its g parent beside it; `emit_walked` makes the node's products of
-        // them, each candidate one pair of one of them.
+        Collect::Nodes(Emit {
+            level,
+            out,
+            live,
+            f_pairs: Some(f_pairs),
+            ..
+        }) => {
+            f_pairs.placed = true;
+            let to = (level, out, live);
+            walk_into_nodes::<SWAPPED, true, W>(eng, (walk, &mut ticker), (f_level, nodes), to, (node_owners, emit), f_pairs)
+        }
         Collect::Nodes(Emit {
             level, out, live, ..
-        }) => {
-            let start = level.pairs.stored_len();
-            let walked_nodes = nodes.end();
-            let mut candidates = 0;
-            try_for_each_walked(f_level, nodes, |p1, pairs| {
-                let base = level.pairs.stored_len();
-                node_owners.clear();
-                walk.node::<SWAPPED>(pairs, &mut ticker, |entry| {
-                    try_push_pair_growing(
-                        eng,
-                        level.pairs.stored_mut(),
-                        candidate_pair(&entry),
-                        move |v| grow_by_nodes(eng, v, start, p1, walked_nodes),
-                    )?;
-                    lim.try_push(node_owners, entry.g_parent)
-                })?;
-                candidates += node_owners.len();
-                emit_walked(
-                    eng,
-                    emit,
-                    NodeOut {
-                        level,
-                        pl_output: out,
-                        p1,
-                        base,
-                    },
-                    node_owners,
-                )
-            })?;
-            *live = Some(candidates);
-            Ok(())
-        }
+        }) => walk_into_nodes::<SWAPPED, false, W>(
+            eng,
+            (walk, &mut ticker),
+            (f_level, nodes),
+            (level, out, live),
+            (node_owners, emit),
+            &mut FPairs::default(),
+        ),
         // The level's one f node is walked in stretches of a
         // `PROJECT_AFTER`th of its pairs, each projected before it.
         Collect::Direct(level) => {
@@ -655,7 +642,7 @@ pub(super) fn walk_nodes<const SWAPPED: bool, W: NodeWalk>(
             try_for_each_walked(f_level, nodes, |_, pairs| {
                 for stretch in pairs.chunks(pairs.len().div_ceil(PROJECT_AFTER)) {
                     projection.before(eng, level, stretch.len(), || walked_pairs(f_level, nodes));
-                    walk.node::<SWAPPED>(stretch, &mut ticker, |entry| {
+                    walk.node::<SWAPPED>(stretch, &mut ticker, |_, entry| {
                         try_push_pair_into(eng, level, candidate_pair(&entry))
                     })?;
                 }
@@ -663,7 +650,7 @@ pub(super) fn walk_nodes<const SWAPPED: bool, W: NodeWalk>(
             })
         }
         Collect::Fold(fold) => try_for_each_walked(f_level, nodes, |_, pairs| {
-            walk.node::<SWAPPED>(pairs, &mut ticker, |entry| {
+            walk.node::<SWAPPED>(pairs, &mut ticker, |_, entry| {
                 fold.push(candidate_pair(&entry));
                 Ok(())
             })
@@ -671,17 +658,76 @@ pub(super) fn walk_nodes<const SWAPPED: bool, W: NodeWalk>(
     }
 }
 
+/// [`walk_nodes`] into the level's nodes. Each candidate's pair goes
+/// straight to the level's pair arena and its g parent beside it;
+/// `emit_walked` makes the node's products of them, each candidate one
+/// pair of one of them. With `PLACED`, the place of each candidate's f
+/// pair in its node goes into `f_pairs`, then into the order the emit gave
+/// the pairs.
+#[inline(always)]
+fn walk_into_nodes<const SWAPPED: bool, const PLACED: bool, W: NodeWalk>(
+    eng: &Engine,
+    (walk, ticker): (&W, &mut crate::limits::PollGate),
+    (f_level, nodes): (&TddLevel, Walked<'_>),
+    (level, out, live): (&mut TddLevel, &mut Vec<ProductEntry>, &mut Option<usize>),
+    (node_owners, emit): (&mut Vec<u32>, &mut EmitScratch),
+    f_pairs: &mut FPairs,
+) -> Result<(), OperationError> {
+    let lim = eng.limits();
+    let start = level.pairs.stored_len();
+    let walked_nodes = nodes.end();
+    let mut candidates = 0;
+    try_for_each_walked(f_level, nodes, |p1, pairs| {
+        let base = level.pairs.stored_len();
+        node_owners.clear();
+        walk.node::<SWAPPED>(pairs, ticker, |j, entry| {
+            try_push_pair_growing(
+                eng,
+                level.pairs.stored_mut(),
+                candidate_pair(&entry),
+                move |v| grow_by_nodes(eng, v, start, p1, walked_nodes),
+            )?;
+            if PLACED {
+                lim.try_push(&mut f_pairs.at, j)?;
+            }
+            lim.try_push(node_owners, entry.g_parent)
+        })?;
+        candidates += node_owners.len();
+        let first = out.len();
+        emit_walked(
+            eng,
+            emit,
+            NodeOut {
+                level,
+                pl_output: out,
+                p1,
+                base,
+            },
+            node_owners,
+        )?;
+        if PLACED {
+            let from = f_pairs.at.len() - node_owners.len();
+            let keyed = node_owners.len() > FEW_CANDIDATES;
+            f_pairs.order(lim, from, (node_owners, keyed), out.len() - first)?;
+        }
+        Ok::<(), OperationError>(())
+    })?;
+    *live = Some(candidates);
+    Ok(())
+}
+
 /// How [`walk_nodes`] finds the candidates of one f node: the leaf arm's
 /// walks ([`leaf_walk`]), the routed walk ([`RoutedWalk`]) and the probe's
 /// implement it.
 pub(super) trait NodeWalk {
     /// Hand every candidate of the f node holding `pairs` to `push`, in the
-    /// order of its pairs, the products they meet and the g pairs under each.
+    /// order of its pairs, the products they meet and the g pairs under each,
+    /// with the place in `pairs` of the pair it came from.
     fn node<const SWAPPED: bool>(
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError>;
 }
 
@@ -709,13 +755,13 @@ impl NodeWalk for LabelWalk<'_> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         const ONE: u32 = crate::diagram::ONE_LEAF_IDX.0;
         const POS: u32 = crate::diagram::POS_LEAF_IDX.0;
         const NEG: u32 = crate::diagram::NEG_LEAF_IDX.0;
         let offsets = self.g_by_outer.offsets;
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (inner1, outer1) = orient::<SWAPPED>(pair.left.0, pair.right.0);
             // The runs of one outer child are Pos, One, Neg: a positive
             // literal meets the first two, a negative one the last two, One
@@ -733,7 +779,7 @@ impl NodeWalk for LabelWalk<'_> {
                 {
                     let inner_prod = if inner1 == ONE { inner2 } else { inner1 };
                     let (left_prod, right_prod) = orient::<SWAPPED>(inner_prod, e.prod_idx.0);
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent,
                         left_prod,
                         right_prod,
@@ -777,11 +823,11 @@ impl<const ONES: bool> NodeWalk for OwnerWalk<'_, ONES> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         const POS: u32 = crate::diagram::POS_LEAF_IDX.0;
         const NEG: u32 = crate::diagram::NEG_LEAF_IDX.0;
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (inner1, outer1) = orient::<SWAPPED>(pair.left.0, pair.right.0);
             for e in self.outer.bucket(outer1 as usize) {
                 let [pos, one, neg] = e.slots;
@@ -790,7 +836,7 @@ impl<const ONES: bool> NodeWalk for OwnerWalk<'_, ONES> {
                         return Ok(());
                     }
                     let (left_prod, right_prod) = orient::<SWAPPED>(label, e.prod);
-                    push(ParEntry {
+                    push(j, ParEntry {
                         g_parent,
                         left_prod,
                         right_prod,
@@ -1332,12 +1378,15 @@ fn walk_owned<const SWAPPED: bool, const ONES: bool, const DENSE: bool, const BO
         out,
         thresholds,
         live,
+        f_pairs,
     } = to;
+    debug_assert!(f_pairs.is_none(), "a level next to a vtree leaf places no f pairs");
     let to = Emit {
         level,
         out,
         thresholds,
         live: &mut *live,
+        f_pairs: None,
     };
     let (made, pairs) = match f_level.stored() {
         Some(stored) => owner_walk_nodes::<SWAPPED, ONES, DENSE, BOTH, _>(
@@ -1977,8 +2026,10 @@ fn copy_nodes<'f, const SWAPPED: bool, const ONES: bool, N: FNodes<'f>>(
     // f's nodes are lent only where it stores them: the nodes
     // [`take_lent`] takes are written from f's after it, or not at all
     // where they are all of f's.
-    let lendable = f_level.stored().filter(|_| {
-        start == 0 && nodes.is_empty() && !crate::apply::conjoin::lend_forced_off()
+    // A lent level keeps f's range table, which a level with coefficients
+    // reads for its sole pairs.
+    let lendable = f_level.stored().filter(|stored| {
+        start == 0 && nodes.is_empty() && !crate::apply::conjoin::lend_forced_off() && !stored.counted()
     });
     let (mut taken, mut made_pairs) = (0, 0);
     if let Some(stored) = lendable {
@@ -2053,7 +2104,9 @@ fn copy_nodes<'f, const SWAPPED: bool, const ONES: bool, N: FNodes<'f>>(
                 })?;
                 arena.pop();
             }
-            *node
+            // A sole pair in f's range table, where its coefficient is, is
+            // inline here.
+            crate::diagram::EncodedNode::inline(*first)
         } else {
             for &pair in pairs {
                 try_push_pair_growing(eng, arena, pair, |v| {
@@ -2136,9 +2189,9 @@ impl<P: Fn(u32, u32) -> u32> NodeWalk for LeafWalk<'_, P> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (inner1, outer1) = orient::<SWAPPED>(pair.left.0, pair.right.0);
             for e in self.outer.bucket(outer1 as usize) {
                 let under = self.g_by_outer.bucket(e.g_idx.idx());
@@ -2150,7 +2203,7 @@ impl<P: Fn(u32, u32) -> u32> NodeWalk for LeafWalk<'_, P> {
                     let inner_prod = (self.inner_product)(inner1, inner2);
                     if inner_prod != NO_PRODUCT {
                         let (left_prod, right_prod) = orient::<SWAPPED>(inner_prod, e.prod_idx.0);
-                        push(ParEntry {
+                        push(j, ParEntry {
                             g_parent,
                             left_prod,
                             right_prod,
@@ -2182,12 +2235,14 @@ struct RoutedWalk<'a> {
 }
 
 /// One lookup of a pipelined [`RoutedWalk`]: the outer's table, the key
-/// and the inner product it was found for.
+/// and the inner product it was found for, and the place of its f pair in
+/// the node.
 #[derive(Clone, Copy, Default)]
 struct Lookup {
     segment: Segment,
     key: u32,
     prod: u32,
+    j: u32,
 }
 
 /// The lookups a pipelined [`RoutedWalk`] asks the cache for at once:
@@ -2195,15 +2250,15 @@ struct Lookup {
 const LOOK_GROUP: usize = 16;
 
 impl RoutedWalk<'_> {
-    /// The candidates of one f pair, of inner child `inner1`, under the
+    /// The candidates of f pair `j`, of inner child `inner1`, under the
     /// outer of `segment`.
     #[inline(always)]
     fn pair<const SWAPPED: bool>(
         &self,
-        segment: Segment,
+        (segment, j): (Segment, u32),
         inner1: u32,
         ticker: &mut crate::limits::PollGate,
-        push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         // A loop per kind of table: a pair meets about one product, so the
         // open-addressed table's setup, hoisted out of a shared loop, would
@@ -2213,14 +2268,14 @@ impl RoutedWalk<'_> {
             for e in bucket {
                 let under = self.routes.find_dense(segment, e.g_idx.0);
                 if !under.is_empty() {
-                    push_run::<SWAPPED>(under, e.prod_idx.0, ticker, push)?;
+                    push_run::<SWAPPED>(under, (e.prod_idx.0, j), ticker, push)?;
                 }
             }
         } else {
             for e in bucket {
                 let under = self.routes.find_hashed(segment, e.g_idx.0);
                 if !under.is_empty() {
-                    push_run::<SWAPPED>(under, e.prod_idx.0, ticker, push)?;
+                    push_run::<SWAPPED>(under, (e.prod_idx.0, j), ticker, push)?;
                 }
             }
         }
@@ -2233,11 +2288,11 @@ impl RoutedWalk<'_> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         let mut group = [Lookup::default(); LOOK_GROUP];
         let mut n = 0;
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (inner1, outer1) = orient::<SWAPPED>(pair.left.0, pair.right.0);
             let segment = self.routes.segments[outer1 as usize];
             if segment.bits == 0 {
@@ -2250,6 +2305,7 @@ impl RoutedWalk<'_> {
                     segment,
                     key,
                     prod: e.prod_idx.0,
+                    j,
                 };
                 n += 1;
                 if n == LOOK_GROUP {
@@ -2268,20 +2324,20 @@ impl RoutedWalk<'_> {
         &self,
         group: &[Lookup],
         ticker: &mut crate::limits::PollGate,
-        push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+        push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
-        let mut hits: [(&[(u32, u32)], u32); LOOK_GROUP] = [(&[], 0); LOOK_GROUP];
+        let mut hits: [Hit<'_>; LOOK_GROUP] = [(&[], (0, 0)); LOOK_GROUP];
         let mut m = 0;
         for l in group {
             let under = self.routes.find(l.segment, l.key);
             if !under.is_empty() {
                 prefetch_at(under, 0);
-                hits[m] = (under, l.prod);
+                hits[m] = (under, (l.prod, l.j));
                 m += 1;
             }
         }
-        for &(under, inner_prod) in &hits[..m] {
-            push_run::<SWAPPED>(under, inner_prod, ticker, push)?;
+        for &(under, from) in &hits[..m] {
+            push_run::<SWAPPED>(under, from, ticker, push)?;
         }
         Ok(())
     }
@@ -2293,18 +2349,18 @@ impl NodeWalk for RoutedWalk<'_> {
         &self,
         pairs: &[ChildPair],
         ticker: &mut crate::limits::PollGate,
-        mut push: impl FnMut(ParEntry) -> Result<(), OperationError>,
+        mut push: impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
     ) -> Result<(), OperationError> {
         if self.pipelined {
             return self.node_pipelined::<SWAPPED>(pairs, ticker, &mut push);
         }
-        for pair in pairs {
+        for (j, pair) in (0u32..).zip(pairs) {
             let (inner1, outer1) = orient::<SWAPPED>(pair.left.0, pair.right.0);
             let segment = self.routes.segments[outer1 as usize];
             if segment.bits == 0 {
                 continue;
             }
-            self.pair::<SWAPPED>(segment, inner1, ticker, &mut push)?;
+            self.pair::<SWAPPED>((segment, j), inner1, ticker, &mut push)?;
         }
         Ok(())
     }
@@ -3385,18 +3441,22 @@ impl ScatterSides<'_> {
     }
 }
 
+/// A probed run of `(g_parent, attached)` entries, with the product and f
+/// pair its candidates carry.
+type Hit<'r> = (&'r [(u32, u32)], (u32, u32));
+
 /// Push a candidate for each `(g_parent, attached)` in `under` paired with
-/// `inner_prod`, then poll `ticker` for the run's length.
+/// `inner_prod`, from f pair `j`, then poll `ticker` for the run's length.
 #[inline(always)]
 fn push_run<const SWAPPED: bool>(
     under: &[(u32, u32)],
-    inner_prod: u32,
+    (inner_prod, j): (u32, u32),
     ticker: &mut crate::limits::PollGate,
-    push: &mut impl FnMut(ParEntry) -> Result<(), OperationError>,
+    push: &mut impl FnMut(u32, ParEntry) -> Result<(), OperationError>,
 ) -> Result<(), OperationError> {
     for &(g_parent, attached) in under {
         let (left_prod, right_prod) = orient::<SWAPPED>(inner_prod, attached);
-        push(ParEntry {
+        push(j, ParEntry {
             g_parent,
             left_prod,
             right_prod,
@@ -3428,7 +3488,7 @@ fn emit_candidates<const SWAPPED: bool>(
         }
         let fb = filtered.entries_at(key);
         if !fb.is_empty() {
-            push_run::<SWAPPED>(fb, e.prod_idx.0, ticker, &mut push)?;
+            push_run::<SWAPPED>(fb, (e.prod_idx.0, 0), ticker, &mut |_, entry| push(entry))?;
         }
     }
     Ok(())
@@ -3674,6 +3734,9 @@ fn candidate_pair(entry: &ParEntry) -> ChildPair {
 /// candidate is its product's inline node, and candidates of one g parent
 /// are one node whose pairs stay where they were written; a few are grouped
 /// by comparison ([`emit_few`]), more through the map ([`emit_owned`]).
+/// Where more than [`FEW_CANDIDATES`] candidates make more than one
+/// product, `owners` is left holding each one's product, counted from the
+/// parent's first (`FPairs::order` reads it); otherwise it is left as is.
 ///
 /// No sort and no dedup: pair lists are order-free, and canonical child
 /// levels make the lookups injective, so a duplicate in a purely Boolean

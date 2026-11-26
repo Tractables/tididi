@@ -81,6 +81,14 @@ pub enum TddBuildError {
     MissingVariableWeight(crate::vtree::VarId),
     /// Computed columns cannot be combined under different literal weights or arithmetic.
     IncompatibleWeights,
+    /// [`Home::counted`](crate::vtree::Home::counted) on a vtree that is
+    /// already a home, or a projection of one, made by [`Home::new`] or
+    /// [`Home::weighted`], or on a root with weights: the form of a home's
+    /// diagrams is fixed when it is made, and a counted home is unweighted.
+    ///
+    /// [`Home::new`]: crate::vtree::Home::new
+    /// [`Home::weighted`]: crate::vtree::Home::weighted
+    IncompatibleCounting,
     /// `output` is not a node of the root level (nor the `ZERO` sentinel).
     BadOutput(TddNodeId),
     /// A level names a structural leaf child as `One` in one pair and as
@@ -117,6 +125,7 @@ impl std::fmt::Display for TddBuildError {
             Self::InvalidWeightColumn { level, reason } => write!(f, "weight column at level {} {reason}", level.idx()),
             Self::MissingVariableWeight(var) => write!(f, "weight table does not cover variable {}", var.idx()),
             Self::IncompatibleWeights => write!(f, "computed weight columns require the same literal weights and arithmetic"),
+            Self::IncompatibleCounting => write!(f, "a counted home needs an unweighted vtree that is not already a home"),
             Self::LevelCountMismatch { expected, found } => {
                 write!(f, "{found} levels for a vtree with {expected} nodes")
             }

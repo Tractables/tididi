@@ -246,6 +246,19 @@ impl ValueDomain for IntFold {
         let level = &levels[lvl];
         let mut col = CountVec::try_with_width(eng, level.slot_count())?;
         let at = FoldScope { left: left.idx(), right: right.idx(), input, computed };
+        if level.pair_counts_column().is_some() {
+            for i in 0..level.nodes().len() {
+                before_node(1 + level.pair_count_at(i) as u64)?;
+                let total = IntFold::fold_counted(
+                    level.counted_pairs_of_idx(i),
+                    level.pair_counts_column().expect("a counted level has a column"),
+                    |k| read_level_count(at.left, k, vtree, levels, at.computed),
+                    |k| read_level_count(at.right, k, vtree, levels, at.computed),
+                );
+                col.set(eng, i, total)?;
+            }
+            return Ok(col);
+        }
         // A structural child's column is its `computed` one or the fixed leaf
         // slots; a marginal child's is scanned for its certificate, which is
         // not paid for here since it would not be read raw.

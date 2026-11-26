@@ -74,7 +74,7 @@ pub(super) fn marginalize_targets<K: MarginalDomain>(
             cut = Some(e);
             break;
         }
-        let target = Finished { tdd: &mut *tdd, made_marginal: &mut made_marginal };
+        let target = Finished { eng, tdd: &mut *tdd, made_marginal: &mut made_marginal };
         if let Err(e) = marginalize_level::<K>(eng, target, d, vtree, store, &mut computed, &mut poll) {
             cut = Some(e);
             break;

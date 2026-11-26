@@ -96,6 +96,9 @@ thread_local! {
     static FLOOR_HERE: Cell<usize> = const { Cell::new(FLOOR) };
     /// The arenas on this thread held as a description so far.
     static DESCRIBED_HERE: Cell<u64> = const { Cell::new(0) };
+    /// The levels on this thread built on the dense routes with pair
+    /// coefficients so far.
+    static COUNTED_HERE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The fewest pairs a level holds as their description on this thread:
@@ -120,6 +123,12 @@ pub(crate) fn with_floor<R>(floor: usize, f: impl FnOnce() -> R) -> R {
 /// Count an arena held as a description on this thread.
 pub(crate) fn note_described() {
     DESCRIBED_HERE.with(|c| c.set(c.get() + 1));
+}
+
+/// Count a level built on the dense routes with pair coefficients on this
+/// thread.
+pub(crate) fn note_counted_dense() {
+    COUNTED_HERE.with(|c| c.set(c.get() + 1));
 }
 
 /// The arenas on this thread held as a description so far.
@@ -154,8 +163,17 @@ pub(crate) fn stored_levels<R>(f: impl FnOnce() -> R) -> R {
 /// nodes are the oracle's word for word has its arena once written; a
 /// level a prune or a close described numbers its nodes' ranges from the
 /// start of the arena instead, where the stored route left them where they
-/// were.
+/// were. Diagrams with coefficients are compared with them written as
+/// copies, node for node only: the expansion rebuilds the arenas it writes
+/// and leaves them stored.
 pub(crate) fn same_levels(out: &Tdd, oracle: &Tdd) {
+    same_levels_counted(out, oracle, false);
+}
+
+/// [`same_levels`], node for node only where `counted`.
+fn same_levels_counted(out: &Tdd, oracle: &Tdd, counted: bool) {
+    let counted = counted || out.has_pair_counts() || oracle.has_pair_counts();
+    let (out, oracle) = (&*written_out(out), &*written_out(oracle));
     assert_eq!(out.output, oracle.output);
     let mut buf = Vec::new();
     for (t, (a, b)) in out.levels.iter().zip(oracle.levels.iter()).enumerate() {
@@ -167,6 +185,9 @@ pub(crate) fn same_levels(out: &Tdd, oracle: &Tdd) {
                 assert_eq!(a.pair_count_at(i), b.pair_count_at(i));
                 assert_eq!(a.pairs_read(i, &mut buf), b.pairs_vec(i), "a node has other pairs");
             }
+        }
+        if counted {
+            continue;
         }
         assert_eq!(a.pairs.len(), b.pairs.len(), "the implicit route holds another arena length");
         assert_eq!(a.pairs.capacity(), b.pairs.capacity(), "level {t}: the implicit route holds another capacity, {} pairs, implicit {}", a.pairs.len(), a.pairs.implicit().is_some());
@@ -190,6 +211,20 @@ pub(crate) fn same_levels(out: &Tdd, oracle: &Tdd) {
     }
 }
 
+/// `t` with its coefficients written as copies and no level closed after:
+/// a close under another floor than `t` was built under finds its implicit
+/// levels out of canonical form.
+fn written_out(t: &Tdd) -> std::borrow::Cow<'_, Tdd> {
+    if !t.has_pair_counts() {
+        return std::borrow::Cow::Borrowed(t);
+    }
+    let mut t = t.clone();
+    for level in t.levels.iter_mut() {
+        level.expand_pair_counts(&crate::limits::Limits::new()).expect("an expansion under no limits");
+    }
+    std::borrow::Cow::Owned(t)
+}
+
 /// The floor [`same_as_stored`] runs its operation under: every affine
 /// level of two pairs or more is implicit.
 pub(crate) const LOW_FLOOR: usize = 2;
@@ -200,8 +235,13 @@ pub(crate) const LOW_FLOOR: usize = 2;
 /// level, and of every diagram it returns, the canonical form of implicit
 /// levels and the stored run's levels, node for node ([`same_levels`]).
 /// `op` builds its operands itself, so that the stored run's are stored.
+/// Where either run built a level on the dense routes with pair
+/// coefficients, the diagrams are compared node for node only: a level the
+/// stored run holds with coefficients the other run can hold as copies, and
+/// the arenas reserved for the two differ.
 /// Returns the diagrams of the first run.
 pub(crate) fn same_as_stored(op: impl Fn() -> Vec<Tdd>) -> Vec<Tdd> {
+    let counted = COUNTED_HERE.with(Cell::get);
     let oracle = stored_levels(&op);
     let before = described_here();
     let out = with_floor(LOW_FLOOR, || {
@@ -213,8 +253,9 @@ pub(crate) fn same_as_stored(op: impl Fn() -> Vec<Tdd>) -> Vec<Tdd> {
     });
     assert!(described_here() > before, "no level was implicit");
     assert_eq!(out.len(), oracle.len());
+    let counted = COUNTED_HERE.with(Cell::get) > counted;
     for (a, b) in out.iter().zip(&oracle) {
-        same_levels(a, b);
+        same_levels_counted(a, b, counted);
     }
     out
 }

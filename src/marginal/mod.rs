@@ -138,6 +138,14 @@ pub(crate) fn finished(
 /// a projection, make every one that is summed out a region.
 pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result<(), OperationError> {
     let vtree = std::sync::Arc::clone(&f.vtree);
+    // The weighted fold reads no coefficient.
+    if vtree.weights().is_some() && f.has_pair_counts() {
+        for &t in maximal {
+            if let Some(p) = vtree.node(t).parent() {
+                f.expand_level_counts(eng.limits(), p)?;
+            }
+        }
+    }
     let mut levels = Vec::new();
     eng.limits().reserve_exact(&mut levels, maximal.len())?;
     levels.extend(maximal.iter().copied().filter(|&t| !f.levels[t.idx()].is_marginal()));

@@ -1,5 +1,5 @@
 use crate::Engine;
-use crate::diagram::{ChildPair, ChildSide, NodeIdx, StoredPairs, Tdd, TddLevel};
+use crate::diagram::{ChildPair, ChildSide, CountColumn, NodeIdx, PairCount, StoredPairs, Tdd, TddLevel};
 use crate::vtree::VtreeIdx;
 
 use crate::limits::{Limits, OperationError};
@@ -36,6 +36,38 @@ fn for_each_target_sibling(
             let (target, sibling) = split_pair(&pair, ChildSide::Right);
             f(i as u32, target, sibling);
         }),
+    }
+}
+
+/// [`for_each_target_sibling`] on a level with a count column, each pair
+/// once with its coefficient.
+#[inline]
+fn for_each_counted_target_sibling(
+    parent_level: &TddLevel,
+    t1_side: ChildSide,
+    mut f: impl FnMut(u32, u32, u32, PairCount),
+) {
+    match t1_side {
+        ChildSide::Left => parent_level.for_each_counted_node(|i, pairs, cs| {
+            for (pair, &c) in pairs.iter().zip(cs) {
+                let (target, sibling) = split_pair(pair, ChildSide::Left);
+                f(i as u32, target, sibling, c);
+            }
+        }),
+        ChildSide::Right => parent_level.for_each_counted_node(|i, pairs, cs| {
+            for (pair, &c) in pairs.iter().zip(cs) {
+                let (target, sibling) = split_pair(pair, ChildSide::Right);
+                f(i as u32, target, sibling, c);
+            }
+        }),
+    }
+}
+
+/// The value of `level`'s coefficient word `c` modulo 2^64.
+fn wrapped(level: &TddLevel, c: PairCount) -> u64 {
+    match level.coef(c) {
+        crate::value::CountRead::Fast(v) => v as u64,
+        crate::value::CountRead::Big(b) => b.iter_u64_digits().next().unwrap_or(0),
     }
 }
 
@@ -111,8 +143,32 @@ pub(super) trait TwinEntries {
     /// Call `f(node, entry)` once per entry of every node.
     fn for_each(&self, f: impl FnMut(u32, u64));
 
-    /// The number of entries [`Self::for_each`] yields.
+    /// The number of entries [`Self::for_each`] yields, or on a counted
+    /// level the records [`Self::for_each_counted`] yields.
     fn len(&self) -> usize;
+
+    /// Whether the entries carry coefficients: an entry of coefficient `c`
+    /// stands for `c` equal entries, and is read only through
+    /// [`Self::for_each_counted`].
+    fn counted(&self) -> bool {
+        false
+    }
+
+    /// Call `f(node, entry, c)` once per record of every node, `c` its
+    /// coefficient. A node may hold one entry in several records.
+    fn for_each_counted(&self, mut f: impl FnMut(u32, u64, PairCount)) {
+        self.for_each(|node, entry| f(node, entry, 1));
+    }
+
+    /// Whether a coefficient word may name a wide value.
+    fn wide(&self) -> bool {
+        false
+    }
+
+    /// The value of coefficient word `c` modulo 2^64.
+    fn wrapped(&self, c: PairCount) -> u64 {
+        u64::from(c)
+    }
 
     /// Append each entry of every node `keep` flags to `entries`, and its
     /// node to `nodes`, in the order [`Self::for_each`] yields them.
@@ -132,10 +188,34 @@ pub(super) trait TwinEntries {
         gathered
     }
 
+    /// [`Self::gather`] of counted entries: each record of every node `keep`
+    /// flags appended to `records` as two words, its entry and its
+    /// coefficient, and its node to `nodes`.
+    fn gather_counted(
+        &self,
+        lim: &Limits,
+        keep: &[bool],
+        nodes: &mut Vec<u32>,
+        records: &mut Vec<u64>,
+    ) -> Result<(), OperationError> {
+        let mut gathered = Ok(());
+        self.for_each_counted(|node, e, c| {
+            if keep[node as usize] && gathered.is_ok() {
+                gathered = lim
+                    .try_push(nodes, node)
+                    .and_then(|()| lim.try_push(records, e))
+                    .and_then(|()| lim.try_push(records, u64::from(c)));
+            }
+        });
+        gathered
+    }
+
     /// Place the signatures of the nodes `keep` flags in one walk, where the
     /// entries come node by node: `signatures` the entries of each in node
     /// order, `starts[i]` where node `i`'s begin, `starts[width]` their
-    /// total. `false`, with nothing written, where they do not come so.
+    /// total. `false`, with nothing written, where they do not come so. On a
+    /// counted level each record is two words, the entry and its
+    /// coefficient.
     fn place_signatures(
         &self,
         _lim: &Limits,
@@ -208,6 +288,27 @@ impl TwinEntries for ContextEntries<'_> {
         self.parent_level.live_pairs()
     }
 
+    fn counted(&self) -> bool {
+        self.parent_level.pair_counts_column().is_some()
+    }
+
+    fn wide(&self) -> bool {
+        self.parent_level.pair_counts_column().is_some_and(CountColumn::has_wide)
+    }
+
+    fn wrapped(&self, c: PairCount) -> u64 {
+        wrapped(self.parent_level, c)
+    }
+
+    fn for_each_counted(&self, mut f: impl FnMut(u32, u64, PairCount)) {
+        if !self.counted() {
+            return self.for_each(|node, entry| f(node, entry, 1));
+        }
+        for_each_counted_target_sibling(self.parent_level, self.t1_side, |pi, target, sibling, c| {
+            f(target, pack(pi, sibling), c);
+        });
+    }
+
     /// A parent node at a time, with room for its every pair reserved
     /// first: each pair is written and kept by moving past it, with no
     /// branch on whether its node is kept.
@@ -232,6 +333,25 @@ impl TwinEntries for ContextEntries<'_> {
         }
     }
 
+    /// [`Self::gather`]'s walk with each pair's coefficient beside it.
+    fn gather_counted(
+        &self,
+        lim: &Limits,
+        keep: &[bool],
+        nodes: &mut Vec<u32>,
+        records: &mut Vec<u64>,
+    ) -> Result<(), OperationError> {
+        let level = self.parent_level;
+        match self.t1_side {
+            ChildSide::Left => level.try_for_each_counted_node(#[inline(always)] |pi, pairs, cs| {
+                gather_counted_node::<true>(lim, keep, pi as u32, (pairs, cs), nodes, records)
+            }),
+            ChildSide::Right => level.try_for_each_counted_node(#[inline(always)] |pi, pairs, cs| {
+                gather_counted_node::<false>(lim, keep, pi as u32, (pairs, cs), nodes, records)
+            }),
+        }
+    }
+
     /// Two nodes share a context only where a parent node pairs both with
     /// one sibling ([`repeats_a_sibling`]); a level whose parent nodes never
     /// repeat one, common on grids, then needs no fingerprint.
@@ -246,6 +366,47 @@ impl TwinEntries for ContextEntries<'_> {
         }
         Ok(repeats_a_sibling(self.parent_level, self.t1_side, lim, scratch)?.is_none())
     }
+}
+
+/// [`ContextEntries::gather_counted`] over the `pairs` of parent node
+/// `pi` and their coefficients `cs`, the child on the left when `LEFT`.
+#[inline(always)]
+fn gather_counted_node<const LEFT: bool>(
+    lim: &Limits,
+    keep: &[bool],
+    pi: u32,
+    (pairs, cs): (&[ChildPair], &[PairCount]),
+    nodes: &mut Vec<u32>,
+    records: &mut Vec<u64>,
+) -> Result<(), OperationError> {
+    let len = nodes.len();
+    debug_assert_eq!(2 * len, records.len());
+    debug_assert_eq!(pairs.len(), cs.len());
+    if nodes.capacity() - len < pairs.len() || records.capacity() - 2 * len < 2 * pairs.len() {
+        grow_room(lim, nodes, pairs.len())?;
+        grow_room(lim, records, 2 * pairs.len())?;
+    }
+    let side = if LEFT { ChildSide::Left } else { ChildSide::Right };
+    let at_nodes = nodes.as_mut_ptr();
+    let at_records = records.as_mut_ptr();
+    let mut kept = len;
+    for (pair, &c) in pairs.iter().zip(cs) {
+        let (target, sibling) = split_pair(pair, side);
+        // Safety: `kept` is at most `len` plus the index of `pair`, so the
+        // node and the record's two words lie within the capacities.
+        unsafe {
+            at_nodes.add(kept).write(target);
+            at_records.add(2 * kept).write(pack(pi, sibling));
+            at_records.add(2 * kept + 1).write(u64::from(c));
+        }
+        kept += usize::from(keep[target as usize]);
+    }
+    // Safety: the slots up to `kept` were written above.
+    unsafe {
+        nodes.set_len(kept);
+        records.set_len(2 * kept);
+    }
+    Ok(())
 }
 
 /// [`ContextEntries::gather`] over the `pairs` of parent node `pi`, the
@@ -313,7 +474,9 @@ pub(super) fn repeats_a_sibling(
         twin_generation,
         ..
     } = scratch;
-    match (level.stored(), side) {
+    // Which nodes a parent node names, not how often: a node paired with
+    // itself is no twin.
+    match (level.stored_counted(), side) {
         (Some(stored), ChildSide::Left) => {
             stored_repeats_a_sibling::<true>(stored, lim, twin_local, twin_generation)
         }
@@ -713,10 +876,69 @@ fn file_sibling(local: &mut [u64], stamp: u64, s: u32) -> bool {
 /// the grouping, which then takes no census for them.
 pub(super) struct ContentEntries<'a>(pub(super) &'a TddLevel, pub(super) Option<usize>);
 
+/// [`TwinEntries::place_signatures`] of [`ContentEntries`] on a counted
+/// level: two words a record.
+fn place_counted_content(
+    level: &TddLevel,
+    lim: &Limits,
+    keep: &[bool],
+    width: usize,
+    starts: &mut Vec<u32>,
+    signatures: &mut Vec<u64>,
+) -> Result<(), OperationError> {
+    lim.try_resize(starts, width + 1, 0u32)?;
+    signatures.clear();
+    let nodes = level.nodes().len();
+    // The next node whose start is not written: a node of no pairs gets no
+    // call.
+    let mut next = 0;
+    level.try_for_each_counted_node(|i, pairs, cs| {
+        starts[next..=i].fill(signatures.len() as u32);
+        next = next.max(i + 1);
+        if keep[i] {
+            if signatures.len() + 2 * pairs.len() >= u32::MAX as usize {
+                return Err(OperationError::IndexOverflow);
+            }
+            if signatures.capacity() - signatures.len() < 2 * pairs.len() {
+                grow_room(lim, signatures, 2 * pairs.len())?;
+            }
+            for (pair, &c) in pairs.iter().zip(cs) {
+                signatures.extend_from_slice(&[pack(pair.left.0, pair.right.0), u64::from(c)]);
+            }
+        }
+        Ok(())
+    })?;
+    starts[next.min(nodes)..=width].fill(signatures.len() as u32);
+    Ok(())
+}
+
 impl TwinEntries for ContentEntries<'_> {
     fn for_each(&self, mut f: impl FnMut(u32, u64)) {
         self.0
             .for_each_node_pair(|i, pair| f(i as u32, pack(pair.left.0, pair.right.0)));
+    }
+
+    fn counted(&self) -> bool {
+        self.0.pair_counts_column().is_some()
+    }
+
+    fn wide(&self) -> bool {
+        self.0.pair_counts_column().is_some_and(CountColumn::has_wide)
+    }
+
+    fn wrapped(&self, c: PairCount) -> u64 {
+        wrapped(self.0, c)
+    }
+
+    fn for_each_counted(&self, mut f: impl FnMut(u32, u64, PairCount)) {
+        if !self.counted() {
+            return self.for_each(|node, entry| f(node, entry, 1));
+        }
+        self.0.for_each_counted_node(|i, pairs, cs| {
+            for (pair, &c) in pairs.iter().zip(cs) {
+                f(i as u32, pack(pair.left.0, pair.right.0), c);
+            }
+        });
     }
 
     fn place_signatures(
@@ -727,10 +949,13 @@ impl TwinEntries for ContentEntries<'_> {
         starts: &mut Vec<u32>,
         signatures: &mut Vec<u64>,
     ) -> Result<bool, OperationError> {
+        let level = self.0;
+        if self.counted() {
+            return place_counted_content(level, lim, keep, width, starts, signatures).map(|()| true);
+        }
         lim.try_resize(starts, width + 1, 0u32)?;
         signatures.clear();
         let mut end = 0usize;
-        let level = self.0;
         level.try_for_each_node(0..level.nodes().len(), |i, pairs| {
             // Below `u32::MAX`, as each start is stored u32-wide.
             starts[i] = end as u32;
@@ -1010,10 +1235,23 @@ pub(super) fn group_twins_by_entries(
     // Counts are computed in a second pass only after a collision.
     lim.try_resize(&mut scratch.fingerprints, width, 0u64)?;
     scratch.fingerprints[..width].fill(0);
-    entries.for_each(|node, entry| {
-        let fp = &mut scratch.fingerprints[node as usize];
-        *fp = fp.wrapping_add(entry_hash(entry));
-    });
+    // A record of coefficient `c` adds what its `c` equal entries would.
+    if entries.wide() {
+        entries.for_each_counted(|node, entry, c| {
+            let fp = &mut scratch.fingerprints[node as usize];
+            *fp = fp.wrapping_add(entry_hash(entry).wrapping_mul(entries.wrapped(c)));
+        });
+    } else if entries.counted() {
+        entries.for_each_counted(|node, entry, c| {
+            let fp = &mut scratch.fingerprints[node as usize];
+            *fp = fp.wrapping_add(entry_hash(entry).wrapping_mul(u64::from(c)));
+        });
+    } else {
+        entries.for_each(|node, entry| {
+            let fp = &mut scratch.fingerprints[node as usize];
+            *fp = fp.wrapping_add(entry_hash(entry));
+        });
+    }
 
     // ── Fingerprint collision check + candidate marking ───────────────────────
     //

@@ -88,6 +88,8 @@ impl Engine {
         let lim = self.limits();
         let _op = lim.enter()?;
         if f.is_zero() { return Ok(FilterOutcome::Unchanged); }
+        let uncounted = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(f))?;
+        let f = &*uncounted;
         let Some(mut remap) = ask(self, f, keep)? else { return Ok(FilterOutcome::Unchanged) };
         let (assembly, stats) = sweep(self, f, &mut remap)?;
         let root = f.output;

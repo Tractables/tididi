@@ -396,7 +396,7 @@ owns the circuit until finish; unlike Python, freeing the handle ends all checks
 
 ### Instances
 
-- [Rust circuit documentation](../src/diagram/tdd/mod.rs) <!-- reviewed: 4591e9f9f6428ed09d9b530275ddaa12caa7264bf969357b299c6c22fc9ecc9a -->
+- [Rust circuit documentation](../src/diagram/tdd/mod.rs) <!-- reviewed: 6d4d761c8a72712d2d9a943f393b77a0455aed9a41ab98d1d80888570c087179 -->
 - [Python ownership guide](../bindings/python/docs/ownership.rst) <!-- reviewed: 685e0b6279a4115660efab3cb519c70bfca9eac7320a8c905dd5f720637b2723 -->
 - [C ownership](../bindings/c/docs/ownership.rst) <!-- reviewed: 39ab8a8f865680890f676f3022da9389bf6a3c18cdac1c388f3333b4df0757b9 -->
 
@@ -481,7 +481,7 @@ is no separate Python implementation to describe.
 
 ### Instances
 
-- [Rust invariants reference](invariants.md) <!-- reviewed: 685183fbcbe028c0058dcf61a77f59d63e4985d632af20b659381f755ee66a92 -->
+- [Rust invariants reference](invariants.md) <!-- reviewed: 561f6ac3e72a219593e5c218e87e18de6036a2cddbb10273084ddb9f8bbdccbc -->
 
 ## Reusable components
 

@@ -139,17 +139,15 @@ fn reach(f: &Tdd) -> Reach {
         if vtree.node(t).is_leaf() || f.level(t).is_marginal() { continue; }
         let (l, r) = vtree.children(t);
         let (lv, rv) = (f.level(l).child_decoder(), f.level(r).child_decoder());
-        for (_, pairs) in f.level(t).internal_inputs_iter() {
-            for p in pairs {
-                for c in [lv.child(p.left), rv.child(p.right)] {
-                    match c {
-                        ChildRef::Value(ValueRef::Inline(_)) => seen.inline += 1,
-                        ChildRef::Value(ValueRef::Slot(_)) => seen.slots += 1,
-                        ChildRef::Node(_) => {}
-                    }
+        f.level(t).for_each_node_pair_ignoring_counts(|_, p| {
+            for c in [lv.child(p.left), rv.child(p.right)] {
+                match c {
+                    ChildRef::Value(ValueRef::Inline(_)) => seen.inline += 1,
+                    ChildRef::Value(ValueRef::Slot(_)) => seen.slots += 1,
+                    ChildRef::Node(_) => {}
                 }
             }
-        }
+        });
     }
     seen
 }
@@ -186,9 +184,12 @@ fn check_levels(eng: &Engine, m: &Tdd, w: &Weighted, context: &str) {
             ChildRef::Value(ValueRef::Inline(n)) => w.count_of(&BigUint::from(n)),
             ChildRef::Value(ValueRef::Slot(i)) | ChildRef::Node(crate::diagram::NodeIdx(i)) => at[c.idx()][i as usize],
         };
-        for (i, pairs) in level.internal_inputs_iter() {
-            let expected = pairs.fold(0, |acc, p| add(acc, mul(side(l, p.left), side(r, p.right))));
-            assert_eq!(values[i], expected, "{context}: level {}, node {i}", t.idx());
+        for (i, value) in values.iter().enumerate().take(level.nodes().len()) {
+            let expected = level
+                .counted_pairs_of_idx(i)
+                .flat_map(|(p, c)| std::iter::repeat_n(p, c as usize))
+                .fold(0, |acc, p| add(acc, mul(side(l, p.left), side(r, p.right))));
+            assert_eq!(*value, expected, "{context}: level {}, node {i}", t.idx());
         }
     }
 }

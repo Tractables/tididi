@@ -157,6 +157,8 @@ impl Engine {
         let lim = self.limits();
         let _op = lim.enter()?;
         tdd.require_structure()?;
+        let uncounted = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(tdd))?;
+        let tdd = &*uncounted;
         let widened = widened_onto_classes(self, tdd, expansion)?;
         let tdd = widened.as_ref().unwrap_or(tdd);
         expansion.check(self, tdd.vtree())?;

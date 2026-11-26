@@ -9,6 +9,8 @@ mod implicit;
 mod marginal;
 mod nodes;
 mod pairs;
+mod pair_counts;
+pub(crate) use pair_counts::{collect_pairs, count_of, repeats_a_pair, CountColumn, PairCount, RunMut, SlideRun, Stop, StructuralReads, WIDE};
 pub use count_overflow::CountOverflow;
 pub use implicit::{described, redescribed, stored_moved, Digit, ImplicitLevel, FLOOR};
 pub(crate) use implicit::{floor, kept_capacity, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PairArena, PlannedMove, Places, StoreRoom};
@@ -276,8 +278,8 @@ pub(crate) struct WeightState {
 
 /// `TddLevel` stays compact: the O(levels) sweeps stride over it.
 const _: () = assert!(
-    std::mem::size_of::<TddLevel>() <= 88,
-    "TddLevel grew past 88 B"
+    std::mem::size_of::<TddLevel>() <= 96,
+    "TddLevel grew past 96 B"
 );
 
 /// The node and pair arenas of a level's copy, and the live pairs its
@@ -686,12 +688,12 @@ impl TddLevel {
 
     /// [`try_clone_over`](Self::try_clone_over) with no room, written into
     /// `out`'s own node and pair arenas where this level stores its nodes
-    /// and pairs and keeps no range table, and `out` stores its pairs: the
-    /// arenas keep their allocations and grow through `lim` only where they
-    /// are too small, so a level taken from the pool is filled without an
-    /// allocation. An implicit level's copy stands for those arenas
-    /// ([`try_copy_described_over`](Self::try_copy_described_over)). Any
-    /// other level is cloned over `out`. Refused, `out` is an empty level.
+    /// and pairs and keeps no range table or count column, and `out` stores
+    /// its pairs: the arenas keep their allocations and grow through `lim`
+    /// only where they are too small, so a level taken from the pool is
+    /// filled without an allocation. An implicit level's copy stands for
+    /// those arenas ([`try_copy_described_over`](Self::try_copy_described_over)).
+    /// Any other level is cloned over `out`. Refused, `out` is an empty level.
     pub(crate) fn try_copy_over(
         &self,
         lim: &crate::limits::Limits,
@@ -700,7 +702,7 @@ impl TddLevel {
         let LevelState::Structural(held) = &self.state else {
             return self.try_clone_over(lim, 0, 0, out);
         };
-        if !self.ranges.is_empty() || out.pairs.stored().is_none() {
+        if !self.ranges.is_empty() || out.pairs.stored().is_none() || self.pairs.counts().is_some() {
             return self.try_clone_over(lim, 0, 0, out);
         }
         let Some(pairs) = self.pairs.stored() else {
@@ -764,9 +766,10 @@ impl TddLevel {
     }
 
     /// The arenas of a copy of a structural level that stores its nodes and
-    /// pairs and keeps no range table, with room for `nodes` more nodes and
-    /// `pairs` more pairs, and the live pairs it keeps; `None` for any other
-    /// level, which [`try_clone_held`](Self::try_clone_held) copies.
+    /// pairs and keeps no range table or count column, with room for `nodes`
+    /// more nodes and `pairs` more pairs, and the live pairs it keeps; `None`
+    /// for any other level, which [`try_clone_held`](Self::try_clone_held)
+    /// copies.
     #[inline(always)]
     fn try_copy_arenas(
         &self,
@@ -777,7 +780,7 @@ impl TddLevel {
         let (LevelState::Structural(held), Some(stored)) = (&self.state, self.pairs.stored()) else {
             return Ok(None);
         };
-        if !self.ranges.is_empty() {
+        if !self.ranges.is_empty() || self.pairs.counts().is_some() {
             return Ok(None);
         }
         let n = copy_reserved(lim, self.nodes.stored(), nodes)?;
@@ -802,7 +805,8 @@ impl TddLevel {
 
     /// The copy, with room as [`try_clone_over`](Self::try_clone_over)
     /// gives it, of a level that [`try_copy_arenas`](Self::try_copy_arenas)
-    /// does not copy: a marginal or implicit one, or one with a range table.
+    /// does not copy: a marginal or implicit one, or one with a range table
+    /// or a count column.
     #[inline(never)]
     fn try_clone_held(
         &self,

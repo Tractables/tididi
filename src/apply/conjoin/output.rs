@@ -109,14 +109,23 @@ pub(super) fn finalize_level(
 
     mark_passthrough_inlined(&mut levels[t_idx], passthrough);
 
-    if close && levels[t_idx].pairs.stored_vec_len() >= close_in_sweep_pairs() {
-        let level = &mut levels[t_idx];
-        let stored = level.pairs.implicit().is_none();
-        level.close();
-        if stored && level.pairs.implicit().is_some() {
-            let complete = |c: VtreeIdx| products.is_complete(c.idx());
-            note_closed_in_sweep(!(complete(shape.left) && complete(shape.right)));
-        }
+    if close {
+        close_in_sweep(levels, products, shape);
+    }
+}
+
+/// Close level `shape.t` into the description of its pairs where its arena
+/// holds [`CLOSE_IN_SWEEP_PAIRS`] pairs or more and they fit one.
+pub(super) fn close_in_sweep(levels: &mut [TddLevel], products: &super::products::Products, shape: LevelShape) {
+    let level = &mut levels[shape.t.idx()];
+    if level.pairs.stored_vec_len() < close_in_sweep_pairs() {
+        return;
+    }
+    let stored = level.pairs.implicit().is_none();
+    level.close();
+    if stored && level.pairs.implicit().is_some() {
+        let complete = |c: VtreeIdx| products.is_complete(c.idx());
+        note_closed_in_sweep(!(complete(shape.left) && complete(shape.right)));
     }
 }
 

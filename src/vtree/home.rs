@@ -172,16 +172,18 @@ impl HomeIndex {
 }
 
 /// What a root vtree carries in one allocation: its index once it is a
-/// home, and the weights of its variables once it is a weighted home. A clone
-/// of the vtree is not a home, so `clone` gives no index: a copy that a search
-/// rotates never carries an index of the shape it had. The weights are a fact
-/// about the variables, which a rotation keeps, so a clone keeps them.
+/// home, the weights of its variables once it is a weighted home, and whether
+/// it is a counted home. A clone of the vtree is not a home, so `clone` gives
+/// no index: a copy that a search rotates never carries an index of the shape
+/// it had. The weights and the count form are facts about the diagrams on the
+/// tree, which a rotation keeps, so a clone keeps them.
 #[derive(Default)]
 pub(crate) struct RootIndex(Option<Box<RootData>>);
 
 struct RootData {
     index: Option<HomeIndex>,
     weights: Option<Weights>,
+    counted: bool,
 }
 
 impl RootIndex {
@@ -195,29 +197,45 @@ impl RootIndex {
         self.0.as_deref().and_then(|data| data.weights.as_ref())
     }
 
-    pub(super) fn new(index: Option<HomeIndex>, weights: Option<Weights>) -> Self {
-        match index.is_none() && weights.is_none() {
-            true => RootIndex(None),
-            false => RootIndex(Some(Box::new(RootData { index, weights }))),
+    /// Whether the root was made a counted home, or, built with
+    /// `--cfg tididi_counted` (the counted test suite), is unweighted.
+    #[inline]
+    fn counted(&self) -> bool {
+        match self.0.as_deref() {
+            Some(data) => data.counted || (cfg!(tididi_counted) && data.weights.is_none()),
+            None => cfg!(tididi_counted),
         }
+    }
+
+    pub(super) fn new(index: Option<HomeIndex>, weights: Option<Weights>, counted: bool) -> Self {
+        match index.is_none() && weights.is_none() && !counted {
+            true => RootIndex(None),
+            false => RootIndex(Some(Box::new(RootData { index, weights, counted }))),
+        }
+    }
+
+    /// The weights and the count form, without the index.
+    pub(super) fn form(&self) -> (Option<Weights>, bool) {
+        self.0.as_deref().map_or((None, false), |data| (data.weights.clone(), data.counted))
     }
 
     fn take_home(&mut self) -> Option<HomeIndex> {
         let data = self.0.take()?;
-        let RootData { index, weights } = *data;
-        *self = RootIndex::new(None, weights);
+        let RootData { index, weights, counted } = *data;
+        *self = RootIndex::new(None, weights, counted);
         index
     }
 
     fn set_home(&mut self, index: Option<HomeIndex>) {
-        let weights = self.0.take().and_then(|data| data.weights);
-        *self = RootIndex::new(index, weights);
+        let (weights, counted) = self.0.take().map_or((None, false), |data| (data.weights, data.counted));
+        *self = RootIndex::new(index, weights, counted);
     }
 }
 
 impl Clone for RootIndex {
     fn clone(&self) -> Self {
-        RootIndex::new(None, self.weights().cloned())
+        let (weights, counted) = self.form();
+        RootIndex::new(None, weights, counted)
     }
 }
 
@@ -226,6 +244,7 @@ impl std::fmt::Debug for RootIndex {
         f.debug_struct("RootIndex")
             .field("indexed", &self.home().is_some())
             .field("weights", &self.weights())
+            .field("counted", &self.counted())
             .finish()
     }
 }
@@ -325,8 +344,69 @@ impl Home {
         }
         weights.check_variables(vtree.leaf_bottomup().map(|(_, var)| var))?;
         let root = Arc::get_mut(&mut vtree).expect("Home::weighted: the vtree is shared and not a home; make the home first and share its root");
-        root.index = RootIndex::new(Some(HomeIndex::new(root)), Some(weights));
+        if root.index.form().1 {
+            return Err(TddBuildError::IncompatibleWeights);
+        }
+        root.index = RootIndex::new(Some(HomeIndex::new(root)), Some(weights), false);
         Ok(Home(vtree))
+    }
+
+    /// [`Home::new`] for diagrams that count: where a summed-out level makes
+    /// a node hold the same pair of child nodes several times, a level of a
+    /// diagram on this home stores the pair once with its number of copies,
+    /// its coefficient. Every operation answers as on the diagram that
+    /// stores the copies; a diagram moved onto a home that is not counted
+    /// ([`Tdd::restructure_to`](crate::Tdd::restructure_to),
+    /// [`Engine::transport`](crate::Engine::transport)) stores the copies
+    /// again. The home is unweighted: [`Home::weighted`] has no counted form.
+    ///
+    /// ```
+    /// use tididi::Tdd;
+    /// use tididi::vtree::{Home, VarId, Vtree};
+    ///
+    /// // ((x1 z1) (x2 z2)), and x1 ∧ x2 ∧ (z1 ↔ z2) with z1 and z2 summed out:
+    /// // the root holds one pair twice, stored once with coefficient 2.
+    /// let home = Home::counted(Vtree::balanced_over(&[VarId(1), VarId(3), VarId(2), VarId(4)])?)?;
+    /// assert!(home.is_counted());
+    /// let mut f = Tdd::cube(&home, [1, 2])? & Tdd::clause(&home, [-3, 4])? & Tdd::clause(&home, [3, -4])?;
+    /// f.marginalize(|v| v.0 > 2)?;
+    /// f.minimize()?;
+    /// assert_eq!(f.model_count()?, 2u32.into());
+    /// assert_eq!(f.pair_copies(), f.pair_count() + 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`TddBuildError::IncompatibleCounting`] when `vtree` is already a
+    /// home's root or a projection of a home that is not counted. On a
+    /// counted home's root or projection, that home.
+    ///
+    /// # Panics
+    ///
+    /// As [`Home::new`]: if `vtree` is a root that is not a home and whose
+    /// `Arc` is shared.
+    ///
+    /// [`TddBuildError::IncompatibleCounting`]: crate::diagram::TddBuildError::IncompatibleCounting
+    pub fn counted(vtree: impl Into<Arc<Vtree>>) -> Result<Self, TddBuildError> {
+        let mut vtree = vtree.into();
+        if let Some(home) = vtree.home() {
+            return match home.is_counted() {
+                true => Ok(home),
+                false => Err(TddBuildError::IncompatibleCounting),
+            };
+        }
+        if vtree.weights().is_some() {
+            return Err(TddBuildError::IncompatibleCounting);
+        }
+        let root = Arc::get_mut(&mut vtree).expect("Home::counted: the vtree is shared and not a home; make the home first and share its root");
+        root.index = RootIndex::new(Some(HomeIndex::new(root)), None, true);
+        Ok(Home(vtree))
+    }
+
+    /// Whether the home was made by [`Home::counted`].
+    pub fn is_counted(&self) -> bool {
+        self.0.index.counted()
     }
 
     /// The weights of the home's variables, `None` on a home made by
@@ -1599,11 +1679,27 @@ impl Vtree {
         }
     }
 
-    /// Give a root that is not a home the weights of the root it was made
-    /// from.
-    pub(crate) fn keep_weights_of(&mut self, from: &Vtree) {
+    /// Whether diagrams on this vtree store a repeated pair once with a
+    /// coefficient: this vtree's home, or this root, is counted
+    /// ([`Home::counted`]), kept by a copy and a rotation. The one place the
+    /// library reads the count form.
+    #[inline]
+    pub(crate) fn counted(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = super::tests::counted_home::forced_counted() {
+            return on;
+        }
+        match &self.home {
+            Some(link) => link.home.is_counted(),
+            None => self.index.counted(),
+        }
+    }
+
+    /// Give a root that is not a home the weights and the count form of the
+    /// root it was made from.
+    pub(crate) fn keep_form_of(&mut self, from: &Vtree) {
         debug_assert!(self.home.is_none() && !self.is_home());
-        self.index = RootIndex::new(None, from.weights().cloned());
+        self.index = RootIndex::new(None, from.weights().cloned(), from.counted());
     }
 
     /// `vtree` to change in place, copied first when shared. A home's root
@@ -1628,7 +1724,7 @@ impl Vtree {
 
     /// The index of a home's root, which stops being a home.
     pub(crate) fn take_index(&mut self) -> RootIndex {
-        RootIndex::new(self.index.take_home(), None)
+        RootIndex::new(self.index.take_home(), None, false)
     }
 
     /// Put back the index [`take_index`](Self::take_index) took, the tree
@@ -1787,7 +1883,7 @@ impl Vtree {
 
     /// This tree as a root over the variables `1..=k`, with the same node
     /// indices and leaf `t` named `name(t)`: a private tree whose leaf table
-    /// is sized by `k`, not by a home's variables.
+    /// is sized by `k`, not by a home's variables, counted where this tree is.
     pub(crate) fn local_twin(&self, name: impl Fn(VtreeIdx) -> VarId, k: u32) -> Vtree {
         let mut nodes = self.nodes.clone();
         let mut var_to_leaf = vec![VtreeIdx(0); k as usize];
@@ -1806,7 +1902,7 @@ impl Vtree {
             leaf_count: self.leaf_count,
             topo: self.topo.clone(),
             home: None,
-            index: RootIndex::default(),
+            index: RootIndex::new(None, None, self.counted()),
         };
         debug_assert_eq!(twin.validate(), Ok(()));
         twin

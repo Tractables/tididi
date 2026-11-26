@@ -74,6 +74,7 @@ pub fn weighted_sum(truth: &[bool], weights: &[LiteralWeights<BigRational>]) -> 
 /// numbering. Leaf levels and marginal levels compare by width only; refs into
 /// a marginal child are slot or inline refs and compare by raw value.
 pub(crate) fn normalized_levels(tdd: &Tdd) -> Vec<Vec<Vec<(u32, u32)>>> {
+    let tdd = &*crate::test_helpers::check::uncounted(tdd);
     let vtree = &tdd.vtree;
     let n = vtree.num_nodes();
     let mut remap: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -300,6 +301,7 @@ pub fn big_to_u128(b: &BigUint) -> u128 {
 pub fn assert_canonical(tdd: &Tdd) {
     use crate::test_helpers::check::{check_all_fast, check_certified, marginal};
     check_certified(tdd).unwrap_or_else(|e| panic!("assert_canonical: {e}"));
+    let tdd = &*crate::test_helpers::check::uncounted(tdd);
     check_all_fast(tdd, "assert_canonical");
     if tdd.has_marginal_level() {
         marginal::check_leaf_columns_pinned(tdd).unwrap_or_else(|e| panic!("assert_canonical: leaf_columns_pinned: {e}"));
@@ -325,6 +327,7 @@ pub fn assert_minimized(tdd: &Tdd, label: &str) {
 pub fn assert_marginal_canonical(tdd: &Tdd) {
     assert!(tdd.has_marginal_level(), "assert_marginal_canonical: the diagram has no marginal level");
     assert_canonical(tdd);
+    let tdd = &*crate::test_helpers::check::uncounted(tdd);
     crate::test_helpers::check::check_canonicity(tdd, 3).unwrap_or_else(|e| panic!("assert_marginal_canonical: {e}"));
 }
 
@@ -343,6 +346,7 @@ pub fn deadline_probe<R>(stride: Option<u64>, build: impl FnOnce(&Engine) -> R) 
 /// Two diagrams over one vtree are the same diagram: same root level, and
 /// level-by-level equal pair lists once node numbering is normalized away.
 pub fn assert_same_shape(a: &Tdd, b: &Tdd, what: &str) {
+    let (a, b) = (&*crate::test_helpers::check::uncounted(a), &*crate::test_helpers::check::uncounted(b));
     assert_eq!(a.output().vtree, b.output().vtree, "{what}: root level differs");
     assert_eq!(a.pair_count(), b.pair_count(), "{what}: size differs");
     assert_eq!(normalized_levels(a), normalized_levels(b), "{what}: level shape differs");

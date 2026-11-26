@@ -748,7 +748,7 @@ fn stream_words<L: ChildLookup, R: ChildLookup>(
                     (words, f_rows),
                     (left, right),
                     sink,
-                );
+                ).map(drop);
             }
             stream_fold_words(
                 eng,
@@ -790,7 +790,7 @@ fn stream_fold_words<F: ValueDomain, L: ChildLookup, R: ChildLookup>(
         (words, f_rows),
         (left, right),
         sink,
-    )
+    ).map(drop)
 }
 
 /// Collect surviving `(lc, rc)` pairs into a caller-owned scratch Vec — the
@@ -806,6 +806,8 @@ pub(crate) struct ScratchSink<'a> {
 }
 
 impl PairSink for ScratchSink<'_> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     #[inline(always)]
     fn single(
         &mut self,
@@ -889,6 +891,8 @@ impl<'a, 'data, F: ValueDomain> FoldSink<'a, 'data, F> {
 }
 
 impl<F: ValueDomain> PairSink for FoldSink<'_, '_, F> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     #[inline(always)]
     fn single(
         &mut self,
@@ -989,6 +993,8 @@ impl<'a, const WORDS: bool> PlainSink<'a, WORDS> {
 }
 
 impl<const WORDS: bool> PairSink for PlainSink<'_, WORDS> {
+    type Lane<'a> = NoLane where Self: 'a;
+
     /// A one-pair cell's sum is its product: adding a nonnegative float to
     /// zero gives it back.
     #[inline(always)]

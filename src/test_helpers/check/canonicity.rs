@@ -26,6 +26,7 @@ use super::signature::{eval_all_signatures, random_var_assignments};
 ///
 /// Cost: O(pairs × log pairs + diagram size × rounds).
 pub fn check_canonicity(tdd: &Tdd, rounds: u32) -> Result<(), String> {
+    let tdd = &*super::uncounted(tdd);
     check_reachable(tdd)?;
     check_no_twins(tdd)?;
     check_no_leaf_twins(tdd)?;
