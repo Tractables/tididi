@@ -14,7 +14,7 @@ use num_bigint::BigUint;
 
 use super::region::{on_root_copy, operand, reweighted, under, weights};
 use crate::cnf::{ClauseSink, CnfScheme};
-use crate::diagram::{Arithmetic, ColumnAlgebra, LeafLabel, SlotPairs, Weights};
+use crate::diagram::{Arithmetic, ChildPair, ColumnAlgebra, LeafLabel, SlotPairs, Weights};
 use crate::query::PinSemantics;
 use crate::restructure::search::{MinimizePairs, MultistartConfig, PoolSearchConfig, RotationMove, RotationSearchConfig};
 use crate::test_helpers::exact_weight;
@@ -880,4 +880,121 @@ fn every_binary_entry_on_counted_diagrams_answers_as_on_their_expansions() {
     eprintln!("{cases:?} cases\n{report}");
     assert!(cases.values().all(|&k| k > 40) && cases.len() == 3, "{cases:?} cases");
     assert!(!report.contains("DIFFER") && !report.contains("PANIC"), "{report}");
+}
+
+/// The model count of node `side` of level `t` of `f`, folded by a caller
+/// through the public level readers: a node's pairs with their coefficients
+/// ([`TddLevel::node_pairs`](crate::diagram::TddLevel::node_pairs)), a
+/// marginal level's counts, a leaf's labels.
+fn count_through_readers(f: &Tdd, t: VtreeIdx, side: crate::diagram::EncodedChildRef, memo: &mut BTreeMap<(u32, u32), BigUint>) -> BigUint {
+    use crate::diagram::{ChildRef, ValueRef, ONE_LEAF_IDX, ZERO};
+    if side == ZERO.into() {
+        return BigUint::ZERO;
+    }
+    let level = f.level(t);
+    let slot = match level.child_decoder().child(side) {
+        ChildRef::Value(ValueRef::Inline(n)) => return n.into(),
+        ChildRef::Value(ValueRef::Slot(i)) | ChildRef::Node(crate::diagram::NodeIdx(i)) => i,
+    };
+    if level.is_marginal() {
+        return match level.marginal_counts_big().and_then(|b| b.get(slot as usize)) {
+            Some(big) => big.clone(),
+            None => level.marginal_counts().unwrap()[slot as usize].into(),
+        };
+    }
+    if f.vtree().node(t).is_leaf() {
+        return if slot == ONE_LEAF_IDX.0 { 2u32 } else { 1 }.into();
+    }
+    if let Some(c) = memo.get(&(t.0, slot)) {
+        return c.clone();
+    }
+    let (l, r) = f.vtree().children(t);
+    let mut sum = BigUint::ZERO;
+    for (pair, k) in level.node_pairs(slot as usize) {
+        sum += k.to_biguint() * count_through_readers(f, l, pair.left, memo) * count_through_readers(f, r, pair.right, memo);
+    }
+    memo.insert((t.0, slot), sum.clone());
+    sum
+}
+
+/// The diagrams of [`counted_cases`], coefficients as built and times 37,
+/// read through every public level reader against their expansions: the
+/// three ways to a level give the same level; node by node, the pairs
+/// with their coefficients, written as copies, are the expansion's pairs,
+/// and `pairs_vec` is that list; `pair_count_at` counts stored pairs and
+/// the coefficients sum to `pair_copies`; a caller's count folded over
+/// `node_pairs` is that over the expansion and divides its model count by
+/// a power of two. `replace_level` refuses a
+/// level with coefficients on a vtree that is not counted and copies it on
+/// the counted home.
+#[test]
+fn every_level_reader_on_a_counted_diagram_reads_as_its_expansion() {
+    use crate::diagram::{TddBuildError, TddLevel};
+    let eng = Engine::new();
+    let (mut cases, mut repeated, mut refused) = (0, 0, 0);
+    for seed in 0..200u64 {
+        let (_, n, diagrams) = counted_cases(&eng, seed);
+        for (on, d) in diagrams {
+            for scale in [1u32, 37] {
+                let what = format!("seed {seed} on the {on}, coefficients times {scale}");
+                let mut counted = d.clone();
+                crate::reduce::tests::count_column::scale_pair_counts(&mut counted, eng.limits(), scale).unwrap();
+                let mut plain = counted.clone();
+                plain.expand_pair_counts(eng.limits()).unwrap();
+                cases += 1;
+                for t in counted.vtree().bottomup() {
+                    let level = counted.level(t);
+                    assert!(std::ptr::eq(level, &counted.levels()[t.idx()]) && std::ptr::eq(level, counted.level_view(t).level()), "{what}");
+                    let expansion: &TddLevel = plain.level(t);
+                    if level.is_marginal() || counted.vtree().node(t).is_leaf() {
+                        continue;
+                    }
+                    assert_eq!(level.nodes().len(), expansion.nodes().len(), "{what}: level {t:?}");
+                    let mut copies = 0u128;
+                    for i in 0..level.nodes().len() {
+                        let read: Vec<(ChildPair, u128)> = level.node_pairs(i).map(|(p, k)| (p, k.to_u128().unwrap())).collect();
+                        assert_eq!(level.pair_count_at(i), read.len(), "{what}: level {t:?} node {i}");
+                        let mut written: Vec<ChildPair> = read.iter().flat_map(|&(p, k)| std::iter::repeat_n(p, k as usize)).collect();
+                        written.sort_unstable();
+                        let mut expanded: Vec<ChildPair> = expansion.node_pairs(i).map(|(p, k)| { assert_eq!(k.to_u128(), Some(1)); p }).collect();
+                        expanded.sort_unstable();
+                        assert_eq!(written, expanded, "{what}: level {t:?} node {i}");
+                        assert_eq!(sorted(&level.pairs_vec(i)), expanded, "{what}: level {t:?} node {i}");
+                        repeated += usize::from(read.iter().any(|&(_, k)| k > 1));
+                        copies += read.iter().map(|&(_, k)| k).sum::<u128>();
+                    }
+                    assert_eq!(copies, level.pair_copies() as u128, "{what}: level {t:?}");
+                }
+                if !counted.is_zero() {
+                    let out = counted.output();
+                    let side = crate::diagram::EncodedChildRef::from_raw(out.local.0);
+                    let read = count_through_readers(&counted, out.vtree, side, &mut BTreeMap::new());
+                    assert_eq!(read, count_through_readers(&plain, out.vtree, side, &mut BTreeMap::new()), "{what}");
+                    // The model count also counts the home's variables the
+                    // diagram's vtree leaves out, each free.
+                    let whole = plain.model_count().unwrap();
+                    assert!(read != BigUint::ZERO && (&whole % &read) == BigUint::ZERO && (&whole / &read).count_ones() == 1, "{what}: {read} of {whole}");
+                }
+                for vtree in [Arc::clone(&Home::new(Vtree::random(n, seed))), Arc::clone(counted.vtree())] {
+                    if vtree.num_nodes() != counted.vtree().num_nodes() {
+                        continue;
+                    }
+                    let mut builder = Tdd::builder(&eng, &vtree).unwrap();
+                    for t in counted.vtree().bottomup() {
+                        let copied = builder.replace_level(&eng, t, counted.level_view(t));
+                        match (counted.level(t).pair_counts_column().is_some(), vtree.counted()) {
+                            (true, false) => {
+                                refused += 1;
+                                assert!(matches!(copied, Err(OperationError::InvalidDiagram(TddBuildError::CountedLevelOffHome { level })) if level == t), "{what}: {copied:?}");
+                            }
+                            _ => copied.unwrap(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // With `--cfg tididi_counted` every unweighted vtree is counted, so none refuses.
+    let refusals = refused > 20 || (cfg!(tididi_counted) && refused == 0);
+    assert!(cases > 100 && repeated > 100 && refusals, "{cases} cases, {repeated} nodes with a coefficient, {refused} refusals");
 }

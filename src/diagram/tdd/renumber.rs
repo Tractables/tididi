@@ -113,7 +113,7 @@ impl Tdd {
     /// // The output is the first node of its level, and its first pair
     /// // names the first node of each child level.
     /// assert_eq!(g.output().local, NodeIdx(0));
-    /// let first = g.level(vtree.root()).pairs_iter_of_idx(0).next().expect("a pair");
+    /// let first = g.level(vtree.root()).node_pairs(0).next().expect("a pair").0;
     /// let child = |side| ChildDecoder::structural().child(side);
     /// assert_eq!(child(first.left), ChildRef::Node(NodeIdx(0)));
     /// assert_eq!(child(first.right), ChildRef::Node(NodeIdx(0)));

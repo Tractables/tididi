@@ -11,6 +11,27 @@ use super::count_overflow::CountOverflow;
 use crate::limits::{Limits, OperationError};
 use crate::value::{Count, CountRead};
 
+/// How many copies of a pair a node denotes, read by
+/// [`TddLevel::node_pairs`](super::TddLevel::node_pairs).
+#[derive(Clone, Copy, Debug)]
+pub struct Coefficient<'a>(pub(super) CountRead<'a>);
+
+impl Coefficient<'_> {
+    /// The value, or `None` past `u128`.
+    #[inline]
+    pub fn to_u128(self) -> Option<u128> {
+        match self.0 {
+            CountRead::Fast(k) => Some(k),
+            CountRead::Big(k) => u128::try_from(k).ok(),
+        }
+    }
+
+    /// The value.
+    pub fn to_biguint(self) -> BigUint {
+        self.0.to_biguint()
+    }
+}
+
 /// A node-node pair's coefficient as a column word: the value itself below
 /// [`WIDE`], otherwise [`WIDE`] plus the index of the value in its column's
 /// [`WideLane`]. Its width is the inline width.

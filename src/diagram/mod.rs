@@ -23,9 +23,8 @@
 //!   has been summed out reports [`TddLevel::is_marginal`] like any other
 //!   marginal level, and a parent's side into it decodes through its
 //!   [`TddLevel::child_decoder`].
-//! - A **structural level** stores its nodes in slots; walk them with
-//!   [`TddLevel::internal_inputs_iter`], which yields `(local index, pairs)`,
-//!   or read one node's pairs with [`TddLevel::pairs_iter_of_idx`].
+//! - A **structural level** stores its nodes in slots; read node `i`'s
+//!   pairs, each with its coefficient, with [`TddLevel::node_pairs`]`(i)`.
 //!   Each [`ChildPair`] indexes a node in the left child level and one in the
 //!   right child level; the node denotes the disjoint union of its pairs'
 //!   products.
@@ -60,8 +59,9 @@
 //! let f = Tdd::clause(&vtree, [1, 2])?;
 //! let mut total = 0;
 //! for t in f.vtree().bottomup() {
-//!     for (_node, pairs) in f.level(t).internal_inputs_iter() {
-//!         total += pairs.len();
+//!     let level = f.level(t);
+//!     for i in 0..level.nodes().len() {
+//!         total += level.pair_count_at(i);
 //!     }
 //! }
 //! assert_eq!(total, f.pair_count());
@@ -127,10 +127,11 @@
 //!         let (l, r) = vtree.children(v);
 //!         let (lv, rv) = (t.level(l).child_decoder(), t.level(r).child_decoder());
 //!         let (l_leaf, r_leaf) = (vtree.node(l).is_leaf(), vtree.node(r).is_leaf());
-//!         for (i, pairs) in lvl.internal_inputs_iter() {
+//!         for i in 0..lvl.nodes().len() {
 //!             let mut total = BigUint::ZERO;
-//!             for p in pairs {
-//!                 total += side(p.left, lv, &c[l.idx()], l_leaf, seen)
+//!             for (p, k) in lvl.node_pairs(i) {
+//!                 total += k.to_biguint()
+//!                     * side(p.left, lv, &c[l.idx()], l_leaf, seen)
 //!                     * side(p.right, rv, &c[r.idx()], r_leaf, seen);
 //!             }
 //!             c[v.idx()][i] = total;
@@ -176,10 +177,10 @@ mod weights;
 // primitives
 pub use literal::{Literal, LiteralInput};
 pub use primitives::{
-    ChildPair, PairsIter, EncodedChildRef, LeafLabel, NodeIdx, EncodedNode, TddNodeId,
+    ChildPair, EncodedChildRef, LeafLabel, NodeIdx, EncodedNode, TddNodeId,
     LEAF_WIDTH, ONE_LEAF_IDX, POS_LEAF_IDX, NEG_LEAF_IDX, TRUE, ZERO,
 };
-pub(crate) use primitives::{PairRange, NodeKind, slots_below};
+pub(crate) use primitives::{PairRange, PairsIter, NodeKind, slots_below};
 
 // marginal
 pub use marginal_ref::{ChildRef, ChildDecoder, ValueRef, ValueRefError};
@@ -197,7 +198,8 @@ pub(crate) use semiring::{bounded_key, weight_key, InlineSlots, ScaledSum, Weigh
 pub use weights::{Arithmetic, FreeWeight, Weights};
 
 // level
-pub use level::{described, redescribed, stored_moved, CountOverflow, Digit, ImplicitLevel, Nodes, NodesIter, Pairs, StoredPairs, TddLevel, FLOOR};
+pub use level::{described, redescribed, stored_moved, Coefficient, CountOverflow, Digit, ImplicitLevel, Nodes, NodesIter, TddLevel, FLOOR};
+pub(crate) use level::{Pairs, StoredPairs};
 pub(crate) use level::{assert_can_make_marginal, collect_pairs, count_of, repeats_a_pair, CountColumn, decoded, PairCount, Stop, StructuralReads, WIDE, floor, inline_pair, reserve_node_room, sort_pairs, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PlannedMove, RangeTable, StoreRoom};
 // The invariant checks read a level's state; they compile where `test_helpers` does.
 #[cfg(any(test, debug_assertions, feature = "testing"))]

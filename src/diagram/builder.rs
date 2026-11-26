@@ -102,7 +102,8 @@ impl<'a> LevelView<'a> {
         (!level.is_weight_marginal()).then_some(Self { level, weights: None })
     }
 
-    /// The level's structural data or count column.
+    /// The level's structural data or count column. Its pairs read through
+    /// [`TddLevel::node_pairs`], with their coefficients.
     pub fn level(self) -> &'a TddLevel { self.level }
 }
 
@@ -372,8 +373,10 @@ impl TddBuilder {
     /// # Errors
     ///
     /// [`OperationError::InvalidDiagram`] for a weight column the vtree's
-    /// weights do not interpret or a count column in a weighted build, and
-    /// [`OperationError::OverBudget`] if the copy is refused.
+    /// weights do not interpret, a count column in a weighted build, or pair
+    /// coefficients ([`TddLevel::node_pairs`]) on a vtree that is not a
+    /// counted home's, and [`OperationError::OverBudget`] if the copy is
+    /// refused.
     pub fn replace_level(
         &mut self,
         eng: &Engine,
@@ -383,6 +386,9 @@ impl TddBuilder {
         let lim = eng.limits();
         if from.level.is_marginal() && !from.level.is_weight_marginal() && self.table().is_some() {
             return Err(TddBuildError::CountLevelWithWeights { level: t }.into());
+        }
+        if from.level.pairs.counts().is_some() && !self.vtree.counted() {
+            return Err(TddBuildError::CountedLevelOffHome { level: t }.into());
         }
         if from.level.is_weight_marginal() {
             let source = from.weights.ok_or(TddBuildError::WeightedLevelWithoutStore { level: t })?;

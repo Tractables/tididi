@@ -86,13 +86,13 @@ fn rotations_of_counted_diagrams_keep_their_counts() {
     assert!(counted_probes > 0, "no probe met a level with coefficients");
 }
 
-/// A level's nodes, each as its sorted pairs, read by a public reader that
-/// takes no coefficients; the nodes sorted.
+/// A level's nodes, each as its sorted pairs read by the public reader, a
+/// pair of coefficient `k` written `k` times; the nodes sorted.
 fn public_pairs(level: &crate::diagram::TddLevel) -> Vec<Vec<ChildPair>> {
-    let mut nodes: Vec<Vec<ChildPair>> = level
-        .internal_inputs_iter()
-        .map(|(_, pairs)| {
-            let mut pairs: Vec<ChildPair> = pairs.collect();
+    let mut nodes: Vec<Vec<ChildPair>> = (0..level.nodes().len())
+        .map(|i| {
+            let mut pairs: Vec<ChildPair> =
+                level.node_pairs(i).flat_map(|(p, k)| std::iter::repeat_n(p, k.to_u128().unwrap() as usize)).collect();
             pairs.sort_unstable();
             pairs
         })
@@ -102,7 +102,7 @@ fn public_pairs(level: &crate::diagram::TddLevel) -> Vec<Vec<ChildPair>> {
 }
 
 /// A `rotate_if` closure reads the levels its probe shows through the public
-/// pair readers: on a diagram whose count levels hold coefficients, before
+/// pair reader: on a diagram whose count levels hold coefficients, before
 /// and after every move, they read as on the diagram's expansion.
 #[test]
 fn a_probe_shows_a_counted_diagram_as_its_expansion() {

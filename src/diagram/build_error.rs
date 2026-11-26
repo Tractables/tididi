@@ -65,6 +65,13 @@ pub enum TddBuildError {
         /// The weight-marginal level.
         level: VtreeIdx,
     },
+    /// A level whose pairs carry coefficients, copied into a builder on a
+    /// vtree that is not a counted home's
+    /// ([`Home::counted`](crate::vtree::Home::counted)).
+    CountedLevelOffHome {
+        /// The level copied.
+        level: VtreeIdx,
+    },
     /// A count-marginal level cannot use weighted arithmetic.
     CountLevelWithWeights {
         /// The count-marginal level.
@@ -121,6 +128,7 @@ pub enum TddBuildError {
 impl std::fmt::Display for TddBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CountedLevelOffHome { level } => write!(f, "level {} holds pair coefficients on a vtree that is not counted", level.idx()),
             Self::CountLevelWithWeights { level } => write!(f, "level {} holds counts on a weighted vtree", level.idx()),
             Self::InvalidWeightColumn { level, reason } => write!(f, "weight column at level {} {reason}", level.idx()),
             Self::MissingVariableWeight(var) => write!(f, "weight table does not cover variable {}", var.idx()),

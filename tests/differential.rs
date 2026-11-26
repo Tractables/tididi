@@ -1132,7 +1132,7 @@ fn marginal_evaluations_match_enumeration(case: &Case) {
         let free = 1u128 << (case.num_vars as usize - covered);
         let (lv, rv) = (f.evaluate_at(left, &Count).unwrap(), f.evaluate_at(right, &Count).unwrap());
         let (lc, rc) = (f.evaluate_columns_at(left, &Counts).unwrap(), f.evaluate_columns_at(right, &Counts).unwrap());
-        let pairs = || f.level(out.vtree).pairs_iter_of_idx(out.local.idx());
+        let pairs = || f.level(out.vtree).node_pairs(out.local.idx()).map(|(p, _)| p);
         let by_values: u128 = pairs().map(|p| lv[p.left.raw() as usize] * rv[p.right.raw() as usize]).sum();
         let by_columns: u128 = pairs().map(|p| lc[p.left.raw() as usize] * rc[p.right.raw() as usize]).sum();
         assert_eq!(by_values * free, count, "values at the output's children");

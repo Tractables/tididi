@@ -10,13 +10,14 @@ mod marginal;
 mod nodes;
 mod pairs;
 mod pair_counts;
+pub use pair_counts::Coefficient;
 pub(crate) use pair_counts::{collect_pairs, count_of, repeats_a_pair, CountColumn, PairCount, RunMut, SlideRun, Stop, StructuralReads, WIDE};
 pub use count_overflow::CountOverflow;
 pub use implicit::{described, redescribed, stored_moved, Digit, ImplicitLevel, FLOOR};
 pub(crate) use implicit::{floor, kept_capacity, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PairArena, PlannedMove, Places, StoreRoom};
 pub use nodes::{Nodes, NodesIter};
 pub(crate) use nodes::NodeArena;
-pub use pairs::{Pairs, StoredPairs};
+pub(crate) use pairs::{Pairs, StoredPairs};
 pub(crate) use pairs::{decoded, inline_pair, sort_pairs};
 pub(crate) use marginal::{assert_can_make_marginal, non_marginal_child};
 
@@ -39,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 ///   and value `i` is entry `i` of
 ///   [`weight_values`](Self::weight_values);
 /// - otherwise structural: [`node`](Self::node)`(i)` is node `i`, and its
-///   pairs are [`pairs_iter_of_idx`](Self::pairs_iter_of_idx) of that slot.
+///   pairs are [`node_pairs`](Self::node_pairs) of that slot.
 ///
 /// `slot_count()` is the number of node or value slots in any state.
 #[derive(Clone, Debug)]

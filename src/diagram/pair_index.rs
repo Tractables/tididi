@@ -66,7 +66,7 @@ use super::{ChildPair, NodeIdx, Tdd};
 /// let index = PairIndex::new(&g)?;
 /// let root = vtree.root();
 /// // Every pair of the output is found by its two sides, and its owner is the output.
-/// for pair in g.level(root).pairs_iter_of_idx(g.output().local.idx()) {
+/// for (pair, _) in g.level(root).node_pairs(g.output().local.idx()) {
 ///     assert_eq!(index.owner(root, pair), Some(g.output().local));
 /// }
 /// assert_eq!(index.pair_count(), g.pair_count());

@@ -15,8 +15,9 @@ fn main() -> Result<(), tididi::OperationError> {
     fn widest_node(circuit: &Tdd) -> (VtreeIdx, usize) {
         let mut best = (circuit.vtree().root(), 0usize);
         for v in circuit.vtree().bottomup() {
-            for (_, pairs) in circuit.level(v).internal_inputs_iter() {
-                let n = pairs.len();
+            let level = circuit.level(v);
+            for i in 0..level.nodes().len() {
+                let n = level.pair_count_at(i);
                 if n > best.1 {
                     best = (v, n);
                 }

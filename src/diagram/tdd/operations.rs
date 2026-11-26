@@ -515,7 +515,7 @@ impl Tdd {
     /// // Reject the node for x2 and x3; the output's pairs that use it go too.
     /// let (_, below) = vtree.children(vtree.root());
     /// let both = [ChildPair::new(POS_LEAF_IDX, POS_LEAF_IDX)];
-    /// let outcome = f.filter_nodes(|id| id.vtree != below || !f.level(below).pairs_iter_of_idx(id.local.idx()).eq(both))?;
+    /// let outcome = f.filter_nodes(|id| id.vtree != below || !f.level(below).node_pairs(id.local.idx()).map(|(p, _)| p).eq(both))?;
     /// let FilterOutcome::Filtered { tdd, stats } = outcome else { unreachable!("the output keeps a pair") };
     /// # tididi::test_helpers::assert_canonical(&tdd);
     /// assert!(tdd.equivalent(&and(literal(&vtree, 1)?, Tdd::clause(&vtree, [-2, -3])?)?)?);
@@ -1035,8 +1035,8 @@ impl Tdd {
     /// let lefts = f.evaluate_at(left, &Count)?;
     /// let rights = f.evaluate_at(right, &Count)?;
     /// // The output's pairs combine them into the model count.
-    /// let output = f.level(vtree.root()).pairs_iter_of_idx(f.output().local.idx());
-    /// let count: u64 = output.map(|p| lefts[p.left.raw() as usize] * rights[p.right.raw() as usize]).sum();
+    /// let output = f.level(vtree.root()).node_pairs(f.output().local.idx());
+    /// let count: u64 = output.map(|(p, k)| k.to_u128().unwrap() as u64 * lefts[p.left.raw() as usize] * rights[p.right.raw() as usize]).sum();
     /// assert_eq!(count, f.evaluate(&Count)?);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1093,8 +1093,8 @@ impl Tdd {
     /// let (left, right) = vtree.children(vtree.root());
     /// let lefts = f.evaluate_columns_at(left, &Counts)?;
     /// let rights = f.evaluate_columns_at(right, &Counts)?;
-    /// let output = f.level(vtree.root()).pairs_iter_of_idx(f.output().local.idx());
-    /// let count: u128 = output.map(|p| lefts[p.left.raw() as usize] * rights[p.right.raw() as usize]).sum();
+    /// let output = f.level(vtree.root()).node_pairs(f.output().local.idx());
+    /// let count: u128 = output.map(|(p, k)| k.to_u128().unwrap() * lefts[p.left.raw() as usize] * rights[p.right.raw() as usize]).sum();
     /// assert_eq!(count, f.evaluate_columns(&Counts)?);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

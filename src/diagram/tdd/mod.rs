@@ -207,7 +207,9 @@ impl Tdd {
     }
 
     /// Every level, in vtree-node order — `levels()[t.idx()]` is the level of
-    /// `t`. For one level, [`level`](Self::level) says it more directly.
+    /// `t`. For one level, [`level`](Self::level) says it more directly. On a
+    /// counted home a level stores a repeated pair once with a coefficient;
+    /// [`TddLevel::node_pairs`] reads the pairs with their coefficients.
     #[inline]
     pub fn levels(&self) -> &[TddLevel] {
         &self.levels
@@ -449,7 +451,9 @@ impl Tdd {
         self.levels.first_marginal().is_some()
     }
 
-    /// The level of vtree node `idx`.
+    /// The level of vtree node `idx`, as stored: on a counted home a pair
+    /// repeated `k` times is stored once with coefficient `k`
+    /// ([`TddLevel::node_pairs`]).
     ///
     /// # Panics
     ///

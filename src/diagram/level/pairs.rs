@@ -7,14 +7,14 @@ use crate::diagram::marginal_ref::ChildDecoder;
 use crate::diagram::PairsIter;
 use crate::diagram::primitives::{ChildPair, EncodedNode, NodeKind};
 use super::implicit::{LevelPairs, NodeChunks, NodeCursor};
-use super::{CountColumn, ImplicitLevel, LevelState, PairCount, TddLevel};
+use super::{Coefficient, CountColumn, ImplicitLevel, LevelState, PairCount, TddLevel};
 
 /// A level's pairs as the level holds them: stored in its arena, or, on an
 /// implicit level, as their description. Code that reads pairs one node at a
 /// time takes [`TddLevel::pairs_iter_of_idx`], which generates an implicit
 /// level's; code that wants slices or arithmetic says which it has here.
 #[derive(Clone, Copy, Debug)]
-pub enum Pairs<'a> {
+pub(crate) enum Pairs<'a> {
     /// The pairs are stored.
     Stored(StoredPairs<'a>),
     /// The level is implicit: its pairs are those of this description.
@@ -119,7 +119,7 @@ impl ExactSizeIterator for Inputs<'_> {}
 /// The pairs of a level that stores them: a node's pairs are a slice of the
 /// arena, or the node itself for a single pair.
 #[derive(Clone, Copy, Debug)]
-pub struct StoredPairs<'a> {
+pub(crate) struct StoredPairs<'a> {
     level: &'a TddLevel,
     arena: &'a [ChildPair],
 }
@@ -129,23 +129,8 @@ impl<'a> StoredPairs<'a> {
     ///
     /// The slice borrows both the level and `node`, because an inline pair
     /// lives in the node.
-    ///
-    /// ```compile_fail,E0597
-    /// use std::sync::Arc;
-    /// use tididi::{Tdd, Vtree};
-    /// let vtree = Home::new(Vtree::balanced(2));
-    /// let diagram = Tdd::one(&vtree);
-    /// let level = diagram.level(vtree.root());
-    /// let stored = level.stored().unwrap();
-    /// let pairs;
-    /// {
-    ///     let node = level.node(0);
-    ///     pairs = stored.of(&node);
-    /// }
-    /// assert!(!pairs.is_empty()); // the copied node no longer exists
-    /// ```
     #[inline]
-    pub fn of<'n>(self, node: &'n EncodedNode) -> &'n [ChildPair]
+    pub(crate) fn of<'n>(self, node: &'n EncodedNode) -> &'n [ChildPair]
     where
         'a: 'n,
     {
@@ -168,7 +153,7 @@ impl<'a> StoredPairs<'a> {
     ///
     /// Panics if `idx` is not below `nodes().len()`.
     #[inline]
-    pub fn of_idx(self, idx: usize) -> &'a [ChildPair] {
+    pub(crate) fn of_idx(self, idx: usize) -> &'a [ChildPair] {
         self.of(&self.nodes()[idx])
     }
 
@@ -249,7 +234,7 @@ impl<'a> StoredPairs<'a> {
     /// stores its nodes, and a reader of its pairs as slices reads them
     /// here.
     #[inline]
-    pub fn nodes(self) -> &'a [EncodedNode] {
+    pub(crate) fn nodes(self) -> &'a [EncodedNode] {
         self.level.nodes.stored()
     }
 }
@@ -288,10 +273,38 @@ impl TddLevel {
         pairs.enumerate().map(move |(i, p)| (p, counts.map_or(1, |(c, s)| c.get(s + i))))
     }
 
+    /// The pairs of node `idx`, each with its coefficient: how many copies
+    /// of the pair the node denotes. A level of a counted home
+    /// ([`Home::counted`](crate::vtree::Home::counted)) stores a pair that
+    /// repeats `k` times once with coefficient `k`; every other coefficient
+    /// is 1. Not valid on a marginal level, which holds no nodes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not below [`nodes`](Self::nodes)`().len()`.
+    ///
+    /// ```
+    /// use tididi::vtree::Home;
+    /// use tididi::{Tdd, Vtree};
+    ///
+    /// let vtree = Home::new(Vtree::balanced(2));
+    /// let f = Tdd::clause(&vtree, [1, 2])?;
+    /// let out = f.output();
+    /// let root = f.level(out.vtree);
+    /// let copies: u128 = root.node_pairs(out.local.idx()).map(|(_, k)| k.to_u128().unwrap()).sum();
+    /// assert_eq!(copies, root.pair_copies() as u128); // the root level holds only the output
+    /// # Ok::<(), tididi::OperationError>(())
+    /// ```
+    #[track_caller]
+    pub fn node_pairs(&self, idx: usize) -> impl Iterator<Item = (ChildPair, Coefficient<'_>)> + Clone + '_ {
+        let column = self.pairs.counts().unwrap_or(CountColumn::none());
+        self.counted_pairs_of_idx(idx).map(move |(pair, w)| (pair, Coefficient(column.value(w))))
+    }
+
     /// The level's pairs, stored or described. Not valid on a marginal
     /// level, whose arena is empty and reads as stored.
     #[inline]
-    pub fn pair_view(&self) -> Pairs<'_> {
+    pub(crate) fn pair_view(&self) -> Pairs<'_> {
         self.assert_uncounted();
         self.pair_view_counted()
     }
@@ -308,7 +321,7 @@ impl TddLevel {
 
     /// The level's pairs when it stores them; `None` on an implicit level.
     #[inline]
-    pub fn stored(&self) -> Option<StoredPairs<'_>> {
+    pub(crate) fn stored(&self) -> Option<StoredPairs<'_>> {
         self.assert_uncounted();
         self.stored_counted()
     }
@@ -326,7 +339,7 @@ impl TddLevel {
     /// Every node as `(local index, pairs)`.
     /// The index is the node's slot in `nodes`, so it is valid for arrays
     /// sized by `slot_count()`. Empty on a marginal level.
-    pub fn internal_inputs_iter(&self) -> impl Iterator<Item = (usize, PairsIter<'_>)> + '_ {
+    pub(crate) fn internal_inputs_iter(&self) -> impl Iterator<Item = (usize, PairsIter<'_>)> + '_ {
         self.internal_inputs_range(0..self.nodes().len())
     }
 
@@ -460,7 +473,7 @@ impl TddLevel {
     /// Panics if `i` is not below [`nodes`](Self::nodes)`().len()`.
     #[inline(always)]
     #[track_caller]
-    pub fn pairs_read<'a>(&'a self, i: usize, buf: &'a mut Vec<ChildPair>) -> &'a [ChildPair] {
+    pub(crate) fn pairs_read<'a>(&'a self, i: usize, buf: &'a mut Vec<ChildPair>) -> &'a [ChildPair] {
         match self.nodes.stored().get(i).and_then(|node| self.stored_of(node)) {
             Some(pairs) => pairs,
             None => self.described_read(i, buf),
@@ -595,7 +608,7 @@ impl TddLevel {
     /// The pairs of node `idx`, stored or generated from the level's
     /// description; not valid on a marginal level.
     #[inline]
-    pub fn pairs_iter_of_idx(&self, idx: usize) -> PairsIter<'_> {
+    pub(crate) fn pairs_iter_of_idx(&self, idx: usize) -> PairsIter<'_> {
         debug_assert!(!self.is_marginal(), "pairs_iter_of_idx({idx}) called on marginal level");
         match self.nodes.stored().get(idx) {
             Some(node) => self.pairs_iter_of(node),
@@ -633,12 +646,22 @@ impl TddLevel {
         }))
     }
 
-    /// The pairs of node `idx`, collected: for tests and checkers, which
-    /// compare and index them.
+    /// The pairs of node `idx` as the diagram denotes them, collected: a pair
+    /// of coefficient `k` `k` times. For tests and checkers, which compare
+    /// and index them.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a coefficient past `usize`.
     #[cfg(any(test, debug_assertions, feature = "testing"))]
     #[doc(hidden)]
     pub fn pairs_vec(&self, idx: usize) -> Vec<ChildPair> {
-        self.pairs_iter_of_idx(idx).collect()
+        let mut out = Vec::new();
+        for (pair, k) in self.node_pairs(idx) {
+            let k = k.to_u128().and_then(|k| usize::try_from(k).ok()).expect("a coefficient past usize");
+            out.extend(std::iter::repeat_n(pair, k));
+        }
+        out
     }
 
     /// Node `idx`'s pairs decoded to the bare coordinates structural use
@@ -691,7 +714,7 @@ impl TddLevel {
     /// The pairs of `node`, a node of this level, as an iterator: stored, or
     /// generated from the level's description.
     #[inline]
-    pub fn pairs_iter_of<'a>(&'a self, node: &'a EncodedNode) -> PairsIter<'a> {
+    pub(crate) fn pairs_iter_of<'a>(&'a self, node: &'a EncodedNode) -> PairsIter<'a> {
         self.read_node(node, |start| described_iter(self.described_pairs(start)))
     }
 
@@ -803,7 +826,8 @@ impl TddLevel {
         self.multi_range(&self.node(idx))
     }
 
-    /// Number of pairs of the node at `idx`.
+    /// Number of pairs the node at `idx` stores: a pair stored once with a
+    /// coefficient counts once ([`node_pairs`](Self::node_pairs)).
     ///
     /// # Panics
     ///

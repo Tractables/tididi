@@ -30,10 +30,9 @@ let exclusive = xor(x1.clone(), x2)?;
 
 ## Find the widest node
 
-At each level, `internal_inputs_iter()` yields each stored node's identifier
-and an iterator over its pairs; a leaf level or a marginalized level yields
-none. The iterator knows its length, so obtaining the pair count does not
-require decoding the children.
+At each level, `pair_count_at(i)` reads how many pairs node `i` stores off
+the node itself, without decoding its children; a leaf level or a
+marginalized level holds no nodes.
 
 The helper returns `(root, 0)` if there are no stored nodes and keeps the
 first maximum on ties. Its vtree node is a node of the projection;
@@ -44,8 +43,9 @@ vtree it stands for.
 fn widest_node(circuit: &Tdd) -> (VtreeIdx, usize) {
     let mut best = (circuit.vtree().root(), 0usize);
     for v in circuit.vtree().bottomup() {
-        for (_, pairs) in circuit.level(v).internal_inputs_iter() {
-            let n = pairs.len();
+        let level = circuit.level(v);
+        for i in 0..level.nodes().len() {
+            let n = level.pair_count_at(i);
             if n > best.1 {
                 best = (v, n);
             }

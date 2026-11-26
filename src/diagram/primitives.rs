@@ -191,8 +191,8 @@ pub(crate) struct PairRange {
 
 /// A stored node: 8 bytes encoding where its pairs live.
 ///
-/// A reader never decodes the words itself: [`TddLevel::pairs_iter_of`] and
-/// [`StoredPairs::of`] resolve a node to its pairs.
+/// A reader never decodes the words itself: [`TddLevel::node_pairs`]
+/// resolves a node to its pairs.
 ///
 /// The two `u32` words carry a three-way encoding:
 ///
@@ -215,7 +215,7 @@ pub(crate) struct PairRange {
 ///
 /// **Inline pairs** are most of the nodes, and store their single
 /// [`ChildPair`] directly in `(a, b)`. `EncodedNode` and `ChildPair` are both
-/// `#[repr(C)]` over the same two `u32`s, so [`StoredPairs::of`] hands back
+/// `#[repr(C)]` over the same two `u32`s, so a reader of stored pairs hands back
 /// `&[ChildPair; 1]` by pointer cast rather than copying.
 ///
 /// **Multi-pair** nodes name a contiguous range of the level's `pairs` arena.
@@ -223,8 +223,7 @@ pub(crate) struct PairRange {
 /// fit in 31 bits; past that the node goes to the ranged form, whose `u64`
 /// start and length live in the level's side table.
 ///
-/// [`TddLevel::pairs_iter_of`]: super::TddLevel::pairs_iter_of
-/// [`StoredPairs::of`]: super::StoredPairs::of
+/// [`TddLevel::node_pairs`]: super::TddLevel::node_pairs
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(C)]
 pub struct EncodedNode {

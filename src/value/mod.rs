@@ -51,6 +51,7 @@ impl Count {
 
 /// A borrowed read of one stored [`CountVec`] slot — the decoded counterpart
 /// of [`Count`] (which owns its `Big` value; this borrows it).
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CountRead<'a> {
     Fast(u128),
     Big(&'a BigUint),
@@ -77,15 +78,15 @@ impl<'a> CountRead<'a> {
 
     /// The owned value.
     #[inline]
-    pub(crate) fn to_count(&self) -> Count {
-        match *self {
+    pub(crate) fn to_count(self) -> Count {
+        match self {
             CountRead::Fast(c) => Count::Fast(c),
             CountRead::Big(b) => Count::Big(b.clone()),
         }
     }
 
-    pub(crate) fn to_biguint(&self) -> BigUint {
-        match *self {
+    pub(crate) fn to_biguint(self) -> BigUint {
+        match self {
             CountRead::Fast(c) => BigUint::from(c),
             CountRead::Big(b) => b.clone(),
         }
