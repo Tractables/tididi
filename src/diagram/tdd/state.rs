@@ -617,12 +617,15 @@ pub(crate) struct Dirty {
     /// edit hands the levels back ([`take_loose`](Self::take_loose)). A
     /// prune leaves none, and it walks only as much as these levels need.
     loose: Option<Box<LooseLevels>>,
-    /// A bit for each level at which a pair fusion ran to the end and that
-    /// no push has named since: no node there holds two pairs that pair
-    /// fusion would fuse. Unknown, as every diagram starts, is no bit set.
-    /// A boxed slice, not a `Vec`: `Tdd` holds this struct and is moved by
-    /// value on every operation, and a capacity word would grow each move.
-    fused: Box<[u64]>,
+    /// Two bits for each level, for what held of it when no push has named
+    /// it since: [`FUSED`], a pair fusion ran to the end there, so no node
+    /// holds two pairs that pair fusion would fuse; [`DECLINED`], the
+    /// reduction declined to start the level's count column
+    /// ([`Tdd::collect_unrecorded_pair_counts`]). Unknown, as every diagram
+    /// starts, is no bit set. A boxed slice, not a `Vec`: `Tdd` holds this
+    /// struct and is moved by value on every operation, and a capacity word
+    /// would grow each move.
+    records: Box<[u64]>,
 }
 
 /// The loose levels ([`Dirty::loose`]), a bit a level, with what each holds
@@ -912,7 +915,7 @@ impl Dirty {
         };
         // The levels below and above were edited apart; neither side's
         // fusions are known to hold of the levels the two leave together.
-        carried.fused.fill(0);
+        carried.records.fill(0);
         *self = carried;
     }
 
@@ -923,9 +926,9 @@ impl Dirty {
     pub(crate) fn merge_under_kept(&mut self, mut carried: Dirty, rebuilt: &[VtreeIdx]) {
         let mut fused = carried.take_fused();
         for t in self.lists.iter().flatten().copied().chain(rebuilt.iter().map(|t| t.0)) {
-            Self::clear_fused_bit(&mut fused, t);
+            Self::clear_records(&mut fused, t);
         }
-        let own = std::mem::take(&mut self.fused);
+        let own = std::mem::take(&mut self.records);
         self.merge_under(carried);
         self.restore_fused(fused, &[]);
         self.restore_fused(own, &[]);
@@ -981,9 +984,9 @@ impl Dirty {
         if let Some(from) = &self.loose {
             out.loose = Some(Box::new(from.clone_on(eng.limits())?));
         }
-        let mut fused = Vec::new();
-        copy_slice(eng, &mut fused, &self.fused)?;
-        out.fused = fused.into_boxed_slice();
+        let mut records = Vec::new();
+        copy_slice(eng, &mut records, &self.records)?;
+        out.records = records.into_boxed_slice();
         Ok(out)
     }
 
@@ -998,7 +1001,7 @@ impl Dirty {
         owing: bool,
         keeps: impl Fn(usize) -> bool,
     ) -> Result<Self, crate::OperationError> {
-        let mut out = Self { fused: remap_fused(&self.fused, map, keeps).into_boxed_slice(), ..Self::default() };
+        let mut out = Self { records: remap_records(&self.records, map, keeps).into_boxed_slice(), ..Self::default() };
         let owed = if owing { self.lists[Pass::LeafContract as usize].len() } else { 0 };
         for pass in Pass::ALL {
             let from = &self.lists[pass as usize];
@@ -1029,7 +1032,7 @@ impl Dirty {
         if let Some(loose) = self.loose.take() {
             self.loose = Some(Box::new(LooseLevels::of(loose.levels().map(|t| map[t as usize].0))));
         }
-        self.fused = remap_fused(&self.fused, map, keeps).into_boxed_slice();
+        self.records = remap_records(&self.records, map, keeps).into_boxed_slice();
     }
 
     /// Drop the leaves from the pass lists, where a remap that sends a
@@ -1135,13 +1138,26 @@ impl Dirty {
     /// `level` since.
     #[inline]
     pub(crate) fn is_fused(&self, level: u32) -> bool {
-        self.fused.get(level as usize / 64).is_some_and(|word| word >> (level % 64) & 1 == 1)
+        self.has(level, FUSED)
     }
 
-    /// The fusion records, taken: for an assembly to hand back to the
-    /// levels it carries as they were ([`restore_fused`](Self::restore_fused)).
+    /// Whether the reduction declined to start `level`'s count column and no
+    /// push has named `level` since.
+    #[inline]
+    pub(crate) fn is_declined(&self, level: u32) -> bool {
+        self.has(level, DECLINED)
+    }
+
+    #[inline]
+    fn has(&self, level: u32, bit: u64) -> bool {
+        let (word, mask) = record_at(level, bit);
+        self.records.get(word).is_some_and(|w| w & mask != 0)
+    }
+
+    /// The records, taken: for an assembly to hand back to the levels it
+    /// carries as they were ([`restore_fused`](Self::restore_fused)).
     pub(crate) fn take_fused(&mut self) -> Box<[u64]> {
-        std::mem::take(&mut self.fused)
+        std::mem::take(&mut self.records)
     }
 
     /// Add the records `fused` taken from the diagram this one was assembled
@@ -1149,52 +1165,64 @@ impl Dirty {
     /// level is that diagram's as it left it.
     pub(crate) fn restore_fused(&mut self, mut fused: Box<[u64]>, rebuilt: &[VtreeIdx]) {
         for t in rebuilt {
-            Self::clear_fused_bit(&mut fused, t.0);
+            Self::clear_records(&mut fused, t.0);
         }
-        if self.fused.len() > fused.len() {
-            std::mem::swap(&mut self.fused, &mut fused);
+        if self.records.len() > fused.len() {
+            std::mem::swap(&mut self.records, &mut fused);
         }
-        for (word, own) in fused.iter_mut().zip(&self.fused) {
+        for (word, own) in fused.iter_mut().zip(&self.records) {
             *word |= own;
         }
-        self.fused = fused;
+        self.records = fused;
     }
 
     /// Record that a pair fusion at `level` ran to the end, leaving no node
     /// there two pairs to fuse. Recorded only where the room for its bit is
     /// granted: what is not recorded is fused again, never wrongly skipped.
     pub(crate) fn set_fused(&mut self, eng: &crate::Engine, level: u32) {
-        let word = level as usize / 64;
-        if word >= self.fused.len() {
-            let mut grown = std::mem::take(&mut self.fused).into_vec();
+        self.set(eng, level, FUSED);
+    }
+
+    /// Record that the reduction declined to start `level`'s count column,
+    /// where the room for its bit is granted.
+    pub(crate) fn set_declined(&mut self, eng: &crate::Engine, level: u32) {
+        self.set(eng, level, DECLINED);
+    }
+
+    fn set(&mut self, eng: &crate::Engine, level: u32, bit: u64) {
+        let (word, mask) = record_at(level, bit);
+        if word >= self.records.len() {
+            let mut grown = std::mem::take(&mut self.records).into_vec();
             let granted = eng.limits().try_resize(&mut grown, word + 1, 0).is_ok();
-            self.fused = grown.into_boxed_slice();
+            self.records = grown.into_boxed_slice();
             if !granted {
                 return;
             }
         }
-        self.fused[word] |= 1 << (level % 64);
+        self.records[word] |= mask;
     }
 
     /// Set `level`'s fusion record again, after a push that dropped it, for
     /// an edit that keeps it: the bit's word is there already.
     #[inline]
     pub(crate) fn keep_fused(&mut self, level: u32) {
-        self.fused[level as usize / 64] |= 1 << (level % 64);
+        let (word, mask) = record_at(level, FUSED);
+        self.records[word] |= mask;
     }
 
     #[inline]
-    fn clear_fused_bit(fused: &mut [u64], level: u32) {
-        if let Some(word) = fused.get_mut(level as usize / 64) {
-            *word &= !(1 << (level % 64));
+    fn clear_records(records: &mut [u64], level: u32) {
+        let (word, mask) = record_at(level, FUSED | DECLINED);
+        if let Some(w) = records.get_mut(word) {
+            *w &= !mask;
         }
     }
 
-    /// Drop `level`'s fusion record, for an edit of its pair lists that pushes
+    /// Drop `level`'s records, for an edit of its pair lists that pushes
     /// no level, as a rotation's inner level.
     #[inline]
     pub(crate) fn forget_fused(&mut self, level: u32) {
-        Self::clear_fused_bit(&mut self.fused, level);
+        Self::clear_records(&mut self.records, level);
     }
 
     /// The worklists an assembled diagram starts with: these lists, carried
@@ -1214,7 +1242,7 @@ impl Dirty {
         // Which levels an assembly left loose is its own to say (`set_loose`),
         // except on a vtree with no level below the root.
         self.loose = (vtree.num_nodes() <= 1).then(Box::default);
-        self.fused.fill(0);
+        self.records.fill(0);
         self.seed_rebuilt(rebuilt, eng)?;
         self.dedup_above(vtree.num_nodes());
         Ok(self)
@@ -1261,21 +1289,35 @@ impl Dirty {
     }
 }
 
-/// The records of `fused` that `keeps` names, each moved to its level's index
-/// under `map`.
-fn remap_fused(fused: &[u64], map: &[VtreeIdx], keeps: impl Fn(usize) -> bool) -> Vec<u64> {
+/// A level's record ([`Dirty::records`]) that a pair fusion ran to the end.
+const FUSED: u64 = 1;
+/// A level's record that the reduction declined its count column.
+const DECLINED: u64 = 2;
+
+/// The word of [`Dirty::records`] that holds `level`'s records, and `bits`
+/// of them as a mask in it.
+#[inline]
+fn record_at(level: u32, bits: u64) -> (usize, u64) {
+    let at = 2 * level as usize;
+    (at / 64, bits << (at % 64))
+}
+
+/// The records of `records` at the levels `keeps` names, each moved to its
+/// level's index under `map`.
+fn remap_records(records: &[u64], map: &[VtreeIdx], keeps: impl Fn(usize) -> bool) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
-    for (w, &word) in fused.iter().enumerate() {
+    for (w, &word) in records.iter().enumerate() {
         let mut bits = word;
         while bits != 0 {
-            let t = w * 64 + bits.trailing_zeros() as usize;
+            let at = w * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
+            let t = at / 2;
             if t < map.len() && keeps(t) {
-                let to = map[t].idx();
-                if to / 64 >= out.len() {
-                    out.resize(to / 64 + 1, 0);
+                let (to, mask) = record_at(map[t].0, 1 << (at % 2));
+                if to >= out.len() {
+                    out.resize(to + 1, 0);
                 }
-                out[to / 64] |= 1 << (to % 64);
+                out[to] |= mask;
             }
         }
     }

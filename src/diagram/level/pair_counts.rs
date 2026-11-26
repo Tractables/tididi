@@ -1041,18 +1041,39 @@ impl super::TddLevel {
     /// node being rewritten is then left mid-rewrite, so the diagram must be
     /// discarded.
     pub(crate) fn collect_pair_counts(&mut self, lim: &Limits) -> Result<usize, OperationError> {
+        Ok(self.collect_pair_counts_where(lim, false)?.unwrap_or(0))
+    }
+
+    /// [`collect_pair_counts`](Self::collect_pair_counts), declined (`None`,
+    /// the level left as it is) on a level without a column whose nodes that
+    /// repeat a pair, at least one, hold under nine tenths of its pairs: there the counted
+    /// readers cost more than the pairs collected save.
+    pub(crate) fn collect_dense_pair_counts(&mut self, lim: &Limits) -> Result<Option<usize>, OperationError> {
+        self.collect_pair_counts_where(lim, true)
+    }
+
+    fn collect_pair_counts_where(&mut self, lim: &Limits, dense_only: bool) -> Result<Option<usize>, OperationError> {
         if self.implicit().is_some() || self.is_marginal() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         // Nearly every node repeats no pair: they are found on the pair
         // slices, and only those that do read with their coefficients.
         let (mut repeating, mut table): (Vec<usize>, Vec<u32>) = (Vec::new(), Vec::new());
+        let (mut in_repeating, mut all) = (0usize, 0usize);
         self.try_for_each_node_ignoring_counts(0..self.nodes().len(), |i, pairs| {
+            all += pairs.len();
             if pairs.len() >= 2 && repeats_a_pair(lim, pairs, &mut table)? {
+                in_repeating += pairs.len();
                 lim.try_push(&mut repeating, i)?;
             }
             Ok::<(), OperationError>(())
         })?;
+        // Nine tenths: measured on model counts, between 0.8 and 0.95 the
+        // result moves by a tenth of a percent, at 0.99 levels that pay are
+        // declined.
+        if dense_only && !repeating.is_empty() && self.pairs.counts().is_none() && 10 * in_repeating < 9 * all {
+            return Ok(None);
+        }
         let mut buf: Vec<(crate::diagram::ChildPair, PairCount)> = Vec::new();
         for &i in &repeating {
             let len = self.arena_range(self.node(i).kind()).expect("a node of two pairs is in the arena").len();
@@ -1069,7 +1090,7 @@ impl super::TddLevel {
             self.forget_held_pairs();
         }
         self.pairs.drop_trivial_counts();
-        Ok(repeating.len())
+        Ok(Some(repeating.len()))
     }
 
     /// Shrink node `i`, whose pairs lie in `range`, to its first `k`, which
@@ -1305,14 +1326,6 @@ impl crate::diagram::Tdd {
         Ok(())
     }
 
-    /// Collect repeated pairs at the count levels without a record of no
-    /// repeated pair, recording each collected (`Dirty::is_fused`, which no
-    /// other pass reads at a count level, as it has no summed-out child): an
-    /// edit that can repeat a pair pushes its level, which drops the record.
-    pub(crate) fn collect_unrecorded_pair_counts(&mut self, eng: &crate::Engine) -> Result<usize, OperationError> {
-        self.collect_counts_at(eng.limits(), Some(eng))
-    }
-
     /// The count levels, bottom up: the structural levels with a summed-out
     /// level under them and no summed-out child, where pair fusion keyed by
     /// the structural side does not reach.
@@ -1334,13 +1347,16 @@ impl crate::diagram::Tdd {
         Ok(out)
     }
 
-    /// Collect repeated pairs at every count level ([`Self::count_levels`]);
-    /// with `record`, only at the unrecorded ones. Returns the number of
-    /// nodes rewritten.
-    pub(crate) fn collect_counts_at(&mut self, lim: &Limits, record: Option<&crate::Engine>) -> Result<usize, OperationError> {
+    /// Collect repeated pairs at the count levels without a record, each
+    /// collected or declined ([`TddLevel::collect_dense_pair_counts`]) and
+    /// recorded so (`Dirty::is_fused`, which no other pass reads at a count
+    /// level, as it has no summed-out child, or `Dirty::is_declined`): an
+    /// edit that can repeat a pair pushes its level, which drops the record.
+    pub(crate) fn collect_unrecorded_pair_counts(&mut self, eng: &crate::Engine) -> Result<usize, OperationError> {
+        let lim = eng.limits();
         let mut rewritten = 0;
         for t in self.count_levels(lim)? {
-            if record.is_some() && self.dirty.is_fused(t.0) {
+            if self.dirty.is_fused(t.0) {
                 debug_assert_eq!(
                     self.levels[t.idx()].clone().collect_pair_counts(lim).ok(),
                     Some(0),
@@ -1349,13 +1365,25 @@ impl crate::diagram::Tdd {
                 );
                 continue;
             }
-            let k = self.levels[t.idx()].collect_pair_counts(lim)?;
-            if k > 0 {
-                self.levels.mark_changed(t);
-                rewritten += k;
+            if self.dirty.is_declined(t.0) {
+                debug_assert!(
+                    matches!(self.levels[t.idx()].clone().collect_dense_pair_counts(lim), Ok(None | Some(0))),
+                    "count level {} recorded declined would be collected",
+                    t.0
+                );
+                continue;
             }
-            if let Some(eng) = record {
-                self.dirty.set_fused(eng, t.0);
+            #[cfg(test)]
+            crate::reduce::tests::count_column::note_scanned();
+            match self.levels[t.idx()].collect_dense_pair_counts(lim)? {
+                None => self.dirty.set_declined(eng, t.0),
+                Some(k) => {
+                    if k > 0 {
+                        self.levels.mark_changed(t);
+                        rewritten += k;
+                    }
+                    self.dirty.set_fused(eng, t.0);
+                }
             }
         }
         Ok(rewritten)

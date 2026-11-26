@@ -180,11 +180,68 @@ pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>
     Ok(())
 }
 
-/// No plain count level of `f` holds a node with a repeated pair.
+/// Every count level of `f` is collected, or declined
+/// ([`TddLevel::collect_dense_pair_counts`]).
 fn assert_collected(eng: &Engine, f: &Tdd, what: &str) {
-    let mut g = f.clone();
-    let k = g.collect_counts_at(eng.limits(), None).unwrap();
-    assert_eq!(k, 0, "{what}: {k} nodes hold a repeated pair on a count level");
+    for t in f.count_levels(eng.limits()).unwrap() {
+        let k = f.level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap();
+        assert!(matches!(k, None | Some(0)), "{what}: {k:?} nodes hold a repeated pair on count level {}", t.0);
+    }
+}
+
+/// Collect every count level of `f`, none declined, recording each: the
+/// column wherever a count level repeats a pair.
+pub(crate) fn collect_every_count_level(eng: &Engine, f: &mut Tdd) {
+    for t in f.count_levels(eng.limits()).unwrap() {
+        if f.levels[t.idx()].collect_pair_counts(eng.limits()).unwrap() > 0 {
+            f.levels.mark_changed(t);
+        }
+        f.dirty.forget_fused(t.0);
+        f.dirty.set_fused(eng, t.0);
+    }
+}
+
+thread_local! {
+    /// The count levels this thread's reductions scanned for repeated pairs.
+    static SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a count level scanned for repeated pairs on this thread.
+pub(crate) fn note_scanned() {
+    SCANNED.with(|n| n.set(n.get() + 1));
+}
+
+/// A count level declined is recorded so: the next collection does not
+/// scan it, and one after a push to it scans it and declines it again.
+#[test]
+fn a_declined_level_is_not_scanned_again() {
+    use crate::test_helpers::{CnfShape, Lcg, compile_clauses_on, rand_cnf};
+    let eng = engine(true);
+    let scanned = || SCANNED.with(std::cell::Cell::get);
+    let mut found = 0;
+    for seed in 0..200u64 {
+        let mut rng = Lcg::new(seed ^ 0xdec1_14ed);
+        let n = 8 + rng.below(5) as u32;
+        let vtree = Home::new(Vtree::random(n, seed));
+        let clauses = rand_cnf(&mut rng, n, CnfShape { clauses: 2 + n as usize, width: 3 });
+        let sum: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
+        let mut f = compile_clauses_on(&eng, &vtree, &clauses);
+        eng.marginalize(&mut f, |v| sum[v.0 as usize - 1]).unwrap();
+        eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+        let declined: Vec<_> = f.count_levels(eng.limits()).unwrap().into_iter().filter(|t| f.dirty.is_declined(t.0)).collect();
+        let Some(&t) = declined.first() else { continue };
+        found += 1;
+        assert_eq!(f.level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap(), None, "seed {seed}");
+        let before = scanned();
+        assert_eq!(f.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "seed {seed}");
+        assert_eq!(scanned(), before, "seed {seed}: a recorded level was scanned again");
+        f.invalidate(t);
+        assert!(!f.dirty.is_declined(t.0), "seed {seed}: a push kept the record");
+        assert_eq!(f.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "seed {seed}");
+        assert_eq!(scanned(), before + 1, "seed {seed}: the pushed level was not scanned");
+        assert!(f.dirty.is_declined(t.0), "seed {seed}");
+    }
+    assert!(found > 0, "no count level was declined");
 }
 
 /// Random formulas summed out in two steps, each followed by every plan,

@@ -226,6 +226,9 @@ fn two_one_pair_columns_write_coefficients() {
             let mut f = Tdd::from_models(&vtree, &vars, &models).unwrap();
             eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
             eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+            if column {
+                crate::reduce::tests::count_column::collect_every_count_level(&eng, &mut f);
+            }
             let g = Tdd::from_models(&vtree, &g_vars, &two).unwrap();
             let h = eng.and(&f, &g).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             out.push((h.model_count().unwrap(), Shape::of(&h)));
@@ -267,6 +270,9 @@ fn conjoin_summed_operands() {
                     let mut f = compile_clauses_on(&eng, &vtree, c);
                     eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
                     eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                    if column {
+                        crate::reduce::tests::count_column::collect_every_count_level(&eng, &mut f);
+                    }
                     f
                 };
                 let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
@@ -711,6 +717,9 @@ fn scaled_summing_conjunctions(done: &mut (usize, usize, usize)) {
             let targets: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(3) == 0).collect();
             let scaled = |k: u128| {
                 let mut h = f.clone();
+                // A declined level keeps its repeated pairs, which scaling
+                // would carry into a column.
+                crate::reduce::tests::count_column::collect_every_count_level(&eng, &mut h);
                 scale_pair_counts(&mut h, eng.limits(), k).unwrap();
                 assert_eq!(h.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "round {round} {name}: scaling repeated a pair");
                 h

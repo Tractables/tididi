@@ -71,6 +71,9 @@ fn a_twin_merge_keeps_a_count_levels_record() {
                     let mut f = compile_clauses_on(&eng, &vtree, c);
                     eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
                     eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                    if column {
+                        crate::reduce::tests::count_column::collect_every_count_level(&eng, &mut f);
+                    }
                     f
                 };
                 let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
