@@ -709,7 +709,11 @@ const ROW_PAIRS: usize = 8;
 /// [`cell_pairs`] walks it, and the gate counted down by the cell's pairs
 /// and polled at the cell that brings it due, as that walk's one poll a
 /// cell charges it.
-#[inline(always)]
+///
+/// Out of line, so that its loop's values get registers of their own: inlined
+/// into the row loop, they shared them with that loop's and were reloaded
+/// from the stack in every cell.
+#[inline(never)]
 fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
     sink: &mut S,
     row: WholeRow<'_, '_, L, R>,
@@ -738,10 +742,42 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
         rows[t] = child_rows(p);
     }
     let rows = &rows[..k];
+    let cells = (ctx, g_level, g_pairs_scratch, node_idx, row_base);
+    if k == 1 {
+        row_cells::<true, L, R>(&mut out, rows, cells, (left, right), gate)
+    } else {
+        row_cells::<false, L, R>(&mut out, rows, cells, (left, right), gate)
+    }
+}
+
+/// [`emit_row`]'s cell loop over the child rows `rows` of its f pairs,
+/// returning the first column it leaves to [`process_cell`]. `ONE` is
+/// `rows.len() == 1` as a constant, so a row of one f pair, the common
+/// case, runs a loop with every test on `k` folded away.
+#[inline(always)]
+fn row_cells<const ONE: bool, L: ChildLookup, R: ChildLookup>(
+    out: &mut ArenaRow<'_>,
+    rows: &[(L::Row, R::Row)],
+    (ctx, g_level, g_pairs_scratch, node_idx, row_base): (
+        &CellCtx<'_>,
+        &TddLevel,
+        &mut Vec<ChildPair>,
+        &mut [u32],
+        usize,
+    ),
+    (left, right): (&L, &R),
+    gate: &mut crate::limits::PollGate<'_>,
+) -> Result<usize, OperationError> {
+    let rows = if ONE { &rows[..1] } else { rows };
+    let (k, width) = (rows.len(), ctx.g_width);
+    let table = ctx.right_cols.map(|cols| cols.first(width));
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
     let mut j = 0;
     while j < width {
-        let g_pairs = column_pairs(ctx, g_level, j, g_pairs_scratch);
+        let g_pairs = match table {
+            Some(cols) => cols.get(j),
+            None => column_pairs(ctx, g_level, j, g_pairs_scratch),
+        };
         let m = g_pairs.len();
         if m == 0 {
             // A dead column's cell, as `process_cell` leaves it.
@@ -775,7 +811,7 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
             let q = &g_pairs[0];
             for &f_rows in rows {
                 // Safety: the cell fits its `k * m` candidates.
-                unsafe { push_candidate(&mut out, (left, right), (node_idx, node_idx), f_rows, q) };
+                unsafe { push_candidate(out, (left, right), (node_idx, node_idx), f_rows, q) };
             }
         } else {
             let (l, r) = rows[0];
@@ -783,7 +819,7 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
             let (ln, rn) = (crate::isa::defined_here(ln), crate::isa::defined_here(rn));
             for q in g_pairs {
                 // Safety: as above.
-                unsafe { push_candidate(&mut out, (left, right), (ln, rn), (l, r), q) };
+                unsafe { push_candidate(out, (left, right), (ln, rn), (l, r), q) };
             }
         }
         // Safety: the row was opened for a node a column.
