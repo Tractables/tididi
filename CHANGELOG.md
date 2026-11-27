@@ -4,6 +4,12 @@
 
 Breaking changes:
 
+- The stored-pair readers of `TddLevel` are crate-private:
+  `pairs_iter_of_idx`, `pairs_iter_of`, `internal_inputs_iter`,
+  `pairs_read`, `pair_view` and `stored`, with the types `Pairs` and
+  `StoredPairs`. `TddLevel::node_pairs` reads a node's pairs, each with
+  its `Coefficient`; `TddLevel::pairs_vec` returns each pair as many
+  times as its coefficient.
 - The placements onto a caller's vtree are removed: `Tdd::embed`,
   `Engine::embed`, `Engine::embed_mirrored`, `Engine::embed_moving` with
   `restructure::EmbedRefused`, `Engine::embed_with`,
@@ -165,6 +171,16 @@ Breaking changes:
 
 Added:
 
+- Counted homes: `Home::counted` makes a home whose levels store a
+  repeated pair once with a coefficient, as a sum-out in unweighted model
+  counting leaves them; `Home::is_counted` reads it. The model count, the
+  folds, evaluation and the conjunction read coefficients; other
+  operations expand them at entry. `Tdd::pair_copies` and
+  `TddLevel::pair_copies` count each pair as many times as its
+  coefficient. `TddBuildError::IncompatibleCounting` refuses a counted
+  home on a weighted vtree or one already a home, and
+  `TddBuildError::CountedLevelOffHome` a level with coefficients
+  given to `TddBuilder::replace_level` on a vtree that is not counted.
 - `Vtree::renamed`: a root vtree of the same shape with each leaf's
   variable renamed.
 - `Vtree::is_on` is public.
