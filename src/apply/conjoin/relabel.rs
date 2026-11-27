@@ -766,6 +766,10 @@ impl PassRows<'_> {
         // carrier's pair order in each.
         let mut cell: crate::limits::growth::Transient<'_, Vec<(u64, ChildPair)>> =
             crate::limits::growth::Transient::new(lim, Vec::new());
+        let mut counted: crate::limits::growth::Transient<'_, Vec<(u64, ChildPair)>> =
+            crate::limits::growth::Transient::new(lim, Vec::new());
+        let mut starts: crate::limits::growth::Transient<'_, Vec<u32>> =
+            crate::limits::growth::Transient::new(lim, Vec::new());
         carrier.try_for_each_node::<OperationError>(0..self.width, |x, pairs| {
             self.gate.poll(pairs.len() as u64)?;
             // A one-pair node's products sorted by passing node are its cells
@@ -775,6 +779,7 @@ impl PassRows<'_> {
             {
                 let (y, other) = passed_side::<LEFT>(pair);
                 let found = products(y);
+                self.gate.poll((found.len() / 2) as u64)?;
                 self.dropped |= found.len() / 2 < self.meets();
                 lim.reserve(list, found.len() / 2)?;
                 for found in found.chunks_exact(2) {
@@ -795,6 +800,9 @@ impl PassRows<'_> {
                 fewest = fewest.min(n);
             }
             self.dropped |= fewest < self.meets();
+            // A pair meets a product per passing node its child lists, any
+            // number of them: the products, not the pairs, are the work.
+            self.gate.poll(total as u64)?;
             if total == 0 {
                 return Ok(());
             }
@@ -807,13 +815,23 @@ impl PassRows<'_> {
                     cell.push(((found[0] as u64) << 32 | seq, carried::<LEFT>(other, found[1])));
                 }
             }
-            cell.sort_unstable_by_key(|&(key, _)| key);
-            lim.reserve(list, cell.len())?;
+            // A node with at least half as many cells as there are passing
+            // nodes, as a narrow carrier under a wide passing operand has,
+            // is sorted by counting, in time linear in both.
+            let cells: &[(u64, ChildPair)] = if total >= COUNTED_CELLS && self.passing <= 2 * total {
+                self.gate.poll(self.passing as u64)?;
+                count_by_passing(lim, &cell, self.passing, &mut starts, &mut counted)?;
+                &counted
+            } else {
+                cell.sort_unstable_by_key(|&(key, _)| key);
+                &cell
+            };
+            lim.reserve(list, cells.len())?;
             let mut k = 0;
-            while k < cell.len() {
-                let i = cell[k].0 >> 32;
-                let end = k + cell[k..].iter().take_while(|&&(key, _)| key >> 32 == i).count();
-                self.push_cell(level, list, (x as u32, i as u32), &cell[k..end])?;
+            while k < cells.len() {
+                let i = cells[k].0 >> 32;
+                let end = k + cells[k..].iter().take_while(|&&(key, _)| key >> 32 == i).count();
+                self.push_cell(level, list, (x as u32, i as u32), &cells[k..end])?;
                 k = end;
             }
             Ok(())
@@ -992,6 +1010,39 @@ impl PassRows<'_> {
             level.try_push_multi_by_range(self.width_cap, start, survivors)
         }
     }
+}
+
+/// The fewest cells of a carrier node that [`count_by_passing`] sorts.
+const COUNTED_CELLS: usize = 64;
+
+/// `cells`, keyed by passing node in their high 32 bits, into `out` in key
+/// order, ties in their order in `cells`: a counting sort over `passing`
+/// buckets, whose starts `starts` holds, and leaves zeroed, between calls.
+pub(super) fn count_by_passing(
+    lim: &crate::limits::Limits,
+    cells: &[(u64, ChildPair)],
+    passing: usize,
+    starts: &mut Vec<u32>,
+    out: &mut Vec<(u64, ChildPair)>,
+) -> Result<(), OperationError> {
+    if starts.len() < passing + 1 {
+        lim.try_resize(starts, passing + 1, 0)?;
+    }
+    for &(key, _) in cells {
+        starts[(key >> 32) as usize + 1] += 1;
+    }
+    for i in 0..passing {
+        starts[i + 1] += starts[i];
+    }
+    out.clear();
+    lim.try_resize(out, cells.len(), (0, ChildPair::new(NodeIdx(0), NodeIdx(0))))?;
+    for &cell in cells {
+        let at = &mut starts[(cell.0 >> 32) as usize];
+        out[*at as usize] = cell;
+        *at += 1;
+    }
+    starts[..=passing].fill(0);
+    Ok(())
 }
 
 /// A carrier pair's child on the passed side, and its other side.

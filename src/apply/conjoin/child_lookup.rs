@@ -111,6 +111,28 @@ pub(super) trait ChildLookup: Copy {
     fn kills(&self) -> bool {
         true
     }
+
+    /// `first` where the `n` cells of `row` hold `first`, `first + 1`, ...,
+    /// as a row of a level whose cells were numbered in cell order with
+    /// none dead does; `None` where they do not, or where the lookup cannot
+    /// tell without reading each cell as [`get_in_row`](Self::get_in_row)
+    /// does.
+    #[inline(always)]
+    fn run(&self, _node_idx: &[u32], _row: Self::Row, _n: usize) -> Option<u32> {
+        None
+    }
+}
+
+/// `first` where `cells` hold `first`, `first + 1`, ...: one pass that does
+/// not stop early, so that it compiles to vector compares.
+#[inline(always)]
+fn run_of(cells: &[u32]) -> Option<u32> {
+    let &first = cells.first()?;
+    let off = cells
+        .iter()
+        .enumerate()
+        .fold(0, |acc, (q, &c)| acc | (c ^ first.wrapping_add(q as u32)));
+    (off == 0).then_some(first)
 }
 
 /// A child level whose grid is complete ([`Products::is_complete`]): every
@@ -158,6 +180,11 @@ impl ChildLookup for CompleteLookup {
     fn kills(&self) -> bool {
         false
     }
+
+    #[inline(always)]
+    fn run(&self, _node_idx: &[u32], row: u32, _n: usize) -> Option<u32> {
+        Some(row)
+    }
 }
 
 /// Existing grid representation: flat `node_idx[base + row*stride + col]`.
@@ -195,6 +222,11 @@ impl ChildLookup for DenseLookup {
         // the multiply so the index is exact on 64-bit targets.
         debug_assert!(row + (col as usize) < node_idx.len(), "a grid read is past the child's slab");
         unsafe { *node_idx.get_unchecked(row + col as usize) }
+    }
+
+    #[inline(always)]
+    fn run(&self, node_idx: &[u32], row: usize, n: usize) -> Option<u32> {
+        run_of(node_idx.get(row..row.checked_add(n)?)?)
     }
 
     #[inline(always)]
@@ -274,6 +306,19 @@ impl ChildLookup for MarginalLookup {
     #[inline(always)]
     fn passthrough(&self) -> bool {
         self.passthrough
+    }
+
+    /// Off pass-through as [`DenseLookup`]; on it, a side carrying the g
+    /// field reads `col` itself, so every row is the run from 0.
+    #[inline(always)]
+    fn run(&self, node_idx: &[u32], row: usize, n: usize) -> Option<u32> {
+        if !self.passthrough {
+            self.grid().run(node_idx, row, n)
+        } else if self.carry_f {
+            None
+        } else {
+            Some(0)
+        }
     }
 }
 

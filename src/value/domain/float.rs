@@ -459,6 +459,20 @@ impl<'a> PlainProducts<'a> {
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
         factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
     }
+
+    /// The floats the left values `first`, `first + 1`, ... name, `n` of
+    /// them, and the power of two [`left_factor`](Self::left_factor) reads
+    /// each times, where each names a value of the column.
+    #[inline(always)]
+    pub(crate) fn left_run(&self, first: u32, n: usize) -> Option<(&'a [f64], f64)> {
+        Some((floats_at(self.left, self.lview, first, n)?, self.by.0))
+    }
+
+    /// [`left_run`](Self::left_run) on the right column.
+    #[inline(always)]
+    pub(crate) fn right_run(&self, first: u32, n: usize) -> Option<(&'a [f64], f64)> {
+        Some((floats_at(self.right, self.rview, first, n)?, self.by.1))
+    }
 }
 
 /// Look up the float at the slot `raw` names through `view`, or `None` when
@@ -466,6 +480,13 @@ impl<'a> PlainProducts<'a> {
 #[inline(always)]
 fn factor_at(vals: &[f64], view: ChildDecoder, raw: u32) -> Option<f64> {
     view.child(EncodedChildRef::from_raw(raw)).index().and_then(|i| vals.get(i)).copied()
+}
+
+/// The floats at the slots the `n` sides from `first` name through `view`,
+/// as [`factor_at`] reads each, where each is an in-bounds slot of `vals`.
+#[inline(always)]
+fn floats_at(vals: &[f64], view: ChildDecoder, first: u32, n: usize) -> Option<&[f64]> {
+    vals.get(view.run(first, n)?)
 }
 
 /// The products of two narrow child columns with no float negative, each
@@ -521,6 +542,20 @@ impl<'a> CheckedProducts<'a> {
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
         factor_at(self.right, self.rview, rc)
+    }
+
+    /// The floats the left values `first`, `first + 1`, ... name, `n` of
+    /// them, as [`left_factor`](Self::left_factor) reads each, where each
+    /// names a value of the column.
+    #[inline(always)]
+    pub(crate) fn left_run(&self, first: u32, n: usize) -> Option<&'a [f64]> {
+        floats_at(self.left, self.lview, first, n)
+    }
+
+    /// [`left_run`](Self::left_run) on the right column.
+    #[inline(always)]
+    pub(crate) fn right_run(&self, first: u32, n: usize) -> Option<&'a [f64]> {
+        floats_at(self.right, self.rview, first, n)
     }
 
     /// The power of two a cell's float sum of such products stands under:

@@ -55,3 +55,19 @@ fn inline_and_arena_pairs_preserve_tagged_references() {
 fn inline_count_cannot_index_a_column() {
     ChildDecoder::marginal().index(ValueRef::Inline(0).side().unwrap());
 }
+
+/// A run of sides names the cells of its own numbers, as `index` reads each
+/// side, up to the inline bit under a marginal child and anywhere under a
+/// structural one.
+#[test]
+fn a_run_of_sides_names_the_cells_index_reads() {
+    for view in [ChildDecoder::marginal(), ChildDecoder::structural()] {
+        let run = view.run(5, 3).expect("a run of slots");
+        let each: Vec<usize> = (5..8).map(|w| view.index(EncodedChildRef::from_raw(w))).collect();
+        assert_eq!(run.collect::<Vec<_>>(), each);
+    }
+    let last = MARGINAL_INLINE_MAX;
+    assert_eq!(ChildDecoder::marginal().run(last, 1), Some(last as usize..last as usize + 1));
+    assert_eq!(ChildDecoder::marginal().run(last, 2), None, "a run reaching the inline bit");
+    assert!(ChildDecoder::structural().run(last, 2).is_some());
+}

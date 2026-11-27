@@ -18,7 +18,7 @@ use std::mem::MaybeUninit;
 // counts the blocks and the levels summed off a description.
 #[cfg(test)]
 use crate::apply::conjoin::tests::{
-    cells_only, eager, note_block, note_described_sums, note_lanes,
+    cells_only, eager, note_block, note_described_sums, note_lanes, note_row_read,
 };
 
 #[cfg(not(test))]
@@ -44,6 +44,10 @@ fn note_lanes() {}
 #[cfg(not(test))]
 #[inline(always)]
 fn note_described_sums() {}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_row_read(_run: bool) {}
 
 /// `$body` compiled twice, with the constant `$name` true where `$flag`
 /// holds and false where it does not: a flag a row loop tests per pair is
@@ -1325,24 +1329,23 @@ impl<'b> ValueSide<'b> {
     /// Read child rows `at`, the rows of a block's lanes, for
     /// [`lane_values`]: into one slot, returned, where the side keeps the
     /// same row for every lane, else each read and laid as its lane. Also
-    /// each lane's least and greatest nonzero floats, read where `stats`,
-    /// and whether a cell of its row is dead.
+    /// each lane's least and greatest nonzero floats, read where `sum` is
+    /// checked, and whether a cell of its row is dead.
     #[inline(always)]
-    fn read_lanes<C: ChildLookup>(
+    fn read_lanes<const RIGHT: bool, C: ChildLookup, S: RowSum>(
         &mut self,
         side: &C,
         node_idx: &[u32],
         at: &[u32],
         lay: bool,
-        stats: bool,
-        factor: impl Fn(u32) -> Option<f64>,
+        sum: &S,
     ) -> (usize, [(f64, f64, bool); LANES]) {
         let mut found = [(f64::INFINITY, 0.0, false); LANES];
         let mut s = 0;
         for (k, &a) in at.iter().enumerate() {
             if k == 0 || lay {
                 self.unpin();
-                s = self.read(side, node_idx, a, stats, &factor);
+                s = self.read::<RIGHT, _, _>(side, node_idx, a, sum);
                 let r = self.row(s);
                 found[k] = (r.lo, r.hi, r.any_dead);
                 if lay {
@@ -1387,21 +1390,21 @@ impl<'b> ValueSide<'b> {
     }
 
     /// The slot of child row `at` of `side`, read first where the side
-    /// does not hold it, each cell as `factor` reads its node. A cell
-    /// `factor` names no float for is marked dead: no pair reads it. Where
-    /// `stats`, also the row's least and greatest nonzero floats, which
-    /// only a checked sum reads ([`rows_exact`]). A row read into a last
-    /// slot holds it until [`unpin`](Self::unpin); at most `spares` rows
-    /// are read between.
+    /// does not hold it, each cell as `sum`'s factor on the `RIGHT` side
+    /// reads its node. A cell the factor names no float for is marked dead:
+    /// no pair reads it. Where `sum` is checked, also the row's least and
+    /// greatest nonzero floats, which only a checked sum reads
+    /// ([`rows_exact`]). A row read into a last slot holds it until
+    /// [`unpin`](Self::unpin); at most `spares` rows are read between.
     #[inline(always)]
-    fn read<C: ChildLookup>(
+    fn read<const RIGHT: bool, C: ChildLookup, S: RowSum>(
         &mut self,
         side: &C,
         node_idx: &[u32],
         at: u32,
-        stats: bool,
-        factor: impl Fn(u32) -> Option<f64>,
+        sum: &S,
     ) -> usize {
+        let stats = S::CHECKED;
         let at = if self.fixed { 0 } else { at };
         let s = if self.kept(at) {
             let s = self.slot_of[at as usize];
@@ -1433,19 +1436,45 @@ impl<'b> ValueSide<'b> {
         );
         let row = side.row(at);
         let (mut any, mut lo, mut hi) = (0u8, f64::INFINITY, 0.0f64);
-        for (q, (v, d)) in vals[..n].iter_mut().zip(&mut dead[..n]).enumerate() {
-            let c = side.get_in_view(node_idx, row, q as u32);
-            let x = if side.kills() && c == NO_PRODUCT {
-                None
+        // A row whose cells name the values of a run of the column reads
+        // the run in place of each cell: the same floats, none dead.
+        let run = side.run(node_idx, row, n).and_then(|first| {
+            if RIGHT {
+                sum.right_run(first, n)
             } else {
-                factor(c)
-            };
-            let f = x.unwrap_or(0.0);
-            *v = f;
-            *d = u8::from(x.is_none());
-            any |= *d;
-            if stats && f != 0.0 {
-                (lo, hi) = (lo.min(f), hi.max(f));
+                sum.left_run(first, n)
+            }
+        });
+        note_row_read(run.is_some());
+        if let Some((floats, by)) = run {
+            for (v, &x) in vals[..n].iter_mut().zip(floats) {
+                *v = x * by;
+            }
+            dead[..n].fill(0);
+            if stats {
+                for &f in &vals[..n] {
+                    if f != 0.0 {
+                        (lo, hi) = (lo.min(f), hi.max(f));
+                    }
+                }
+            }
+        } else {
+            for (q, (v, d)) in vals[..n].iter_mut().zip(&mut dead[..n]).enumerate() {
+                let c = side.get_in_view(node_idx, row, q as u32);
+                let x = if side.kills() && c == NO_PRODUCT {
+                    None
+                } else if RIGHT {
+                    sum.right_factor(c)
+                } else {
+                    sum.left_factor(c)
+                };
+                let f = x.unwrap_or(0.0);
+                *v = f;
+                *d = u8::from(x.is_none());
+                any |= *d;
+                if stats && f != 0.0 {
+                    (lo, hi) = (lo.min(f), hi.max(f));
+                }
             }
         }
         (vals[n], dead[n]) = (0.0, 1);
@@ -1952,6 +1981,12 @@ trait RowSum {
     fn left_factor(&self, lc: u32) -> Option<f64>;
     /// The right factor of [`product`](Self::product) for `rc`.
     fn right_factor(&self, rc: u32) -> Option<f64>;
+    /// The floats the left values `first`, `first + 1`, ... name, `n` of
+    /// them, and the float [`left_factor`](Self::left_factor) reads each
+    /// times, where each names a value.
+    fn left_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)>;
+    /// [`left_run`](Self::left_run) on the right side.
+    fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)>;
     /// The product of two factors, and whether the float is that product.
     fn times(a: f64, b: f64) -> (f64, bool);
     /// Append the cells `x` of a run of up to [`HELD_COLUMNS`] columns
@@ -2010,6 +2045,16 @@ impl<'a, const W: bool> RowSum for PlainSink<'a, W> {
     #[inline(always)]
     fn right_factor(&self, rc: u32) -> Option<f64> {
         self.products.right_factor(rc)
+    }
+
+    #[inline(always)]
+    fn left_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
+        self.products.left_run(first, n)
+    }
+
+    #[inline(always)]
+    fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
+        self.products.right_run(first, n)
     }
 
     #[inline(always)]
@@ -2103,6 +2148,16 @@ impl<'a, 'data, const W: bool> RowSum for CheckedSum<'a, 'data, W> {
     #[inline(always)]
     fn right_factor(&self, rc: u32) -> Option<f64> {
         self.products.right_factor(rc)
+    }
+
+    #[inline(always)]
+    fn left_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
+        Some((self.products.left_run(first, n)?, 1.0))
+    }
+
+    #[inline(always)]
+    fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
+        Some((self.products.right_run(first, n)?, 1.0))
     }
 
     #[inline(always)]
@@ -2916,16 +2971,8 @@ fn sum_row<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
             }
             vr.left.unpin();
             vr.right.unpin();
-            let ls = vr
-                .left
-                .read(row.left, row.node_idx, p1.left.0, S::CHECKED, |c| {
-                    sum.left_factor(c)
-                });
-            let rs = vr
-                .right
-                .read(row.right, row.node_idx, p1.right.0, S::CHECKED, |c| {
-                    sum.right_factor(c)
-                });
+            let ls = vr.left.read::<false, _, _>(row.left, row.node_idx, p1.left.0, sum);
+            let rs = vr.right.read::<true, _, _>(row.right, row.node_idx, p1.right.0, sum);
             let (l, r) = (vr.left.row(ls), vr.right.row(rs));
             let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
             return by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
@@ -3094,12 +3141,8 @@ fn block_rows<L: ChildLookup, R: ChildLookup, S: RowSum>(
         Lay::Right => (false, true),
         Lay::Both => (true, true),
     };
-    let (ls, lst) = lside.read_lanes(row.left, row.node_idx, &la[..m], lays, S::CHECKED, |c| {
-        sum.left_factor(c)
-    });
-    let (rs, rst) = rside.read_lanes(row.right, row.node_idx, &ra[..m], rays, S::CHECKED, |c| {
-        sum.right_factor(c)
-    });
+    let (ls, lst) = lside.read_lanes::<false, _, _>(row.left, row.node_idx, &la[..m], lays, sum);
+    let (rs, rst) = rside.read_lanes::<true, _, _>(row.right, row.node_idx, &ra[..m], rays, sum);
     let track = (0..m).any(|k| lst[k].2 || rst[k].2);
     let check = (0..m).any(|k| !spans_exact::<S>((lst[k].0, lst[k].1), (rst[k].0, rst[k].1)));
     let (sums, flags) = (&mut *ahead.sums, &mut *ahead.flags);
@@ -3452,10 +3495,8 @@ fn ones_row_values<L: ChildLookup, R: ChildLookup, S: RowSum>(
             rside.unpin();
             let (mut ls, mut rs) = ([0usize; BLOCK], [0usize; BLOCK]);
             for (x, p) in block.iter().enumerate() {
-                ls[x] = lside.read(left, node_idx, p.left.0, S::CHECKED, |c| sum.left_factor(c));
-                rs[x] = rside.read(right, node_idx, p.right.0, S::CHECKED, |c| {
-                    sum.right_factor(c)
-                });
+                ls[x] = lside.read::<false, _, _>(left, node_idx, p.left.0, sum);
+                rs[x] = rside.read::<true, _, _>(right, node_idx, p.right.0, sum);
             }
             let (l, r) = (ls.map(|s| lside.row(s)), rs.map(|s| rside.row(s)));
             let track = l.iter().chain(&r).any(|x| x.any_dead);
@@ -3475,8 +3516,8 @@ fn ones_row_values<L: ChildLookup, R: ChildLookup, S: RowSum>(
         }
         lside.unpin();
         rside.unpin();
-        let ls = lside.read(left, node_idx, a, S::CHECKED, |c| sum.left_factor(c));
-        let rs = rside.read(right, node_idx, b, S::CHECKED, |c| sum.right_factor(c));
+        let ls = lside.read::<false, _, _>(left, node_idx, a, sum);
+        let rs = rside.read::<true, _, _>(right, node_idx, b, sum);
         let (l, r) = (lside.row(ls), rside.row(rs));
         let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
         by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
