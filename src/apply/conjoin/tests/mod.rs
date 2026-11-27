@@ -123,6 +123,19 @@ thread_local! {
     /// The streamed float levels this thread has summed off the
     /// description of their pairs ([`note_described_sums`]).
     pub(crate) static DESCRIBED_SUMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The child rows this thread has read as floats: as a run of their
+    /// column ([`note_row_read`]), and a cell at a time.
+    pub(crate) static ROW_READS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Count a child row read as floats on this thread, as a run of its column
+/// where `run`.
+pub(crate) fn note_row_read(run: bool) {
+    ROW_READS.with(|r| {
+        let mut n = r.get();
+        n[usize::from(!run)] += 1;
+        r.set(n);
+    });
 }
 
 /// Count a block of f pairs summed on this thread.

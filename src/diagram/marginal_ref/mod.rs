@@ -240,6 +240,16 @@ impl ChildDecoder {
             side.0
         }
     }
+
+    /// The cells [`index`](Self::index) names for the `n` sides `first`,
+    /// `first + 1`, ..., where each side names the cell of its own number:
+    /// always under a structural child, and under a marginal one where no
+    /// side reaches the inline bit.
+    #[inline(always)]
+    pub(crate) fn run(self, first: u32, n: usize) -> Option<std::ops::Range<usize>> {
+        let end = (first as usize).checked_add(n)?;
+        (!self.valued || end <= INLINE_VALUE_BIT as usize).then_some(first as usize..end)
+    }
 }
 
 pub(crate) mod refs;
