@@ -45,6 +45,26 @@ impl ColumnSlice {
 // Pool entries are cleared before reuse and contain no borrowed values.
 unsafe impl Send for ColumnSlice {}
 
+/// The descriptors of a [`RightColumns`] table's first columns
+/// ([`RightColumns::first`]).
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnList<'t>(&'t [ColumnSlice]);
+
+impl<'t> ColumnList<'t> {
+    /// Column `j`'s pairs.
+    #[inline(always)]
+    pub(crate) fn get(self, j: usize) -> &'t [ChildPair] {
+        // Safety: every descriptor was built by `build` from either a
+        // `&[ChildPair]` borrowed from the g level, or a subrange of
+        // `self.flat`. `flat` is owned by the table and never mutated after
+        // `build`. The g level is only read between the table's construction
+        // and its drop (the table is a local of one iteration of the
+        // per-level loop, which takes no `&mut g`), so its `pairs` cannot
+        // reallocate.
+        unsafe { self.0[j].pairs() }
+    }
+}
+
 /// Per-level g column table: column `j`'s pair slice resolved once per level
 /// instead of once per (row, column) cell.
 ///
@@ -82,14 +102,14 @@ impl<'a> RightColumns<'a> {
     /// `pairs_view_decoded` derivation.
     #[inline(always)]
     pub(crate) fn get(&self, j: usize) -> &[ChildPair] {
-        // Safety: every descriptor was built by `build` from either a
-        // `&[ChildPair]` borrowed from the g level, or a subrange of
-        // `self.flat`. `flat` is owned by `self` and never mutated after
-        // `build`. The g level is only read between the table's construction
-        // and its drop (the table is a local of one iteration of the
-        // per-level loop, which takes no `&mut g`), so its `pairs` cannot
-        // reallocate.
-        unsafe { self.cols[j].pairs() }
+        self.first(self.cols.len()).get(j)
+    }
+
+    /// The columns `0..width`, for a loop over them that keeps their
+    /// descriptors' slice in registers and checks its bound once.
+    #[inline(always)]
+    pub(crate) fn first(&self, width: usize) -> ColumnList<'_> {
+        ColumnList(&self.cols[..width])
     }
 
     /// Column `j`'s run ends: each entry is the offset one past a run of
