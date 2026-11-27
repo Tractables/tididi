@@ -328,3 +328,29 @@ fn a_summed_root_child_of_one_value_is_counted() {
     assert_eq!(eng.and_model_count(summed.clone(), g.clone(), |_| false).unwrap(), whole);
     assert_eq!(eng.and_model_count(g, summed, |_| false).unwrap(), whole);
 }
+
+/// The counting sort of a carrier node's cells orders them as the sort by
+/// key does, ties in their first order, and leaves its starts zeroed.
+#[test]
+fn counted_cells_sort_as_their_keys() {
+    use crate::apply::conjoin::relabel::count_by_passing;
+    use crate::diagram::{ChildPair, NodeIdx};
+    let lim = crate::limits::Limits::new();
+    let mut rng = Lcg::new(7);
+    let (mut starts, mut out) = (Vec::new(), Vec::new());
+    for round in 0..200u32 {
+        let passing = 1 + rng.below(300) as usize;
+        let n = rng.below(4 * passing as u64) as usize;
+        let cells: Vec<(u64, ChildPair)> = (0..n)
+            .map(|seq| {
+                let i = rng.below(passing as u64);
+                (i << 32 | seq as u64, ChildPair::new(NodeIdx(round), NodeIdx(rng.below(1000) as u32)))
+            })
+            .collect();
+        let mut sorted = cells.clone();
+        sorted.sort_unstable_by_key(|&(key, _)| key);
+        count_by_passing(&lim, &cells, passing, &mut starts, &mut out).unwrap();
+        assert_eq!(out, sorted);
+        assert!(starts.iter().all(|&s| s == 0));
+    }
+}
