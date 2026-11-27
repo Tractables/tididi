@@ -3369,18 +3369,19 @@ fn ones_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
     let width = ctx.g_width;
     debug_assert_eq!(ones.len(), width);
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
-    let mut sums = [0.0f64; SUM_COLUMNS];
-    let mut flags = [0u8; SUM_COLUMNS];
+    // Not zeroed whole: a row is often a few columns wide, where clearing
+    // both buffers took more instructions than summing the row.
+    let mut sums = [MaybeUninit::<f64>::uninit(); SUM_COLUMNS];
+    let mut flags = [MaybeUninit::<u8>::uninit(); SUM_COLUMNS];
     let mut j0 = 0;
     while j0 < width {
         let block = &ones[j0..width.min(j0 + SUM_COLUMNS)];
         let n = block.len();
-        sums[..n].fill(0.0);
-        flags[..n].fill(0);
+        let (sums, flags) = (filled(&mut sums[..n], 0.0), filled(&mut flags[..n], 0));
         for p1 in f_pairs {
             add_grid(
                 sum,
-                (&mut sums[..n], &mut flags[..n]),
+                (&mut *sums, &mut *flags),
                 block,
                 node_idx,
                 (left, right),
@@ -3392,7 +3393,7 @@ fn ones_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
             eng,
             (node_idx, row_base + j0),
             (f_pairs, block),
-            (&sums[..n], &flags[..n]),
+            (&*sums, &*flags),
             (left, right),
             (gate, &mut due_at, &mut due),
         )?;
@@ -3400,6 +3401,17 @@ fn ones_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
     }
     gate.add_short(due_at - due);
     Ok(width)
+}
+
+/// `cells`, each written `v`, as initialized.
+#[inline(always)]
+fn filled<T: Copy>(cells: &mut [MaybeUninit<T>], v: T) -> &mut [T] {
+    for c in cells.iter_mut() {
+        c.write(v);
+    }
+    // Safety: every element was written above, and `MaybeUninit<T>` has
+    // the layout of `T`.
+    unsafe { &mut *(cells as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
 /// [`sum_row`] on a row of f pairs against one-pair columns, the row's
