@@ -98,8 +98,8 @@ pub struct TididiNodeSizes(Vec<TididiNodeSize>);
 pub unsafe extern "C" fn tididi_node_sizes(value: *const TididiCircuit, out: *mut *mut TididiNodeSizes) -> *mut TididiError {
     boundary(|| { let out = unsafe { vacant(out)? }; let f = unsafe { borrow(value)? };
         let vtree = f.vtree();
-        let rows = vtree.bottomup().flat_map(|v| f.level(v).internal_inputs_iter()
-            .map(move |(i, pairs)| TididiNodeSize { vtree_node: vtree.home_node(v).0, local_node: i, pairs: pairs.len() })).collect();
+        let rows = vtree.bottomup().flat_map(|v| { let level = f.level(v);
+            (0..level.nodes().len()).map(move |i| TididiNodeSize { vtree_node: vtree.home_node(v).0, local_node: i, pairs: level.node_pairs(i).count() }) }).collect();
         *out = Box::into_raw(Box::new(TididiNodeSizes(rows))); Ok(()) })
 }
 /// Return the length of a live, nonnull node-size snapshot.

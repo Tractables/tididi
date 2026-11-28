@@ -261,8 +261,8 @@ impl PyCircuit {
     fn node_sizes(&self) -> PyResult<Vec<(u32, usize, usize)>> {
         let f = self.get()?;
         let vtree = f.vtree();
-        Ok(vtree.bottomup().flat_map(|v| f.level(v).internal_inputs_iter()
-            .map(move |(i, pairs)| (vtree.home_node(v).0, i, pairs.len()))).collect())
+        Ok(vtree.bottomup().flat_map(|v| { let level = f.level(v);
+            (0..level.nodes().len()).map(move |i| (vtree.home_node(v).0, i, level.node_pairs(i).count())) }).collect())
     }
 
     /// Serialize to bytes. Save the vtree too; related circuits must reload onto one shared vtree.
