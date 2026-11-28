@@ -1,5 +1,6 @@
 //! Fuse pairs that share a structural child by summing their marginal values.
 
+mod direct;
 mod plan;
 mod rewrite;
 
@@ -127,7 +128,7 @@ pub(super) fn fuse_pairs_inner(
         if weighted {
             fuse_boundary::<WeightFold>(eng, tdd, boundary, listed, scratch, &mut fused)?;
         } else {
-            fuse_boundary::<IntFold>(eng, tdd, boundary, listed, scratch, &mut fused)?;
+            fuse_boundary_counts(eng, tdd, boundary, listed, scratch, &mut fused)?;
         }
     }
     // A weighted group the pinned column cannot hold stays unfused, so only
@@ -213,6 +214,63 @@ fn fuse_boundary<D: SlotValues>(
     // runs on every exit.
     rewrite.finish(tdd, boundary.parent);
     fused
+}
+
+/// [`fuse_boundary`] in the integer domain, a parent node at a time
+/// ([`direct`]).
+fn fuse_boundary_counts(
+    eng: &Engine,
+    tdd: &mut Tdd,
+    boundary: Boundary,
+    listed: Option<&[u32]>,
+    scratch: &mut ContractScratch,
+    fused: &mut usize,
+) -> Result<(), OperationError> {
+    tdd.expand_level_counts(eng.limits(), boundary.parent)?;
+    if !direct_enabled() {
+        return fuse_boundary::<IntFold>(eng, tdd, boundary, listed, scratch, fused);
+    }
+    fuse_direct_checked(eng, tdd, boundary, listed, scratch, fused)
+}
+
+/// The direct path over the `listed` parent nodes, or over all of them.
+fn fuse_direct(
+    eng: &Engine,
+    tdd: &mut Tdd,
+    boundary: Boundary,
+    listed: Option<&[u32]>,
+    scratch: &mut ContractScratch,
+    fused: &mut usize,
+) -> Result<(), OperationError> {
+    match listed {
+        Some(nodes) => {
+            debug_assert!(nodes.is_sorted(), "listed fusion nodes ascend");
+            let nodes = nodes.iter().map(|&n| n as usize);
+            direct::fuse_boundary_direct(eng, tdd, boundary, nodes, &mut scratch.pair_fusion, fused)
+        }
+        None => {
+            let all = 0..tdd.levels[boundary.parent.idx()].nodes().len();
+            direct::fuse_boundary_direct(eng, tdd, boundary, all, &mut scratch.pair_fusion, fused)
+        }
+    }
+}
+
+// A test fuses each small boundary the direct path fused again by plans and
+// compares.
+#[cfg(test)]
+use tests::fuse_direct_checked;
+
+#[cfg(not(test))]
+use self::fuse_direct as fuse_direct_checked;
+
+// A test turns the direct path off on its thread to reach the plan path.
+#[cfg(test)]
+use tests::direct_enabled;
+
+#[cfg(not(test))]
+#[inline(always)]
+fn direct_enabled() -> bool {
+    true
 }
 
 /// [`fuse_boundary`] over the parent nodes `nodes`, ascending, a chunk of

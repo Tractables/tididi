@@ -8,6 +8,8 @@ mod window;
 mod bitmap;
 mod record;
 mod chunks;
+mod direct;
+pub(super) use direct::{direct_enabled, fuse_direct_checked, pin_direct};
 
 thread_local! {
     /// A chunk size a test pins on its thread ([`pin_chunk_plans`]).

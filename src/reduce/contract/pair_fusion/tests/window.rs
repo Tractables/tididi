@@ -96,7 +96,9 @@ fn a_stop_while_grouping_leaves_the_level_as_it_was() {
     let mut tdd = wide_then_narrow();
     let before = sums(&tdd);
     let pairs = tdd.pair_count();
+    let prior = pin_direct(false);
     let r = fuse_pairs(&stopping_after(5), &mut tdd);
+    pin_direct(prior);
     assert!(matches!(r, Err(OperationError::Stopped)), "got {r:?}");
     assert_eq!(tdd.pair_count(), pairs, "grouping only reads");
     assert_eq!(sums(&tdd), before);
@@ -110,12 +112,33 @@ fn a_stop_while_rewriting_leaves_whole_nodes_fused_and_the_rest_intact() {
     // With a stride of one the grouping tests once per node, then the
     // rewrite once per node it fuses: let the grouping and three rewrites
     // pass.
+    let prior = pin_direct(false);
     let r = fuse_pairs(&stopping_after(nodes + 3), &mut tdd);
+    pin_direct(prior);
     assert!(matches!(r, Err(OperationError::Stopped)), "got {r:?}");
     assert_eq!(sums(&tdd), before, "a node is rewritten whole or not at all");
     assert!(fused(&tdd, 0), "the first node was rewritten before the stop");
     assert!((0..nodes).any(|n| !fused(&tdd, n)), "the stop left later groups unfused");
     // What was left is a redex, and a later sweep fuses it.
+    fuse_pairs(&Engine::new(), &mut tdd).expect("no limits armed");
+    assert_eq!(sums(&tdd), before);
+    for n in 0..nodes {
+        assert!(fused(&tdd, n), "node {n} still holds two pairs at one explicit ref");
+    }
+}
+
+/// The direct path tests for a stop once per node: the nodes before it are
+/// fused, the rest are left as they were, and a later sweep fuses them.
+#[test]
+fn a_direct_stop_leaves_whole_nodes_fused_and_the_rest_intact() {
+    let mut tdd = wide_then_narrow();
+    let before = sums(&tdd);
+    let nodes = before.len();
+    let r = fuse_pairs(&stopping_after(2), &mut tdd);
+    assert!(matches!(r, Err(OperationError::Stopped)), "got {r:?}");
+    assert_eq!(sums(&tdd), before, "a node is rewritten whole or not at all");
+    assert!(fused(&tdd, 0), "the first node was rewritten before the stop");
+    assert!((0..nodes).any(|n| !fused(&tdd, n)), "the stop left later groups unfused");
     fuse_pairs(&Engine::new(), &mut tdd).expect("no limits armed");
     assert_eq!(sums(&tdd), before);
     for n in 0..nodes {

@@ -87,15 +87,7 @@ impl<'a> ParentRewrite<'a> {
         any_inline: bool,
         plans: &[PlanEntry<V>],
     ) -> Result<(), OperationError> {
-        if !self.opened {
-            // The fusion changes node lengths in place: an implicit level, one
-            // whose child became marginal, is built stored where its pairs lie
-            // first.
-            tdd.levels[parent.idx()].store_if_implicit(eng.limits())?;
-            tdd.levels.mark_changed(parent);
-            self.opened = true;
-        }
-        let level = &mut tdd.levels[parent.idx()];
+        let level = self.open(eng, tdd, parent)?;
         // Fusion-inline may mint a fresh inline marginal-side ref (bit-30
         // tagged); the marker for that side must be raised or the end-of-apply
         // tagger and the apply reader misread the ref as a grid coordinate.
@@ -131,6 +123,24 @@ impl<'a> ParentRewrite<'a> {
         }
         level.note_dead_pairs(dead_acc);
         stopped
+    }
+
+    /// The parent level, stored and marked changed before its first rewrite.
+    pub(super) fn open<'t>(
+        &mut self,
+        eng: &Engine,
+        tdd: &'t mut Tdd,
+        parent: VtreeIdx,
+    ) -> Result<&'t mut TddLevel, OperationError> {
+        if !self.opened {
+            // The fusion changes node lengths in place: an implicit level, one
+            // whose child became marginal, is built stored where its pairs lie
+            // first.
+            tdd.levels[parent.idx()].store_if_implicit(eng.limits())?;
+            tdd.levels.mark_changed(parent);
+            self.opened = true;
+        }
+        Ok(&mut tdd.levels[parent.idx()])
     }
 
     /// Sweep the parent level's arena if the rewrites left it stale. Legal

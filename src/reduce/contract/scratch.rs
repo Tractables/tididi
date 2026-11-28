@@ -74,6 +74,12 @@ pub(super) struct PFusionScratch {
     /// (`pair_fusion::plan::group_by_sorting`), and the sort's other buffer.
     pub(super) keyed: Vec<(u32, u32)>,
     pub(super) keyed_other: Vec<(u32, u32)>,
+    /// Per slot of [`Self::pair_slots`], the sum of its group's counts
+    /// (`pair_fusion::direct`).
+    pub(super) sums: Vec<u128>,
+    /// One node's fused pairs, in the order its pairs first name their
+    /// explicit-side refs (`pair_fusion::direct`).
+    pub(super) fused: Vec<ChildPair>,
 }
 
 impl Buffers for PFusionScratch {
@@ -86,6 +92,8 @@ impl Buffers for PFusionScratch {
         visit(&mut self.run);
         visit(&mut self.keyed);
         visit(&mut self.keyed_other);
+        visit(&mut self.sums);
+        visit(&mut self.fused);
     }
 }
 
