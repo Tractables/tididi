@@ -139,3 +139,52 @@ fn the_direct_path_leaves_the_diagram_plans_leave() {
     let (_, with_after) = COMPARED.with(std::cell::Cell::get);
     assert!(with_after > with_before, "no boundary with a group was compared");
 }
+
+/// Nodes grouped by direct index, by the table and by sorting fuse to the
+/// level the plan path leaves: one of ascending runs over a dense range, as a
+/// sum-out's fold leaves a wide node, a shuffled dense one, one whose refs
+/// spread too far for the index, a wide spread one, and a wide dense one
+/// with a sum past `u128`.
+#[test]
+fn grouping_by_index_leaves_the_level_plans_leave() {
+    let prior = pin_sort_min(Some(PINNED_SORT_MIN));
+    let mut rng = Lcg::new(11);
+    let slots = 48u32;
+    let mut counts: Vec<u128> = (0..slots).map(|s| u128::from(s) * 3 + 1).collect();
+    counts[5] = crate::test_helpers::BIG;
+    counts[6] = crate::test_helpers::BIG + 7;
+    counts[47] = u128::MAX / 2 + 1;
+    let mut draw = |m: u32| rng.below(u64::from(m)) as u32;
+    let dense = 6_000u32;
+    let mut runs = Vec::new();
+    while runs.len() < PINNED_SORT_MIN + 5_000 {
+        let lo = draw(dense - 64);
+        let mut x = lo;
+        for _ in 0..1 + draw(300) {
+            x += draw(3);
+            if x < dense {
+                runs.push((x, draw(slots - 2)));
+            }
+        }
+    }
+    let mut shuffled: Vec<(u32, u32)> = (0..900).map(|_| (draw(400), draw(slots - 2))).collect();
+    shuffled.extend((0..40).map(|i| (400 + 3 * i, draw(slots))));
+    let spread: Vec<(u32, u32)> = (0..300).map(|_| (draw(100) * 977, draw(slots - 2))).collect();
+    let wide_spread: Vec<(u32, u32)> =
+        (0..PINNED_SORT_MIN as u32 + 100).map(|_| (draw(2_000) * 41, draw(slots - 2))).collect();
+    let mut overflow: Vec<(u32, u32)> =
+        (0..PINNED_SORT_MIN as u32).map(|_| (draw(3_000), draw(slots - 2))).collect();
+    overflow.extend([(17, 47), (17, 47)]);
+    let base = crate::test_helpers::toy(counts, &[&runs, &shuffled, &spread, &wide_spread, &overflow]);
+    let mut direct = base.clone();
+    let mut planned = base.clone();
+    let eng = Engine::new();
+    let fused = super::fuse_pairs(&eng, &mut direct).unwrap();
+    let prior_direct = pin_direct(false);
+    let planned_fused = super::fuse_pairs(&eng, &mut planned).unwrap();
+    pin_direct(prior_direct);
+    pin_sort_min(prior);
+    assert!(fused > 6_000, "groups fused: {fused}");
+    assert_eq!(fused, planned_fused);
+    assert!(levels(&direct) == levels(&planned), "the direct path left another diagram");
+}

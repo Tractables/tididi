@@ -80,6 +80,10 @@ pub(super) struct PFusionScratch {
     /// One node's fused pairs, in the order its pairs first name their
     /// explicit-side refs (`pair_fusion::direct`).
     pub(super) fused: Vec<ChildPair>,
+    /// Per explicit-side ref, its slot in the node grouped by direct index
+    /// (`pair_fusion::direct`), `u32::MAX` outside that node: each node
+    /// restores the entries it set.
+    pub(super) by_ref: Vec<u32>,
 }
 
 impl Buffers for PFusionScratch {
@@ -94,6 +98,7 @@ impl Buffers for PFusionScratch {
         visit(&mut self.keyed_other);
         visit(&mut self.sums);
         visit(&mut self.fused);
+        visit(&mut self.by_ref);
     }
 }
 

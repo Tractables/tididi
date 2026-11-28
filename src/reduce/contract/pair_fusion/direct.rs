@@ -90,7 +90,7 @@ fn walk(
         let sums = if ascending {
             sum_runs(lim, counts, (n, node), side, &mut sc.fused, &mut plans)?
         } else if node.len() >= sort_min() {
-            Sums::Plans
+            sum_by_ref(lim, counts, (n, node), side, sc, &mut plans)?
         } else if node.len() > 2 {
             sum_groups(lim, counts, (n, node), side, sc, &mut plans)?
         } else {
@@ -198,6 +198,102 @@ fn sum_runs(
         true => Sums::None,
         false => Sums::Fused { any_inline },
     })
+}
+
+/// The most explicit-side refs per pair a wide node may span to be grouped
+/// by direct index ([`sum_by_ref`]) rather than sorted, so that the index,
+/// like the hash table, grows with the node's pairs and not with the refs of
+/// the level it points into.
+const BY_REF_SPAN: u64 = 2;
+
+/// One more than `node`'s widest explicit-side ref, when that is at most
+/// [`BY_REF_SPAN`] per pair.
+fn by_ref_span(node: &[ChildPair], side: ChildSide) -> Option<usize> {
+    let widest = node.iter().map(|&p| explicit_ref(p, side)).max().unwrap_or(0);
+    let span = u64::from(widest) + 1;
+    (span <= BY_REF_SPAN * node.len() as u64).then_some(span as usize)
+}
+
+/// [`Sums`] of a wide node whose pairs do not ascend: [`Sums::Plans`] unless
+/// its explicit-side refs all lie below [`by_ref_span`]. Then each pair finds
+/// its slot by direct index into `sc.by_ref`, slots numbered in
+/// first-occurrence order as [`assign_groups`] numbers them, and its count is
+/// summed in the same pass, a group of one included; `sc.pair_slots` and
+/// `sc.group_ends` are left as `assign_groups` leaves them.
+#[inline(never)]
+fn sum_by_ref(
+    lim: &Limits,
+    counts: CountRef<'_>,
+    (n, node): (usize, &[ChildPair]),
+    side: ChildSide,
+    sc: &mut PFusionScratch,
+    plans: &mut Vec<PlanEntry<Count>>,
+) -> Result<Sums, OperationError> {
+    let Some(span) = by_ref_span(node, side) else {
+        return Ok(Sums::Plans);
+    };
+    let pairs = node.len();
+    let most = span.min(pairs);
+    if sc.by_ref.len() < span {
+        lim.try_resize(&mut sc.by_ref, span, u32::MAX)?;
+    }
+    for buf in [&mut sc.touched, &mut sc.group_ends] {
+        if buf.len() < most {
+            lim.try_resize(buf, most, 0)?;
+        }
+    }
+    if sc.pair_slots.len() < pairs {
+        lim.try_resize(&mut sc.pair_slots, pairs, 0)?;
+    }
+    if sc.sums.len() < most {
+        lim.try_resize(&mut sc.sums, most, 0)?;
+    }
+    let by_ref = &mut sc.by_ref[..span];
+    let (touched, sizes, sums) = (&mut sc.touched[..most], &mut sc.group_ends[..most], &mut sc.sums[..most]);
+    let mut groups = 0usize;
+    let mut fast = true;
+    for (&p, pair_slot) in node.iter().zip(&mut sc.pair_slots[..pairs]) {
+        let x = explicit_ref(p, side);
+        let at = &mut by_ref[x as usize];
+        if *at == u32::MAX {
+            *at = groups as u32;
+            touched[groups] = x;
+            sizes[groups] = 0;
+            sums[groups] = 0;
+            groups += 1;
+        }
+        let slot = *at as usize;
+        sizes[slot] += 1;
+        *pair_slot = slot as u32;
+        let raw = marginal_ref(p, side);
+        let total = match counts.read(ChildDecoder::marginal(), EncodedChildRef::from_raw(raw)) {
+            CountRead::Fast(c) => sums[slot].checked_add(c),
+            _ => None,
+        };
+        match total {
+            Some(total) => sums[slot] = total,
+            None => fast = false,
+        }
+    }
+    // The index is empty between nodes.
+    for &x in &touched[..groups] {
+        by_ref[x as usize] = u32::MAX;
+    }
+    if !fast {
+        return Ok(Sums::Plans);
+    }
+    if groups == pairs {
+        return Ok(Sums::None);
+    }
+    sc.fused.clear();
+    lim.reserve(&mut sc.fused, pairs / 2)?;
+    let mut any_inline = false;
+    for slot in 0..groups {
+        if sizes[slot] > 1 {
+            any_inline |= push_fused(lim, (n, touched[slot], side), sums[slot], &mut sc.fused, plans)?;
+        }
+    }
+    Ok(Sums::Fused { any_inline })
 }
 
 /// [`Sums`] of a node whose pairs do not ascend, grouped through the table
