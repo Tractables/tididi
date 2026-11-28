@@ -17,9 +17,12 @@
 //! larger. A pass is written only where the parent pairs
 //! it drops, less [`COPY_WEIGHT_PCT`] percent of the pairs it may copy, are
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
-//! pass written costs a twin fixpoint over the parent. A (parent level, side)
-//! whose pass is not written is skipped 1, 3, 7, ... times after, up to
-//! `2^`[`MAX_BACKOFF`]` - 1`.
+//! pass written costs a twin fixpoint over the parent. On a large parent
+//! level the whole search follows a search over a sample of its nodes
+//! ([`Sample`]), and the side is refused where the sample drops too little.
+//! A (parent level, side) whose pass is not written, or that a sample
+//! refused, is skipped 1, 3, 7, ... times after, up to `2^`[`MAX_BACKOFF`]`
+//! - 1`.
 //!
 //! The search goes by groups, a group being the pairs of one parent node
 //! beside one sibling: C(v) is a subset of C(u) exactly when u has a member
@@ -77,6 +80,70 @@ impl Gate {
         let net = (dropped * 100).saturating_sub(copied * self.copy_weight_pct);
         net * 10 >= self.yield_per_mille * read
     }
+}
+
+/// The fewest context entries of an absorbing node in a sample.
+const SAMPLE_MIN_CONTEXT: u32 = 2;
+
+/// Where a side's whole search is preceded by a search over one parent node
+/// in `2^k`, all of its pairs, and how much that sample must drop. A subset
+/// context on the level is one on any subset of its parent nodes, so every
+/// absorb of the whole plan whose absorbed node keeps two entries is in the
+/// sample, and the sample drops at least the whole plan's share of the pairs
+/// it reads.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// The fewest live parent pairs of a side sampled.
+    min_pairs: u64,
+    /// The fewest parent pairs a child node, and parent nodes, a sample
+    /// reads.
+    pairs_per_child: u64,
+    min_nodes: u64,
+    min_shift: u32,
+    max_shift: u32,
+    /// Below this yield, per mille of the pairs the sample read and with
+    /// copies not counted, the side is refused.
+    refuse_per_mille: u64,
+}
+
+const SAMPLE: Sample =
+    Sample { min_pairs: 1 << 16, pairs_per_child: 8, min_nodes: 64, min_shift: 2, max_shift: 4, refuse_per_mille: 150 };
+
+impl Sample {
+    /// [`SAMPLE`], or the sample a test set on this thread.
+    fn current() -> Sample {
+        #[cfg(test)]
+        if let Some(sample) = tests::forced_sample() {
+            return sample;
+        }
+        SAMPLE
+    }
+
+    /// The `k` of a side's sample, `None` where the whole search runs alone.
+    fn shift(self, parent_pairs: u64, parent_nodes: usize, child_nodes: usize) -> Option<u32> {
+        if parent_pairs < self.min_pairs {
+            return None;
+        }
+        let per_child = parent_pairs / (self.pairs_per_child * child_nodes.max(1) as u64);
+        let nodes = parent_nodes as u64 / self.min_nodes;
+        if per_child == 0 || nodes == 0 {
+            return None;
+        }
+        let k = self.max_shift.min(per_child.ilog2()).min(nodes.ilog2());
+        (k >= self.min_shift).then_some(k)
+    }
+
+    /// Whether a sample that drops `dropped` parent pairs of the `read` it
+    /// read refuses its side.
+    fn refuses(self, dropped: u64, read: u64) -> bool {
+        dropped * 1000 < self.refuse_per_mille * read
+    }
+}
+
+/// Whether the hashed selection of a sample of one in `2^shift` keeps
+/// parent node `i`.
+fn sampled(i: usize, shift: u32) -> bool {
+    shift == 0 || (i as u32).wrapping_mul(0x9E37_79B1) >> (32 - shift) == 0
 }
 
 /// The plan's work a call, in member reads per parent pair read; a call
@@ -239,7 +306,7 @@ pub(super) fn absorb_at(
     }
     let (left, right) = tdd.vtree.children(parent);
     let mut fired = [false; 2];
-    let gate = Gate::current();
+    let (gate, sample) = (Gate::current(), Sample::current());
     let mut parent_pairs = None;
     for (i, child) in [left, right].into_iter().enumerate() {
         if !rewritable(tdd, s, parent, child) {
@@ -259,7 +326,21 @@ pub(super) fn absorb_at(
             stats::add(stats::SKIPS, 1);
             continue;
         }
-        let found = stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, s))?;
+        let parent_nodes = tdd.levels[parent.idx()].nodes().len();
+        let shift = sample.shift(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len());
+        let refused = match shift {
+            None => false,
+            Some(k) => {
+                let found = stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, k, s))?;
+                let refused = !found || sample.refuses(s.drops.len() as u64, s.read);
+                stats::add(stats::SAMPLED, 1);
+                stats::add(stats::REFUSED, u64::from(refused));
+                #[cfg(test)]
+                tests::note_sample(usize::from(!refused));
+                refused
+            }
+        };
+        let found = !refused && stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, 0, s))?;
         if found && (cfg!(debug_assertions) || stats::check()) {
             check_plan(tdd, parent, i == 0, s);
         }
@@ -272,6 +353,10 @@ pub(super) fn absorb_at(
         }
         *b = [0, 0];
         stats::timed(stats::WRITE_INS, || write_side(lim, tdd, parent, child, s))?;
+        #[cfg(test)]
+        if shift.is_some() {
+            tests::note_sample(2);
+        }
         fired[i] = true;
     }
     Ok((fired[0], fired[1]))
@@ -288,14 +373,16 @@ fn pays(gate: Gate, s: &AbsorbScratch) -> bool {
     pays
 }
 
-/// Reads the contexts of `child` under `parent` and plans one pass of
-/// absorbs into `s.plan` and `s.drops`. Says whether any was planned.
+/// Reads the contexts of `child` under `parent`, from the sampled parent
+/// nodes where `shift` is not 0, and plans one pass of absorbs into `s.plan`
+/// and `s.drops`. Says whether any was planned.
 fn search_side(
     lim: &Limits,
     tdd: &Tdd,
     parent: VtreeIdx,
     child: VtreeIdx,
     left: bool,
+    shift: u32,
     s: &mut AbsorbScratch,
 ) -> Result<bool, OperationError> {
     let cl = &tdd.levels[child.idx()];
@@ -310,15 +397,16 @@ fn search_side(
     }
     let (l, r) = tdd.vtree.children(parent);
     let siblings = tdd.reference_slot_count(if left { r } else { l });
-    start_read(lim, s, n, siblings, pl.arena_len())?;
+    start_read(lim, s, n, siblings, pl.arena_len() >> shift)?;
     let column = pl.pair_counts_column().filter(|c| !c.is_trivial());
-    let read = if left { read_level::<true>(lim, s, pl, column) } else { read_level::<false>(lim, s, pl, column) };
+    let read =
+        if left { read_level::<true>(lim, s, pl, column, shift) } else { read_level::<false>(lim, s, pl, column, shift) };
     match read {
         Ok(()) => {}
         Err(Stop::Closed) => return Ok(false),
         Err(Stop::Failed(e)) => return Err(e),
     }
-    plan(lim, s, column.is_some(), clock, |k| cl.pair_count_at(k))
+    plan(lim, s, column.is_some(), shift, clock, |k| cl.pair_count_at(k))
 }
 
 /// Clears the buffers of a read: `n` child nodes, siblings below `siblings`
@@ -348,11 +436,20 @@ fn read_level<const LEFT: bool>(
     s: &mut AbsorbScratch,
     pl: &TddLevel,
     column: Option<&CountColumn>,
+    shift: u32,
 ) -> Result<(), Stop> {
-    let read = pl.try_for_each_stored_node(|i, pairs, at| {
+    let mut visit = |i, pairs: &[ChildPair], at: Option<usize>| {
         read_node::<LEFT>(lim, s, i, pairs, column.zip(at)).map_err(Stop::Failed)?;
         if s.open == 0 { Err(Stop::Closed) } else { Ok(()) }
-    });
+    };
+    let read = if shift == 0 {
+        pl.try_for_each_stored_node(visit)
+    } else {
+        (0..pl.nodes().len())
+            .filter(|&i| sampled(i, shift))
+            .filter_map(|i| pl.stored_counted_of(i).map(|(pairs, at)| (i, pairs, at)))
+            .try_for_each(|(i, pairs, at)| visit(i, pairs, at))
+    };
     stats::add(stats::SCANNED, s.read);
     read
 }
@@ -433,11 +530,14 @@ fn read_node<const LEFT: bool>(
 /// fewest live members, and each of its other groups keeps those that hold
 /// a member there with its coefficient.
 /// `pairs(k)` is child node k's pair count, asked of the nodes with more than
-/// `MIN_CONTEXT` live entries.
+/// the least context live entries. A read of one parent node in `2^shift`
+/// plans with [`SAMPLE_MIN_CONTEXT`] and lets an absorbed node hold up to
+/// `2^shift` pairs an entry of its absorber.
 fn plan(
     lim: &Limits,
     s: &mut AbsorbScratch,
     coefs: bool,
+    shift: u32,
     clock: u64,
     pairs: impl Fn(usize) -> usize,
 ) -> Result<bool, OperationError> {
@@ -452,17 +552,18 @@ fn plan(
     lim.reserve(&mut s.order, n)?;
     let mut total = 0u32;
     let mut targets = false;
+    let least = if shift == 0 { MIN_CONTEXT } else { SAMPLE_MIN_CONTEXT };
     for k in 0..n {
         s.start[k] = total;
         let lone = s.live[k] & LONE != 0;
         let l = s.live[k] & !LONE;
         s.live[k] = l;
-        if l >= MIN_CONTEXT && !lone {
+        if l >= least && !lone {
             s.flags[k] |= ABSORBING;
             total += l;
             s.order.push((l, k as u32));
         }
-        if l > MIN_CONTEXT {
+        if l > least {
             let p = pairs(k);
             if p as u32 <= MAX_ABSORBED_PAIRS {
                 s.small[k] = p as u8;
@@ -526,7 +627,7 @@ fn plan(
     s.mark.clear();
     lim.try_resize(&mut s.mark, n, 0)?;
     let budget = WORK_BUDGET.saturating_mul(s.read);
-    let planned = plan_absorbs(lim, s, coefs, members, budget);
+    let planned = plan_absorbs(lim, s, coefs, members, budget, least, shift);
     stats::add(stats::PLAN_INS, stats::clock().wrapping_sub(clock));
     planned?;
     Ok(!s.plan.is_empty())
@@ -534,7 +635,15 @@ fn plan(
 
 /// The plan's loop over the absorbing nodes, until `budget` work is spent:
 /// a member read is one, a table insert two and a table lookup four.
-fn plan_absorbs(lim: &Limits, s: &mut AbsorbScratch, coefs: bool, members: u32, budget: u64) -> Result<(), OperationError> {
+fn plan_absorbs(
+    lim: &Limits,
+    s: &mut AbsorbScratch,
+    coefs: bool,
+    members: u32,
+    budget: u64,
+    least: u32,
+    shift: u32,
+) -> Result<(), OperationError> {
     let AbsorbScratch {
         small, live, flags, start, records, groups, members: mem, entries, order, mark, candidates: cands, table, plan, drops, ..
     } = s;
@@ -565,11 +674,11 @@ fn plan_absorbs(lim: &Limits, s: &mut AbsorbScratch, coefs: bool, members: u32, 
             }
         }
         work += ents.len() as u64;
-        if repeats || flags[v] & REPEATS != 0 || lv < MIN_CONTEXT || best <= u32::from(ents[seed].1 != NONE) {
+        if repeats || flags[v] & REPEATS != 0 || lv < least || best <= u32::from(ents[seed].1 != NONE) {
             continue;
         }
         stats::add(stats::LOOKUPS, 1);
-        let cap = MAX_ABSORBED_PAIRS.min(lv);
+        let cap = MAX_ABSORBED_PAIRS.min(lv.saturating_mul(1 << shift));
         let e = ents[seed];
         let g = groups[e.0 as usize];
         let cv = records[e.2 as usize].coef;
@@ -906,13 +1015,15 @@ pub(super) mod stats {
     pub(crate) const STOPS: usize = 16;
     pub(crate) const VISITS: usize = 17;
     pub(crate) const SPARSE: usize = 18;
-    const NAMES: [&str; 19] = [
+    pub(crate) const SAMPLED: usize = 19;
+    pub(crate) const REFUSED: usize = 20;
+    const NAMES: [&str; 21] = [
         "calls", "scanned", "absorbs", "dropped", "copies", "skips", "search", "write", "refix", "twin", "plan", "lookups", "tries",
-        "head", "place", "gated", "stops", "visits", "sparse",
+        "head", "place", "gated", "stops", "visits", "sparse", "sampled", "refused",
     ];
 
     thread_local! {
-        static SWEEP: RefCell<(u64, [u64; 19])> = const { RefCell::new((0, [0; 19])) };
+        static SWEEP: RefCell<(u64, [u64; 21])> = const { RefCell::new((0, [0; 21])) };
         static FD: RefCell<Option<std::fs::File>> = RefCell::new(open());
     }
 
@@ -1029,6 +1140,8 @@ pub(super) mod stats {
     pub(crate) const STOPS: usize = 16;
     pub(crate) const VISITS: usize = 17;
     pub(crate) const SPARSE: usize = 18;
+    pub(crate) const SAMPLED: usize = 19;
+    pub(crate) const REFUSED: usize = 20;
 
     #[inline(always)]
     pub(crate) fn clock() -> u64 {

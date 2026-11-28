@@ -1,7 +1,7 @@
 //! Absorption: the plan on contexts written by hand, and diagrams reduced
 //! with it against the same diagrams reduced without.
 
-use super::{AbsorbScratch, GATE, Gate, plan, read_node, start_read};
+use super::{AbsorbScratch, GATE, Gate, SAMPLE, Sample, plan, read_node, start_read};
 use crate::diagram::{ChildPair, NodeIdx};
 use crate::Engine;
 use crate::diagram::Tdd;
@@ -13,6 +13,9 @@ thread_local! {
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SPARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCED_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
+    static FORCED_SAMPLE: std::cell::Cell<Option<Sample>> = const { std::cell::Cell::new(None) };
+    /// Samples searched: refused, passed, passed and then written.
+    static SAMPLES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 /// Count a pass of absorbs written.
@@ -32,6 +35,30 @@ pub(super) fn forced_gate() -> Option<Gate> {
 
 fn force_gate(gate: Gate) {
     FORCED_GATE.with(|g| g.set(Some(gate)));
+}
+
+/// Count a sample searched: 0 refused, 1 passed, 2 passed and written.
+pub(super) fn note_sample(outcome: usize) {
+    SAMPLES.with(|n| {
+        let mut c = n.get();
+        c[outcome] += 1;
+        n.set(c);
+    });
+}
+
+/// The sample [`force_sample`] set on this thread, if any.
+pub(super) fn forced_sample() -> Option<Sample> {
+    FORCED_SAMPLE.with(std::cell::Cell::get)
+}
+
+fn force_sample(sample: Sample) {
+    FORCED_SAMPLE.with(|g| g.set(Some(sample)));
+}
+
+/// A sample taken on small diagrams, one parent node in `2^min_shift` or
+/// fewer, that refuses below `refuse_per_mille`.
+fn small_sample(min_shift: u32, refuse_per_mille: u64) -> Sample {
+    Sample { min_pairs: 0, pairs_per_child: 1, min_nodes: 1, min_shift, max_shift: 4, refuse_per_mille }
 }
 
 /// A gate that searches every side and writes nearly every pass, so that
@@ -56,7 +83,7 @@ fn planned(nodes: &[(&[(u32, u32)], u8)]) -> AbsorbScratch {
             read_node::<true>(&lim, &mut s, i, pairs, None).unwrap();
         }
     }
-    plan(&lim, &mut s, false, 0, |k| usize::from(nodes[k].1)).unwrap();
+    plan(&lim, &mut s, false, 0, 0, |k| usize::from(nodes[k].1)).unwrap();
     s
 }
 
@@ -120,6 +147,27 @@ fn the_gate_wants_dense_parents_and_a_fifth_dropped() {
     assert!(!GATE.pays(199, 0, 1000));
     assert!(GATE.pays(300, 50, 1000));
     assert!(!GATE.pays(300, 51, 1000));
+}
+
+/// A side is sampled from 65536 live parent pairs at one parent node in
+/// 4 to 16, 8 parent pairs a child node and 64 parent nodes at least; a
+/// sample is refused under 150 dropped per mille read.
+#[test]
+fn the_sample_wants_large_parents_and_refuses_under_150_per_mille() {
+    let parent_nodes = 64 << 4;
+    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 9), Some(4));
+    assert_eq!(SAMPLE.shift((1 << 16) - 1, parent_nodes, 1), None);
+    // 2^16 pairs over 8 · 2^11 child nodes: 1 node in 4.
+    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 11), Some(2));
+    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, (1 << 11) + 1), None);
+    assert_eq!(SAMPLE.shift(1 << 20, 64 * 8, 1), Some(3));
+    assert_eq!(SAMPLE.shift(1 << 20, 64 * 4 - 1, 1), None);
+    assert!(SAMPLE.refuses(149, 1000));
+    assert!(!SAMPLE.refuses(150, 1000));
+    assert!(SAMPLE.refuses(0, 1));
+    // One node in 2^k: about that share of a large level.
+    let kept = (0..1 << 16).filter(|&i| super::sampled(i, 4)).count();
+    assert!((3800..4400).contains(&kept), "{kept} of 65536 sampled at 1 in 16");
 }
 
 /// Random contexts: every absorbed node is no absorber before it is
@@ -239,6 +287,38 @@ fn absorbing_keeps_the_model_count() {
     let written = WRITTEN.with(std::cell::Cell::get) - before;
     eprintln!("{written} passes of absorbs written");
     assert!(written > 0, "no absorb fired");
+}
+
+/// Under the loose gate searching sides of a parent pair a child node or
+/// more, each of them sampled and the sample refusing: nothing is written,
+/// and the diagrams reduce as without absorption.
+#[test]
+fn a_refusing_sample_writes_nothing() {
+    force_gate(Gate { min_density: 1, ..LOOSE });
+    force_sample(small_sample(0, 1001));
+    let (written, samples) = (WRITTEN.with(std::cell::Cell::get), SAMPLES.with(std::cell::Cell::get));
+    absorb_rounds(&mut |round, name, [off, on]| assert_same_shape(off, on, &format!("round {round} {name}")));
+    let now = SAMPLES.with(std::cell::Cell::get);
+    assert_eq!(WRITTEN.with(std::cell::Cell::get), written, "a pass written");
+    assert!(now[0] > samples[0], "no sample refused");
+    assert_eq!(now[1], samples[1], "a sample passed");
+}
+
+/// Under the loose gate, a sample that passes every side whose sample plans
+/// an absorb: the whole search runs and writes, with equal model counts.
+#[test]
+fn a_passing_sample_lets_the_whole_search_write() {
+    force_gate(LOOSE);
+    force_sample(small_sample(1, 0));
+    let (written, samples) = (WRITTEN.with(std::cell::Cell::get), SAMPLES.with(std::cell::Cell::get));
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
+    let now = SAMPLES.with(std::cell::Cell::get);
+    eprintln!("samples refused {}, passed {}, then written {}", now[0] - samples[0], now[1] - samples[1], now[2] - samples[2]);
+    assert!(now[2] > samples[2], "no pass written after a sample");
+    assert!(WRITTEN.with(std::cell::Cell::get) > written, "no pass written");
 }
 
 /// The same diagrams under the library's gate: their parent levels are too
