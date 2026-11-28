@@ -986,11 +986,13 @@ fn slot(g: usize, u: u32, bits: u32) -> usize {
 }
 
 /// Inserts the live members of group `gi` (`run` in `mem`) into the table,
-/// flagging a node that has two members there.
+/// flagging a node that has two members there. A repeated member is not
+/// inserted: each copy would lengthen the probe chain of the next, k members
+/// of one node costing k^2/2 probes, and a flagged node is never looked up.
 #[inline(never)]
 fn index_group(table: &mut [u32], bits: u32, gi: usize, run: std::ops::Range<usize>, mem: &[(u32, u32)], flags: &mut [u8]) {
     let mask = (1usize << bits) - 1;
-    for idx in run.clone() {
+    'members: for idx in run.clone() {
         let u = mem[idx].0;
         if u == NONE {
             continue;
@@ -1000,6 +1002,7 @@ fn index_group(table: &mut [u32], bits: u32, gi: usize, run: std::ops::Range<usi
             let x = table[h] as usize - 1;
             if run.contains(&x) && mem[x].0 == u {
                 flags[u as usize] |= REPEATS;
+                continue 'members;
             }
             h = (h + 1) & mask;
         }
