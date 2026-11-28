@@ -186,9 +186,9 @@ fn a_one_node_parent_under_its_share_writes_nothing() {
 
 /// A side is sampled from 65536 live parent pairs at one parent node in
 /// 4 to 16, 8 parent pairs a child node and 64 parent nodes at least; a
-/// sample is refused under 150 dropped per mille read.
+/// sample is refused under 250 dropped per mille read.
 #[test]
-fn the_sample_wants_large_parents_and_refuses_under_150_per_mille() {
+fn the_sample_wants_large_parents_and_refuses_under_250_per_mille() {
     let parent_nodes = 64 << 4;
     assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 9), Some(4));
     assert_eq!(SAMPLE.shift((1 << 16) - 1, parent_nodes, 1), None);
@@ -197,8 +197,8 @@ fn the_sample_wants_large_parents_and_refuses_under_150_per_mille() {
     assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, (1 << 11) + 1), None);
     assert_eq!(SAMPLE.shift(1 << 20, 64 * 8, 1), Some(3));
     assert_eq!(SAMPLE.shift(1 << 20, 64 * 4 - 1, 1), None);
-    assert!(SAMPLE.refuses(149, 1000));
-    assert!(!SAMPLE.refuses(150, 1000));
+    assert!(SAMPLE.refuses(249, 1000));
+    assert!(!SAMPLE.refuses(250, 1000));
     assert!(SAMPLE.refuses(0, 1));
     // One node in 2^k: about that share of a large level.
     let kept = (0..1 << 16).filter(|&i| super::sampled(i, 4)).count();

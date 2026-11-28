@@ -128,12 +128,15 @@ struct Sample {
     min_shift: u32,
     max_shift: u32,
     /// Below this yield, per mille of the pairs the sample read and with
-    /// copies not counted, the side is refused.
+    /// copies not counted, the side is refused. Set above the write bar
+    /// [`YIELD_PER_MILLE`]: the sample's yield bounds the plan's from above,
+    /// yet at a bar of 150 the sides whose sample yielded 150 to 200 paid a
+    /// whole search for a pass that was never written.
     refuse_per_mille: u64,
 }
 
 const SAMPLE: Sample =
-    Sample { min_pairs: 1 << 16, pairs_per_child: 8, min_nodes: 64, min_shift: 2, max_shift: 4, refuse_per_mille: 150 };
+    Sample { min_pairs: 1 << 16, pairs_per_child: 8, min_nodes: 64, min_shift: 2, max_shift: 4, refuse_per_mille: 250 };
 
 impl Sample {
     /// [`SAMPLE`], or the sample a test set on this thread.
