@@ -154,6 +154,8 @@ const REPEATS: u8 = 2;
 const ABSORBER: u8 = 4;
 const TARGET: u8 = 8;
 const ABSORBING: u8 = 16;
+/// Absorbed in this pass, so some of its members are dead.
+const DIED: u8 = 32;
 
 /// In a child node's live count while the parent is read: one of its pairs
 /// is alone in its group, so its context is in no other node's.
@@ -197,6 +199,8 @@ pub(crate) struct AbsorbScratch {
     sib: Vec<u64>,
     extra: rustc_hash::FxHashMap<u32, u64>,
     records: Vec<Record>,
+    /// A parent node's coefficients where they cross a chunk of the column.
+    run: Vec<PairCount>,
     /// Per group, its pairs and its parent node, while the parent is read.
     gsize: Vec<u32>,
     gparent: Vec<u32>,
@@ -242,6 +246,7 @@ impl crate::execution::pool::Buffers for AbsorbScratch {
         visit(&mut self.start);
         visit(&mut self.sib);
         visit(&mut self.records);
+        visit(&mut self.run);
         visit(&mut self.gsize);
         visit(&mut self.gparent);
         visit(&mut self.groups);
@@ -486,9 +491,18 @@ fn read_node<const LEFT: bool>(
         lim.try_resize(&mut s.gsize, to, 0)?;
         lim.try_resize(&mut s.gparent, to, 0)?;
     }
-    let AbsorbScratch { live, sib, extra, records, gsize, gparent, ng: next, open, .. } = s;
-    let stamp = (i as u64 + 1) << 32;
+    let AbsorbScratch { live, sib, extra, records, gsize, gparent, run, open, .. } = s;
+    let (live, sib): (&mut [u32], &mut [u64]) = (live, sib);
+    let coefs = match coefs {
+        Some((column, at)) => column.run_of(at, k, run),
+        None => &[][..],
+    };
     let records = &mut records[nr..nr + k];
+    // This node's groups are `ng..ng + m`, a sibling's cell holding its
+    // group's offset there.
+    let (gsize, gparent) = (&mut gsize[ng..ng + k], &mut gparent[ng..ng + k]);
+    let stamp = (i as u64 + 1) << 32;
+    let mut m = 0;
     for (pos, (p, r)) in pairs.iter().zip(records.iter_mut()).enumerate() {
         let (t, sg) = side(p);
         let cell = match sib.get_mut(sg as usize) {
@@ -496,32 +510,29 @@ fn read_node<const LEFT: bool>(
             None => extra.entry(sg).or_insert(0),
         };
         let g = if *cell & !0xFFFF_FFFF == stamp {
-            *cell as u32 as usize
-        } else {
-            let g = *next;
-            *next += 1;
-            gsize[g] = 0;
-            gparent[g] = i as u32;
-            *cell = stamp | g as u64;
+            let g = *cell as u32 as usize;
+            gsize[g] += 1;
             g
+        } else {
+            *cell = stamp | m as u64;
+            gsize[m] = 1;
+            gparent[m] = i as u32;
+            m += 1;
+            m - 1
         };
-        gsize[g] += 1;
         live[t as usize] += 1;
-        *r = Record { node: t, group: g as u32, pos: pos as u32, coef: 1 };
-    }
-    if let Some((column, at)) = coefs {
-        for (pos, r) in records.iter_mut().enumerate() {
-            r.coef = column.get(at + pos);
-        }
+        let coef = coefs.get(pos).copied().unwrap_or(1);
+        *r = Record { node: t, group: (ng + g) as u32, pos: pos as u32, coef };
     }
     for r in records.iter() {
-        if gsize[r.group as usize] < 2 {
+        if gsize[r.group as usize - ng] < 2 {
             let l = &mut live[r.node as usize];
             *open -= usize::from(*l & LONE == 0);
             *l |= LONE;
         }
     }
     s.nr += k;
+    s.ng += m;
     Ok(())
 }
 
@@ -600,6 +611,8 @@ fn plan(
     s.cursor.extend_from_slice(&s.start[..n]);
     {
         let AbsorbScratch { records, gsize, groups, members, entries, cursor, flags, .. } = s;
+        let (gsize, groups, members) = (gsize.as_slice(), groups.as_mut_slice(), members.as_mut_slice());
+        let (entries, cursor, flags) = (entries.as_mut_slice(), cursor.as_mut_slice(), flags.as_slice());
         for (ri, r) in records[..nr].iter().enumerate() {
             if gsize[r.group as usize] < 2 {
                 continue;
@@ -647,8 +660,11 @@ fn plan_absorbs(
     let AbsorbScratch {
         small, live, flags, start, records, groups, members: mem, entries, order, mark, candidates: cands, table, plan, drops, ..
     } = s;
-    let hash = |g: usize, u: u32, bits: u32| ((((g as u64) << 32) | u64::from(u)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
-    let dead = |mem: &[(u32, u32)], e: &(u32, u32, u32)| e.1 != NONE && mem[e.1 as usize].0 == NONE;
+    let (small, live, flags, start) = (small.as_slice(), live.as_mut_slice(), flags.as_mut_slice(), start.as_slice());
+    let (records, groups, mem) = (records.as_slice(), groups.as_mut_slice(), mem.as_mut_slice());
+    let (entries, mark) = (entries.as_slice(), mark.as_mut_slice());
+    let coefs = Coefs { records, on: coefs };
+    let coef = |r: u32| coefs.of(r);
     let (mut bits, mut tok, mut vtok) = (0u32, 0u32, 0u32);
     let mut work = 0u64;
     for &(_, v) in order.iter() {
@@ -659,20 +675,9 @@ fn plan_absorbs(
         let v = v as usize;
         let ents = &entries[start[v] as usize..start[v + 1] as usize];
         vtok += 1;
-        let (mut lv, mut seed, mut best, mut repeats) = (0u32, usize::MAX, u32::MAX, false);
-        for (j, e) in ents.iter().enumerate() {
-            if dead(mem, e) {
-                continue;
-            }
-            let g = &mut groups[e.0 as usize];
-            repeats |= g.seen == vtok;
-            g.seen = vtok;
-            lv += 1;
-            if g.live < best {
-                best = g.live;
-                seed = j;
-            }
-        }
+        let died = flags[v] & DIED != 0;
+        let (lv, seed, best, repeats) =
+            if died { scan_entries::<true>(ents, groups, mem, vtok) } else { scan_entries::<false>(ents, groups, mem, vtok) };
         work += ents.len() as u64;
         if repeats || flags[v] & REPEATS != 0 || lv < least || best <= u32::from(ents[seed].1 != NONE) {
             continue;
@@ -681,32 +686,13 @@ fn plan_absorbs(
         let cap = MAX_ABSORBED_PAIRS.min(lv.saturating_mul(1 << shift));
         let e = ents[seed];
         let g = groups[e.0 as usize];
-        let cv = records[e.2 as usize].coef;
+        let cv = coef(e.2);
         tok += 2;
         cands.clear();
         let run = g.start as usize..(g.start + g.len) as usize;
         work += run.len() as u64;
-        let mut twice = false;
-        for &(u, r) in &mem[run] {
-            if u == NONE || u as usize == v {
-                continue;
-            }
-            let ui = u as usize;
-            if flags[ui] & (ABSORBER | REPEATS) != 0 || u32::from(small[ui]) > cap || live[ui] <= lv {
-                continue;
-            }
-            if mark[ui] == tok || mark[ui] == tok + 1 {
-                flags[ui] |= REPEATS;
-                twice = true;
-                continue;
-            }
-            if coefs && records[r as usize].coef != cv {
-                mark[ui] = tok + 1;
-                continue;
-            }
-            mark[ui] = tok;
-            lim.try_push(cands, u)?;
-        }
+        let seeds = Seeds { v: v as u32, cap, lv, tok, cv };
+        let twice = seed_candidates(lim, &mem[run], seeds, Nodes { flags, small, live, mark }, coefs, cands)?;
         if twice {
             cands.retain(|&u| {
                 if flags[u as usize] & REPEATS != 0 {
@@ -721,30 +707,21 @@ fn plan_absorbs(
             if cands.is_empty() {
                 break;
             }
-            if j == seed || dead(mem, e) {
+            if j == seed || died && dead(mem, e) {
                 continue;
             }
             let gi = e.0 as usize;
             let g = groups[gi];
-            let cv = records[e.2 as usize].coef;
+            let cv = coef(e.2);
             let run = g.start as usize..(g.start + g.len) as usize;
             if run.len() <= 4 * cands.len() + 8 {
                 work += run.len() as u64;
                 tok += 2;
-                for &(u, r) in &mem[run] {
-                    if u == NONE {
-                        continue;
-                    }
-                    let ui = u as usize;
-                    let x = mark[ui];
-                    if x == tok - 2 {
-                        mark[ui] = if !coefs || records[r as usize].coef == cv { tok } else { tok + 1 };
-                    } else if x == tok || x == tok + 1 {
-                        flags[ui] |= REPEATS;
-                        mark[ui] = 0;
-                    }
+                match mark_run(&mem[run], mark, flags, tok, cv, coefs) {
+                    0 => cands.clear(),
+                    held if held == cands.len() => {}
+                    _ => cands.retain(|&u| mark[u as usize] == tok),
                 }
-                cands.retain(|&u| mark[u as usize] == tok);
                 continue;
             }
             if bits == 0 {
@@ -756,21 +733,7 @@ fn plan_absorbs(
             if !g.indexed {
                 groups[gi].indexed = true;
                 work += 2 * run.len() as u64;
-                for idx in run.clone() {
-                    let u = mem[idx].0;
-                    if u == NONE {
-                        continue;
-                    }
-                    let mut h = hash(gi, u, bits);
-                    while table[h] != 0 {
-                        let x = table[h] as usize - 1;
-                        if run.contains(&x) && mem[x].0 == u {
-                            flags[u as usize] |= REPEATS;
-                        }
-                        h = (h + 1) & mask;
-                    }
-                    table[h] = idx as u32 + 1;
-                }
+                index_group(table, bits, gi, run.clone(), mem, flags);
             }
             work += 4 * cands.len() as u64;
             cands.retain(|&u| {
@@ -778,7 +741,7 @@ fn plan_absorbs(
                     mark[u as usize] = 0;
                     return false;
                 }
-                let mut h = hash(gi, u, bits);
+                let mut h = slot(gi, u, bits);
                 loop {
                     let x = table[h] as usize;
                     if x == 0 {
@@ -786,7 +749,7 @@ fn plan_absorbs(
                         return false;
                     }
                     if run.contains(&(x - 1)) && mem[x - 1].0 == u {
-                        if !coefs || records[mem[x - 1].1 as usize].coef == cv {
+                        if coef(mem[x - 1].1) == cv {
                             return true;
                         }
                         mark[u as usize] = 0;
@@ -802,7 +765,7 @@ fn plan_absorbs(
         // Every candidate left holds each live entry of `v`: its pair there
         // is dropped, and its member dies.
         for e in ents {
-            if dead(mem, e) {
+            if died && dead(mem, e) {
                 continue;
             }
             let gi = e.0 as usize;
@@ -810,19 +773,13 @@ fn plan_absorbs(
             let run = g.start as usize..(g.start + g.len) as usize;
             if run.len() <= 4 * cands.len() + 8 || !g.indexed {
                 work += run.len() as u64;
-                for m in &mut mem[run] {
-                    if m.0 != NONE && mark[m.0 as usize] == tok {
-                        lim.try_push(drops, (g.parent, records[m.1 as usize].pos))?;
-                        m.0 = NONE;
-                        groups[gi].live -= 1;
-                    }
-                }
+                groups[gi].live -= drop_run(lim, &mut mem[run], mark, tok, g.parent, records, drops)?;
                 continue;
             }
             let mask = (1usize << bits) - 1;
             work += 4 * cands.len() as u64;
             for &u in cands.iter() {
-                let mut h = hash(gi, u, bits);
+                let mut h = slot(gi, u, bits);
                 loop {
                     let x = table[h] as usize - 1;
                     if run.contains(&x) && mem[x].0 == u {
@@ -838,12 +795,196 @@ fn plan_absorbs(
         for &u in cands.iter() {
             lim.try_push(plan, (v as u32, u))?;
             live[u as usize] -= lv;
+            flags[u as usize] |= DIED;
         }
         tok += 2;
         flags[v] |= ABSORBER;
     }
     stats::add(stats::VISITS, work);
     Ok(())
+}
+
+/// Where a member's coefficient is read: the records where the parent level
+/// has a column, else 1.
+#[derive(Clone, Copy)]
+struct Coefs<'a> {
+    records: &'a [Record],
+    on: bool,
+}
+
+impl Coefs<'_> {
+    #[inline(always)]
+    fn of(self, record: u32) -> PairCount {
+        if self.on { self.records[record as usize].coef } else { 1 }
+    }
+}
+
+/// Whether entry `e`'s own member has died: the node was absorbed there.
+#[inline(always)]
+fn dead(mem: &[(u32, u32)], e: &(u32, u32, u32)) -> bool {
+    e.1 != NONE && mem[e.1 as usize].0 == NONE
+}
+
+/// An absorbing node's live entries (all of them unless `DIED`): their
+/// number, the one whose group has fewest live members and that number, and
+/// whether two lie in one group, found by stamping each group with `vtok`.
+#[inline(never)]
+fn scan_entries<const DIED: bool>(
+    ents: &[(u32, u32, u32)],
+    groups: &mut [Group],
+    mem: &[(u32, u32)],
+    vtok: u32,
+) -> (u32, usize, u32, bool) {
+    let (mut lv, mut seed, mut best, mut repeats) = (0u32, usize::MAX, u32::MAX, false);
+    for (j, e) in ents.iter().enumerate() {
+        if DIED && dead(mem, e) {
+            continue;
+        }
+        let g = &mut groups[e.0 as usize];
+        repeats |= g.seen == vtok;
+        g.seen = vtok;
+        lv += 1;
+        if g.live < best {
+            best = g.live;
+            seed = j;
+        }
+    }
+    (lv, seed, best, repeats)
+}
+
+/// The absorbing node `v` with `lv` live entries, and its seed entry's
+/// coefficient `cv`; `tok` marks a candidate, `tok + 1` a node met with
+/// another coefficient.
+#[derive(Clone, Copy)]
+struct Seeds {
+    v: u32,
+    cap: u32,
+    lv: u32,
+    tok: u32,
+    cv: PairCount,
+}
+
+/// The per child node arrays the seed reads and marks.
+struct Nodes<'a> {
+    flags: &'a mut [u8],
+    small: &'a [u8],
+    live: &'a [u32],
+    mark: &'a mut [u32],
+}
+
+/// Pushes to `cands` the members of the seed's group that may be absorbed
+/// into `v`, marking them. Says whether a node was met twice (it is flagged
+/// and stays in `cands`).
+#[inline(never)]
+fn seed_candidates(
+    lim: &Limits,
+    run: &[(u32, u32)],
+    sd: Seeds,
+    n: Nodes<'_>,
+    coefs: Coefs<'_>,
+    cands: &mut Vec<u32>,
+) -> Result<bool, OperationError> {
+    let Nodes { flags, small, live, mark } = n;
+    let tok = sd.tok;
+    let mut twice = false;
+    for &(u, r) in run {
+        if u == NONE || u == sd.v {
+            continue;
+        }
+        let ui = u as usize;
+        if flags[ui] & (ABSORBER | REPEATS) != 0 || u32::from(small[ui]) > sd.cap || live[ui] <= sd.lv {
+            continue;
+        }
+        if mark[ui] == tok || mark[ui] == tok + 1 {
+            flags[ui] |= REPEATS;
+            twice = true;
+            continue;
+        }
+        if coefs.of(r) != sd.cv {
+            mark[ui] = tok + 1;
+            continue;
+        }
+        mark[ui] = tok;
+        lim.try_push(cands, u)?;
+    }
+    Ok(twice)
+}
+
+/// Reads a group whole: a candidate (marked `tok - 2`) with a member of
+/// coefficient `cv` here is marked `tok`, one with another `tok + 1`, and a
+/// node met twice is flagged and unmarked. Says how many nodes end marked
+/// `tok`.
+#[inline(never)]
+fn mark_run(run: &[(u32, u32)], mark: &mut [u32], flags: &mut [u8], tok: u32, cv: PairCount, coefs: Coefs<'_>) -> usize {
+    let mut held = 0usize;
+    for &(u, r) in run {
+        if u == NONE {
+            continue;
+        }
+        let ui = u as usize;
+        let x = mark[ui];
+        if x == tok - 2 {
+            let holds = coefs.of(r) == cv;
+            mark[ui] = if holds { tok } else { tok + 1 };
+            held += usize::from(holds);
+        } else if x == tok || x == tok + 1 {
+            held -= usize::from(x == tok);
+            flags[ui] |= REPEATS;
+            mark[ui] = 0;
+        }
+    }
+    held
+}
+
+/// The first table slot of node `u` in group `g`, in a table of `2^bits`.
+#[inline(always)]
+fn slot(g: usize, u: u32, bits: u32) -> usize {
+    ((((g as u64) << 32) | u64::from(u)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
+}
+
+/// Inserts the live members of group `gi` (`run` in `mem`) into the table,
+/// flagging a node that has two members there.
+#[inline(never)]
+fn index_group(table: &mut [u32], bits: u32, gi: usize, run: std::ops::Range<usize>, mem: &[(u32, u32)], flags: &mut [u8]) {
+    let mask = (1usize << bits) - 1;
+    for idx in run.clone() {
+        let u = mem[idx].0;
+        if u == NONE {
+            continue;
+        }
+        let mut h = slot(gi, u, bits);
+        while table[h] != 0 {
+            let x = table[h] as usize - 1;
+            if run.contains(&x) && mem[x].0 == u {
+                flags[u as usize] |= REPEATS;
+            }
+            h = (h + 1) & mask;
+        }
+        table[h] = idx as u32 + 1;
+    }
+}
+
+/// Drops the pairs of the members of a group marked `tok`, read whole, and
+/// kills those members. Says how many.
+#[inline(never)]
+fn drop_run(
+    lim: &Limits,
+    run: &mut [(u32, u32)],
+    mark: &[u32],
+    tok: u32,
+    parent: u32,
+    records: &[Record],
+    drops: &mut Vec<(u32, u32)>,
+) -> Result<u32, OperationError> {
+    let mut n = 0;
+    for m in run {
+        if m.0 != NONE && mark[m.0 as usize] == tok {
+            lim.try_push(drops, (parent, records[m.1 as usize].pos))?;
+            m.0 = NONE;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Replays the plan in `s` against the contexts read afresh from the parent
