@@ -118,6 +118,8 @@ pub struct ContentTwinSchedule {
     pub(crate) next_scan_at_nodes: u64,
     /// What the last sampled scan measured.
     pub(crate) last_sample_yield: Option<f64>,
+    /// Whether the last reduction through this schedule scanned.
+    pub(crate) last_scanned: bool,
 }
 
 impl ContentTwinSchedule {
@@ -129,6 +131,15 @@ impl ContentTwinSchedule {
     #[must_use]
     pub fn last_sample_yield(&self) -> Option<f64> {
         self.last_sample_yield
+    }
+
+    /// Whether the last reduction run through this schedule ran a
+    /// content-twin scan, whole or stopped after its sample. `false` when
+    /// the diagram had no marginal level or the schedule declined the scan
+    /// because the diagram had not yet grown to the size it set.
+    #[must_use]
+    pub fn last_scanned(&self) -> bool {
+        self.last_scanned
     }
 }
 

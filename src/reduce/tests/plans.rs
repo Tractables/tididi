@@ -53,7 +53,12 @@ fn the_adaptive_policy_reaches_the_fresh_policy_s_diagram() {
     eng.reduce(&mut adaptive, ReductionPlan::Full(ContentTwinPolicy::Adaptive(&mut schedule))).unwrap();
     assert_canonical(&adaptive);
     assert_eq!(schedule.next_scan_at_nodes, 0, "a small diagram is scanned on every call");
+    assert!(schedule.last_scanned());
     assert_same_shape(&fresh, &adaptive, "fresh against adaptive");
+    let mut plain = compile_clauses(&Home::new(Vtree::balanced(5)), &[vec![1, 2, 3], vec![-2, 4], vec![3, -5]]);
+    assert!(!plain.has_marginal_level());
+    eng.reduce(&mut plain, ReductionPlan::Full(ContentTwinPolicy::Adaptive(&mut schedule))).unwrap();
+    assert!(!schedule.last_scanned(), "a diagram with no marginal level is not scanned");
 }
 
 /// A sampled scan whose bar any sample clears is the adaptive scan; one whose

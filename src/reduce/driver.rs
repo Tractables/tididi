@@ -90,7 +90,13 @@ impl<'a> Reduction<'a> {
         done
     }
 
-    fn run_passes(&mut self, plan: ReductionPlan<'_>, scope: PruneScope) -> Result<(), OperationError> {
+    fn run_passes(&mut self, mut plan: ReductionPlan<'_>, scope: PruneScope) -> Result<(), OperationError> {
+        // What a schedule reports is about this reduction even where it
+        // returns before its scan.
+        if let ReductionPlan::Full(ContentTwinPolicy::Adaptive(schedule) | ContentTwinPolicy::Sampled { schedule, .. }) = &mut plan {
+            schedule.last_sample_yield = None;
+            schedule.last_scanned = false;
+        }
         let _op = self.eng.limits().enter()?;
         // A certified diagram with nothing owed is at the fixpoint of every
         // pass below, so there is nothing to run.
@@ -302,7 +308,6 @@ impl<'a> Reduction<'a> {
     /// from its yield. Returns whether a scan, stopped after its sample or
     /// not, ran.
     fn scan_if_due(&mut self, schedule: &mut ContentTwinSchedule, sample: Option<(f64, usize)>) -> Result<bool, OperationError> {
-        schedule.last_sample_yield = None;
         if !self.marginal() { return Ok(false); }
         let before: u64 = self.tdd.levels.iter().map(|l| l.nodes().len() as u64).sum();
         if self.tdd.weight_table().is_some() || before <= CONTENT_SCAN_MAX_NODES || before >= schedule.next_scan_at_nodes {
@@ -313,6 +318,7 @@ impl<'a> Reduction<'a> {
                 let growth = (1.0 + SCAN_GROWTH_PER_YIELD * before as f64 / removed).clamp(SCAN_GROWTH_MIN, SCAN_GROWTH_MAX);
                 (before as f64 * growth) as u64
             } else { 0 };
+            schedule.last_scanned = true;
             return Ok(true);
         }
         Ok(false)
