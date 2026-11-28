@@ -728,6 +728,21 @@ pub(crate) fn conjoin_onto<'a>(
         });
         return placed.map_err(|(error, f)| AndRefused { error: extend::operation_error(error), f: back(f, f_given), g });
     }
+    // `conjoin_kept` conjoins summed-out operands placed, through borrows;
+    // placed copies of borrowed operands are this call's to consume.
+    let marginal = |t: &Tdd| t.levels.iter().any(|l| l.is_marginal());
+    if let (Some(f_given), Some(g_given)) = (f_given, g_given)
+        && !f_viewed
+        && !g_viewed
+        && (marginal(&f) || marginal(&g))
+    {
+        let (mut f, mut g) = (f, g);
+        fill_free_cow(&mut f, free.f);
+        fill_free_cow(&mut g, free.g);
+        let refused = |error| AndRefused { error, f: Cow::Borrowed(f_given), g: Cow::Borrowed(g_given) };
+        begin_phase(eng, begun).map_err(refused)?;
+        return eng.and(f, g).map_err(refused);
+    }
     let mut f_view = match view_of(eng, &f, into, f_plan.as_ref(), f_viewed) {
         Ok(view) => view,
         Err(error) => return refuse(error, f, g),
