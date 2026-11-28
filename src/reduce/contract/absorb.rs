@@ -17,7 +17,9 @@
 //! larger. A pass is written only where the parent pairs
 //! it drops, less [`COPY_WEIGHT_PCT`] percent of the pairs it may copy, are
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
-//! pass written costs a twin fixpoint over the parent. On a large parent
+//! pass written costs a twin fixpoint over the parent. A parent level of one
+//! node has its own bars ([`LONE_MIN_DENSITY`], [`LONE_SHARE_PER_MILLE`]).
+//! On a large parent
 //! level the whole search follows a search over a sample of its nodes
 //! ([`Sample`]), and the side is refused where the sample drops too little.
 //! A (parent level, side) whose pass is not written, or that a sample
@@ -43,6 +45,14 @@ const MAX_ABSORBED_PAIRS: u32 = 16;
 const MAX_BACKOFF: u8 = 6;
 /// The fewest parent pairs a child node of a side searched.
 const MIN_DENSITY: u64 = 24;
+/// [`MIN_DENSITY`] where the parent level has one node.
+const LONE_MIN_DENSITY: u64 = 10;
+/// Where the parent level has one node, the least share of the diagram's
+/// live pairs it holds for a pass to be written, per mille. A pass at a
+/// small root leaves child nodes equal in content but not in context, which
+/// the twin fixpoint, keyed on contexts, does not merge, and every later
+/// operand multiplies them.
+const LONE_SHARE_PER_MILLE: u64 = 10;
 /// The least yield of a pass written, per mille of the parent pairs read.
 const YIELD_PER_MILLE: u64 = 200;
 /// The weight of a pair an absorb may copy against a parent pair it drops,
@@ -52,11 +62,19 @@ const COPY_WEIGHT_PCT: u64 = 200;
 #[derive(Clone, Copy, Debug)]
 struct Gate {
     min_density: u64,
+    lone_min_density: u64,
+    lone_share_per_mille: u64,
     yield_per_mille: u64,
     copy_weight_pct: u64,
 }
 
-const GATE: Gate = Gate { min_density: MIN_DENSITY, yield_per_mille: YIELD_PER_MILLE, copy_weight_pct: COPY_WEIGHT_PCT };
+const GATE: Gate = Gate {
+    min_density: MIN_DENSITY,
+    lone_min_density: LONE_MIN_DENSITY,
+    lone_share_per_mille: LONE_SHARE_PER_MILLE,
+    yield_per_mille: YIELD_PER_MILLE,
+    copy_weight_pct: COPY_WEIGHT_PCT,
+};
 
 impl Gate {
     /// [`GATE`], or the gate a test set on this thread.
@@ -68,10 +86,18 @@ impl Gate {
         GATE
     }
 
-    /// Whether a side whose parent level holds `parent_pairs` live pairs
-    /// and whose child level holds `child_nodes` nodes is searched.
-    fn searches(self, parent_pairs: u64, child_nodes: usize) -> bool {
-        parent_pairs >= self.min_density * child_nodes as u64
+    /// Whether a side whose parent level holds `parent_pairs` live pairs in
+    /// `parent_nodes` nodes and whose child level holds `child_nodes` nodes
+    /// is searched.
+    fn searches(self, parent_pairs: u64, parent_nodes: usize, child_nodes: usize) -> bool {
+        let density = if parent_nodes == 1 { self.lone_min_density } else { self.min_density };
+        parent_pairs >= density * child_nodes as u64
+    }
+
+    /// Whether a parent level of one node holding `parent_pairs` live pairs
+    /// in a diagram of `diagram_pairs` may have a pass written.
+    fn lone_holds_share(self, parent_pairs: u64, diagram_pairs: u64) -> bool {
+        parent_pairs * 1000 >= self.lone_share_per_mille * diagram_pairs
     }
 
     /// Whether a pass that drops `dropped` parent pairs and may copy
@@ -318,7 +344,8 @@ pub(super) fn absorb_at(
             continue;
         }
         let pairs = *parent_pairs.get_or_insert_with(|| tdd.levels[parent.idx()].live_pairs() as u64);
-        if !gate.searches(pairs, tdd.levels[child.idx()].nodes().len()) {
+        let parent_nodes = tdd.levels[parent.idx()].nodes().len();
+        if !gate.searches(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len()) {
             stats::add(stats::SPARSE, 1);
             #[cfg(test)]
             tests::note_sparse();
@@ -331,7 +358,6 @@ pub(super) fn absorb_at(
             stats::add(stats::SKIPS, 1);
             continue;
         }
-        let parent_nodes = tdd.levels[parent.idx()].nodes().len();
         let shift = sample.shift(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len());
         let refused = match shift {
             None => false,
@@ -349,7 +375,10 @@ pub(super) fn absorb_at(
         if found && (cfg!(debug_assertions) || stats::check()) {
             check_plan(tdd, parent, i == 0, s);
         }
-        let taken = found && pays(gate, s);
+        // Last: the diagram's pairs are a walk over the levels.
+        let taken = found
+            && pays(gate, s)
+            && (parent_nodes != 1 || lone_holds_share(gate, pairs, tdd.levels.pair_count() as u64));
         let b = &mut backoff[slot];
         if !taken {
             b[0] = (b[0] + 1).min(MAX_BACKOFF);
@@ -365,6 +394,17 @@ pub(super) fn absorb_at(
         fired[i] = true;
     }
     Ok((fired[0], fired[1]))
+}
+
+/// [`Gate::lone_holds_share`], counted as a pass gated where it fails.
+fn lone_holds_share(gate: Gate, parent_pairs: u64, diagram_pairs: u64) -> bool {
+    let holds = gate.lone_holds_share(parent_pairs, diagram_pairs);
+    if !holds {
+        stats::add(stats::GATED, 1);
+        #[cfg(test)]
+        tests::note_thin();
+    }
+    holds
 }
 
 /// Whether the planned pass drops enough parent pairs for what it read and

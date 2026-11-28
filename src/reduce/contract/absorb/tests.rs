@@ -12,6 +12,7 @@ use crate::test_helpers::{Lcg, assert_same_shape, compile_clauses_on, vtree_shap
 thread_local! {
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SPARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCED_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
     static FORCED_SAMPLE: std::cell::Cell<Option<Sample>> = const { std::cell::Cell::new(None) };
     /// Samples searched: refused, passed, passed and then written.
@@ -26,6 +27,12 @@ pub(super) fn note_written() {
 /// Count a side left unsearched for its parent level's density.
 pub(super) fn note_sparse() {
     SPARSE.with(|n| n.set(n.get() + 1));
+}
+
+/// Count a pass not written for its one-node parent level's share of the
+/// diagram.
+pub(super) fn note_thin() {
+    THIN.with(|n| n.set(n.get() + 1));
 }
 
 /// The gate [`force_gate`] set on this thread, if any.
@@ -63,7 +70,8 @@ fn small_sample(min_shift: u32, refuse_per_mille: u64) -> Sample {
 
 /// A gate that searches every side and writes nearly every pass, so that
 /// small diagrams absorb.
-const LOOSE: Gate = Gate { min_density: 0, yield_per_mille: 5, copy_weight_pct: 133 };
+const LOOSE: Gate =
+    Gate { min_density: 0, lone_min_density: 0, lone_share_per_mille: 0, yield_per_mille: 5, copy_weight_pct: 133 };
 
 /// Plans a pass over child nodes given by their contexts, each its (parent
 /// node, sibling) entries and its pair count: the parent nodes hold the
@@ -139,14 +147,41 @@ fn the_gates_hold() {
 /// the parent pairs it read.
 #[test]
 fn the_gate_wants_dense_parents_and_a_fifth_dropped() {
-    assert!(GATE.searches(240, 10));
-    assert!(!GATE.searches(239, 10));
-    assert!(GATE.searches(0, 0));
+    assert!(GATE.searches(240, 2, 10));
+    assert!(!GATE.searches(239, 2, 10));
+    assert!(GATE.searches(0, 0, 0));
     // Read 1000: 200 net drops pay, 199 do not.
     assert!(GATE.pays(200, 0, 1000));
     assert!(!GATE.pays(199, 0, 1000));
     assert!(GATE.pays(300, 50, 1000));
     assert!(!GATE.pays(300, 51, 1000));
+}
+
+/// A parent level of one node is searched from 10 pairs a child node, and
+/// has a pass written only where it holds 1 % of the diagram's pairs.
+#[test]
+fn a_one_node_parent_wants_10_a_child_node_and_a_hundredth_of_the_diagram() {
+    assert!(GATE.searches(100, 1, 10));
+    assert!(!GATE.searches(99, 1, 10));
+    assert!(!GATE.searches(100, 2, 10));
+    assert!(GATE.lone_holds_share(10, 1000));
+    assert!(!GATE.lone_holds_share(9, 1000));
+    assert!(GATE.lone_holds_share(0, 0));
+}
+
+/// Under the loose gate with a share bar no one-node parent meets: passes
+/// at one-node parents are refused, others written, model counts equal.
+#[test]
+fn a_one_node_parent_under_its_share_writes_nothing() {
+    force_gate(Gate { lone_share_per_mille: 1001, ..LOOSE });
+    let (written, thin) = (WRITTEN.with(std::cell::Cell::get), THIN.with(std::cell::Cell::get));
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
+    let (written, thin) = (WRITTEN.with(std::cell::Cell::get) - written, THIN.with(std::cell::Cell::get) - thin);
+    eprintln!("{written} passes written, {thin} refused at one-node parents");
+    assert!(thin > 0, "no pass refused at a one-node parent");
 }
 
 /// A side is sampled from 65536 live parent pairs at one parent node in
