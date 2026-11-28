@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::view::{Slot, View};
-use super::{conjoin_kept, Operands, VtreeMask};
+use super::{conjoin_kept, AndRefused, Operands, VtreeMask};
 use crate::diagram::Tdd;
 use crate::execution::pool::{Buffers, PoolGuard, PooledScratch, Scratch};
 use crate::limits::{Limits, OperationError};
@@ -195,17 +195,21 @@ impl UnionReader for Reader<'_> {
 
 /// `f ∧ g` on `into`, their union, with `tables` as the reader left them:
 /// each operand read through a view that builds no level
-/// ([`View::passing`]).
+/// ([`View::passing`]), an owned one's levels moved; a refusal hands back
+/// both as given.
+#[expect(clippy::result_large_err, reason = "the refusal hands back what it was given")]
 pub(super) fn conjoin_union<'a>(
     eng: &Engine,
     f: Cow<'a, Tdd>,
     g: Cow<'a, Tdd>,
     into: &Arc<Vtree>,
     tables: &mut UnionTables,
-) -> Result<Tdd, OperationError> {
+) -> Result<Tdd, AndRefused<'a>> {
     let lim = eng.limits();
     let [sf, sg] = &mut tables.sides;
-    lim.gate().poll_each((sf.cone.len() + sg.cone.len()) as u64)?;
+    if let Err(error) = lim.gate().poll_each((sf.cone.len() + sg.cone.len()) as u64) {
+        return Err(AndRefused { error, f, g });
+    }
     let (fp, gp) = (sf.plan(), sg.plan());
     let fv = View::passing(eng, &f, into, &fp, std::mem::take(&mut sf.slots), &sf.passes);
     let gv = View::passing(eng, &g, into, &gp, std::mem::take(&mut sg.slots), &sg.passes);
@@ -223,7 +227,7 @@ pub(super) fn conjoin_union<'a>(
                     }
                 }
             }
-            return Err(error.expect("a view was refused"));
+            return Err(AndRefused { error: error.expect("a view was refused"), f, g });
         }
     };
     let out = conjoin_kept(
@@ -234,8 +238,7 @@ pub(super) fn conjoin_union<'a>(
         Operands { f: Some(&mut fv), g: Some(&mut gv) },
         Operands { f: Some(&fp), g: Some(&gp) },
         Operands { f: sf.passing(), g: sg.passing() },
-    )
-    .map_err(|refused| refused.error);
+    );
     sf.put_back(fp, Some(fv));
     sg.put_back(gp, Some(gv));
     let mut out = out?;

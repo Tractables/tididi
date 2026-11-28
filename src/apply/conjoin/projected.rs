@@ -61,7 +61,7 @@ pub(super) fn conjoin_projections<'a>(eng: &Engine, mut f: Cow<'a, Tdd>, mut g: 
                 return join_at_root(eng, f, &f_map, g, &g_map, f_left, &into);
             }
             if let Some(tables) = tables.as_deref_mut() {
-                return union::conjoin_union(eng, f, g, &into, tables);
+                return union::conjoin_union(eng, f, g, &into, tables).map_err(|refused| refused.error);
             }
             into
         }
@@ -143,7 +143,8 @@ pub(super) fn conjoin_projections_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow
             Ok(Some(LeafSets::Equal(_))) => None,
             Ok(Some(LeafSets::AInB)) => Some(Arc::clone(g.vtree())),
             Ok(Some(LeafSets::BInA)) => Some(Arc::clone(f.vtree())),
-            Ok(Some(LeafSets::Union(_)) | None) => return conjoin_borrowing(eng, f, g),
+            Ok(Some(LeafSets::Union(_))) => return conjoin_borrowing(eng, f, g),
+            Ok(None) => return conjoin_union_kept(eng, f, g),
         };
         let mut out = match into {
             None => conjoin_kept(eng, f, g, Operands::default(), Operands::default(), Operands::default(), Operands::default())?,
@@ -180,6 +181,43 @@ fn conjoin_onto_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>, into: &
     };
     let (f, g) = if f_on_into { (kept, read) } else { (read, kept) };
     Err(AndRefused { error, f, g })
+}
+
+/// [`conjoin_projections`] of plain operands on no region whose leaf sets
+/// are neither equal nor nested, an owned operand read through
+/// [`union::conjoin_union`] with its levels moved; a refusal hands back
+/// both as given.
+#[expect(clippy::result_large_err, reason = "the refusal hands back what it was given")]
+fn conjoin_union_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>) -> Result<Tdd, AndRefused<'a>> {
+    if !union::readable(&f) || !union::readable(&g) {
+        return conjoin_borrowing(eng, f, g);
+    }
+    // `conjoin_projections` charges again what `conjoin_projections_kept` did.
+    eng.limits().charge_work((f.vtree().num_nodes() + g.vtree().num_nodes()) as u64);
+    let swapped = g.vtree().num_leaves() > f.vtree().num_leaves();
+    let (f, g) = if swapped { (g, f) } else { (f, g) };
+    let back = |error, f, g| match swapped {
+        true => AndRefused { error, f: g, g: f },
+        false => AndRefused { error, f, g },
+    };
+    let mut reader = union::Reader::new(eng, (f.vtree(), g.vtree()));
+    let into = match Vtree::leaf_sets_reading(f.vtree(), g.vtree(), Some(&mut reader)) {
+        Ok(LeafSets::Union(into)) => into,
+        Ok(_) => unreachable!("leaf sets neither equal nor nested make a union"),
+        Err(error) => return Err(back(error, f, g)),
+    };
+    let mut tables = reader.into_tables().expect("a union begins the reader");
+    if let Some((f_map, g_map, f_left)) = Vtree::split_at_root(&into, f.vtree(), g.vtree())
+        && joinable(&f)
+        && joinable(&g)
+    {
+        drop(tables);
+        return match join_at_root(eng, Cow::Borrowed(&*f), &f_map, Cow::Borrowed(&*g), &g_map, f_left, &into) {
+            Ok(out) => Ok(out),
+            Err(error) => Err(back(error, f, g)),
+        };
+    }
+    union::conjoin_union(eng, f, g, &into, &mut tables).map_err(|refused| back(refused.error, refused.f, refused.g))
 }
 
 /// [`conjoin_projections`] of borrows of `f` and `g`, which a refusal hands
