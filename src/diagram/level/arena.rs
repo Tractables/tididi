@@ -674,6 +674,98 @@ impl TddLevel {
         Ok(())
     }
 
+    /// Give stored node `idx` the pairs `pairs` with their coefficients,
+    /// words of this level's column, appended at the arena's tail; its old
+    /// range is noted dead. A lone pair of coefficient 1 goes inline, one
+    /// above it takes the ranged form of length 1.
+    ///
+    /// # Errors
+    ///
+    /// `Err(OperationError::OverBudget)` when the arena, the column or the
+    /// range table cannot grow; the node is then as it was.
+    pub(crate) fn append_counted_node(
+        &mut self,
+        lim: &Limits,
+        idx: usize,
+        pairs: &[(ChildPair, crate::diagram::PairCount)],
+    ) -> Result<(), OperationError> {
+        debug_assert!(!pairs.is_empty(), "a node has a pair");
+        let dead = self.arena_pairs_at(idx);
+        if let [(pair, 1)] = pairs {
+            self.nodes.stored_mut()[idx] = EncodedNode::inline(*pair);
+            self.note_dead_pairs(dead);
+            return Ok(());
+        }
+        let counted = pairs.iter().any(|&(_, c)| c > 1);
+        let start = self.pairs.len();
+        let written = (|| {
+            let arena = match counted || self.pairs.counts().is_some() {
+                true => self.pairs.stored_counted_mut().0,
+                false => self.pairs.stored_mut(),
+            };
+            if arena.capacity() - start < pairs.len() {
+                lim.grow(arena, pairs.len())?;
+            }
+            arena.extend(pairs.iter().map(|&(p, _)| p));
+            if counted {
+                let (_, counts) = self.pairs.stored_counted_mut();
+                for (j, &(_, c)) in pairs.iter().enumerate() {
+                    if c > 1 {
+                        counts.set(lim, start + j, c)?;
+                    }
+                }
+            }
+            match pairs.len() {
+                1 => self.ranged_one(lim, start),
+                n => self.try_encode_multi(lim, start, n),
+            }
+        })();
+        match written {
+            Ok(node) => {
+                self.nodes.stored_mut()[idx] = node;
+                self.note_dead_pairs(dead);
+                Ok(())
+            }
+            Err(refused) => {
+                self.pairs.truncate(start);
+                Err(refused)
+            }
+        }
+    }
+
+    /// Drop the pairs of stored node `idx` at the positions `drop`, ascending
+    /// and within the node, keeping the rest in order with their
+    /// coefficients. At least one pair stays.
+    ///
+    /// # Errors
+    ///
+    /// `Err(OperationError::OverBudget)` when a chunk of the column or the
+    /// range table cannot grow; the node must then be discarded with its
+    /// diagram.
+    pub(crate) fn drop_node_pairs_at(&mut self, lim: &Limits, idx: usize, drop: &[u32]) -> Result<(), OperationError> {
+        let range = self.arena_range(self.node(idx).kind()).expect("a node that loses a pair holds two or more");
+        let len = range.len();
+        debug_assert!(drop.len() < len && drop.is_sorted(), "node {idx}: dropping {drop:?} of {len} pairs");
+        let mut kept = 0;
+        let mut d = 0;
+        let (arena, mut counts) = self.pairs.stored_with_counts_mut();
+        for r in 0..len {
+            if drop.get(d) == Some(&(r as u32)) {
+                d += 1;
+                continue;
+            }
+            if kept != r {
+                arena[range.start + kept] = arena[range.start + r];
+                if let Some(counts) = counts.as_deref_mut() {
+                    let c = counts.get(range.start + r);
+                    counts.set(lim, range.start + kept, c)?;
+                }
+            }
+            kept += 1;
+        }
+        self.shrink_counted_node(lim, idx, range, kept)
+    }
+
     /// Add one pair to the node at `idx`, in place.
     ///
     /// The node's pairs stay contiguous: a range already at the arena's tail

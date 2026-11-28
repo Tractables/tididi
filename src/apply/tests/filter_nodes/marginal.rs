@@ -98,10 +98,20 @@ fn conjoin_free_literal(eng: &Engine, g: &Tdd, k: usize) -> Option<(Tdd, i32)> {
     Some((h, literal))
 }
 
-/// On implicit levels and on stored ones alike ([`same_as_stored`]).
+/// On implicit levels and on stored ones alike ([`same_as_stored`]),
+/// without absorption, which makes the form depend on the order of
+/// operations.
 #[test]
 fn marginal_levels_are_copied_and_the_marker_carried() {
+    crate::vtree::tests::counted_home::force_absorbs(false);
     same_as_stored(copied_and_carried);
+}
+
+/// The same steps with absorption on counted homes: every diagram is right.
+#[test]
+fn marginal_levels_are_copied_with_absorption() {
+    crate::vtree::tests::counted_home::force_absorbs(true);
+    copied_and_carried();
 }
 
 /// The cases of [`marginal_levels_are_copied_and_the_marker_carried`]: the
@@ -167,7 +177,9 @@ fn copied_and_carried() -> Vec<Tdd> {
     // step, compared on the slots their nodes own. The reduction keeps the carried markers and leaves the cleared
     // ones clear; the next conjunction sets them again. A marginalization
     // sets only those of the parents of the levels it made marginal.
-    assert_eq!(shapes_differ, [0; 4]);
-    assert_eq!([markers_differ[0], markers_differ[1], markers_differ[3]], [compared, 0, 0]);
+    if crate::vtree::tests::counted_home::forced_absorbs() == Some(false) {
+        assert_eq!(shapes_differ, [0; 4]);
+        assert_eq!([markers_differ[0], markers_differ[1], markers_differ[3]], [compared, 0, 0]);
+    }
     out
 }

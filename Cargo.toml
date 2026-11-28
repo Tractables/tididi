@@ -18,6 +18,9 @@ exclude = ["bindings/", ".github/", ".gitignore", "AGENTS.md", "rust-toolchain.t
 # this crate's own tests through the dev-dependency below; off for a consumer,
 # whose release build then does not compile them at all.
 testing = []
+# Per-sweep counters of the absorption across a subset context, printed to
+# standard error, with the instructions of its search and rewrite.
+absorb-stats = []
 
 [dependencies]
 num-bigint = "0.4"

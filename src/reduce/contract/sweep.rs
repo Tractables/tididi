@@ -130,7 +130,7 @@ fn contract_child(
             #[cfg(test)]
             super::tests::note_listed_search();
             let listed = std::mem::take(&mut scratch.reach[side]);
-            let found = find_listed_twin_groups(eng, tdd, t1, parent, t1_side, &listed, scratch);
+            let found = super::absorb::stats::timed(super::absorb::stats::TWIN_INS, || find_listed_twin_groups(eng, tdd, t1, parent, t1_side, &listed, scratch));
             scratch.reach[side] = listed;
             let found = found?;
             if cfg!(debug_assertions) {
@@ -145,7 +145,7 @@ fn contract_child(
         // only, and screens every search.
         Reach::Whole => {
             let screen = diagram_marginal(tdd, scratch) || !scratch.listing.changed(parent.idx());
-            find_twin_groups(eng, tdd, t1, parent, t1_side, scratch, screen)?
+            super::absorb::stats::timed(super::absorb::stats::TWIN_INS, || find_twin_groups(eng, tdd, t1, parent, t1_side, scratch, screen))?
         }
     };
     // A whole search that read every pair also lists the nodes no pair
@@ -399,6 +399,14 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
         tdd.dirty.restore(Pass::Contract, dirty_parents);
         return Err(e);
     }
+    // Absorption runs on a counted home that asks for it, after each
+    // parent's twin fixpoint (`absorb`).
+    let absorbs = sweep_absorbs(tdd);
+    let mut skips = eng.scratch.reduce.absorb_skips.checkout_preserving(eng);
+    if absorbs && let Err(e) = super::absorb::start_sweep(lim, tdd, &mut scratch.absorb, &mut skips) {
+        tdd.dirty.restore(Pass::Contract, dirty_parents);
+        return Err(e);
+    }
     // The unit of work is the parent: a level whose pairs were mutated is a
     // parent whose children's contexts may have moved. Every dirty parent
     // may go in at once.
@@ -447,7 +455,7 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
                 }
             }
         };
-        let (left_fired, right_fired) = match joint_contract_fixpoint(
+        let (mut left_fired, mut right_fired) = match joint_contract_fixpoint(
             eng,
             tdd,
             parent,
@@ -461,6 +469,34 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
                 return Err(e);
             }
         };
+        // A pass of absorbs, then the twin fixpoint again where one fired:
+        // the parent ends on a twin fixpoint.
+        if absorbs && diagram_marginal(tdd, &mut scratch) {
+            let round = super::absorb::absorb_at(lim, tdd, parent, &mut scratch.absorb, &mut skips).and_then(|(l, r)| {
+                if !(l || r) {
+                    return Ok((false, false));
+                }
+                for (fired, t) in [(l, left), (r, right)] {
+                    if fired {
+                        scratch.listing.set_fused_but(t.idx(), false);
+                    }
+                }
+                super::absorb::stats::timed(super::absorb::stats::REFIX_INS, || {
+                    joint_contract_fixpoint(eng, tdd, parent, is_marginal_boundary, Reach::Whole, &mut scratch)
+                })
+                .map(|(lf, rf)| (l || lf, r || rf))
+            });
+            match round {
+                Ok((l, r)) => {
+                    left_fired |= l;
+                    right_fired |= r;
+                }
+                Err(e) => {
+                    restore_pending_dirty(tdd, &mut scratch.pending, Some(p_raw));
+                    return Err(e);
+                }
+            }
+        }
 
         // A child that fired had its own pairs unioned, moving its children's
         // contexts — so enqueue it as a (deeper) parent. Strictly downward, so
@@ -490,6 +526,7 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
     // two levels searched again by the next reduction, for nothing. The
     // other passes' entries stay.
     tdd.dirty.clear(Pass::Contract);
+    super::absorb::stats::end_sweep();
     #[cfg(debug_assertions)]
     debug_assert_loose_listed(tdd);
     Ok(())
@@ -565,6 +602,16 @@ pub(crate) fn debug_assert_no_twins_under(eng: &Engine, tdd: &Tdd, parents: &[Vt
             "a child of a level in {check:?} has a twin no worklist owes"
         );
     }
+}
+
+/// Whether a sweep over `tdd` absorbs: on a counted home without weights,
+/// unless a test turned the rule off on this thread.
+fn sweep_absorbs(tdd: &Tdd) -> bool {
+    #[cfg(test)]
+    if crate::vtree::tests::counted_home::forced_absorbs() == Some(false) {
+        return false;
+    }
+    tdd.vtree.counted() && tdd.weight_table().is_none()
 }
 
 /// Whether the diagram has a marginal level, read once per scratch checkout.

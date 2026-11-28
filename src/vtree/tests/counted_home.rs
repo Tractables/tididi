@@ -19,6 +19,20 @@ pub(crate) fn force_counted(on: bool) {
     FORCED_COUNTED.with(|forced| forced.set(Some(on)));
 }
 
+thread_local! {
+    static FORCED_ABSORBS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turn absorption on counted homes on or off on this thread.
+pub(crate) fn force_absorbs(on: bool) {
+    FORCED_ABSORBS.with(|forced| forced.set(Some(on)));
+}
+
+/// [`force_absorbs`]'s setting on this thread, if any.
+pub(crate) fn forced_absorbs() -> Option<bool> {
+    FORCED_ABSORBS.with(std::cell::Cell::get)
+}
+
 /// [`force_counted`]'s setting on this thread, if any.
 pub(crate) fn forced_counted() -> Option<bool> {
     FORCED_COUNTED.with(std::cell::Cell::get)

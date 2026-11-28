@@ -468,8 +468,11 @@ fn reductions_agree_across_the_column() {
         let second: Vec<bool> = (0..n).map(|v| !first[v as usize] && rng.below(2) == 0).collect();
         let plan = rng.below(3) as usize;
         let mut seen = Vec::new();
-        for column in [false, true] {
+        // Absorption makes the form depend on the order of operations: the
+        // shapes are compared without it, the counts with it too.
+        for (column, absorbs) in [(false, false), (true, false), (true, true)] {
             let eng = engine(column);
+            crate::vtree::tests::counted_home::force_absorbs(absorbs);
             let mut shapes = Vec::new();
             let mut shape = |f: &Tdd| {
                 let levels: Vec<(usize, usize)> =
@@ -488,6 +491,8 @@ fn reductions_agree_across_the_column() {
             seen.push(shapes);
         }
         assert_eq!(seen[0], seen[1], "seed {seed}: the column changed a reduction");
+        let counts = |k: usize| seen[k].iter().map(|(_, count)| count.clone()).collect::<Vec<_>>();
+        assert_eq!(counts(0), counts(2), "seed {seed}: absorption changed a count");
     }
     assert!(counted > 0, "no diagram held a coefficient");
 }

@@ -6,6 +6,7 @@
 //! node without changing the diagram's overall function.
 
 pub(crate) mod scratch;
+mod absorb;
 mod bits;
 mod fingerprint;
 pub(crate) use fingerprint::mix64;

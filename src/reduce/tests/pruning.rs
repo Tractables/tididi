@@ -177,7 +177,10 @@ fn a_contraction_drops_the_nodes_no_pair_names() {
     let eng = &crate::Engine::new();
     let mut rng = Lcg::new(0x51d2_7a03);
     let (mut before, mut after) = ([0usize; 2], [0usize; 2]);
-    for (shape, wide) in vtree_shapes(14) {
+    // Absorption makes the form depend on the order of operations: the
+    // shapes are compared without it, the counts with it too.
+    for ((shape, wide), absorbs) in vtree_shapes(14).into_iter().flat_map(|s| [(s.clone(), false), (s, true)]) {
+        crate::vtree::tests::counted_home::force_absorbs(absorbs);
         for case in 0..64 {
             let marginal = case % 2 == 1;
             let (f, g) = (placed(eng, &mut rng, &wide), placed(eng, &mut rng, &wide));
@@ -205,7 +208,12 @@ fn a_contraction_drops_the_nodes_no_pair_names() {
             let mut full = conj;
             eng.minimize(&mut full).unwrap();
             eng.minimize(&mut contracted).unwrap();
-            assert_same_shape(&full, &contracted, &label);
+            if absorbs {
+                assert_eq!(full.model_count().unwrap(), count, "{label}");
+                assert_eq!(contracted.model_count().unwrap(), count, "{label}");
+            } else {
+                assert_same_shape(&full, &contracted, &label);
+            }
         }
     }
     for m in 0..2 {

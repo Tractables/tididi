@@ -36,6 +36,10 @@ pub(crate) struct ReduceScratch {
     /// Per vtree node and side, the node that refused the last leaf
     /// contraction there (`contract::contract_leaf`).
     leaf_refused: Pool<Vec<u32>>,
+    /// Per vtree node and side, absorption's doublings and skips left
+    /// (`contract::absorb`): its own pool, so that they outlast a contraction
+    /// working set the ledger declines to park.
+    absorb_skips: Pool<Vec<[u8; 2]>>,
 }
 
 impl Pools for ReduceScratch {
@@ -47,6 +51,7 @@ impl Pools for ReduceScratch {
         visit(&self.slot_prune_remap);
         visit(&self.contract);
         visit(&self.leaf_refused);
+        visit(&self.absorb_skips);
     }
 }
 

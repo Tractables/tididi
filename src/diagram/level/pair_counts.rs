@@ -909,6 +909,29 @@ impl super::TddLevel {
         });
     }
 
+    /// Calls `f(i, pairs, at)` with every node `i` of this stored level, in
+    /// node order, its stored pairs and the arena slot of the first as
+    /// [`stored_counted_of`](Self::stored_counted_of) gives them, up to the
+    /// first `Err`, which it returns.
+    #[inline(always)]
+    pub(crate) fn try_for_each_stored_node<E>(
+        &self,
+        mut f: impl FnMut(usize, &[crate::diagram::ChildPair], Option<usize>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let stored = self.stored_counted().expect("a counted level is stored");
+        let arena = self.pairs.stored().expect("a counted level is stored");
+        for (i, node) in stored.nodes().iter().enumerate() {
+            match self.arena_range(node.kind()) {
+                None => f(i, stored.of(node), None)?,
+                Some(r) => {
+                    let at = r.start;
+                    f(i, &arena[r], Some(at))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Node `i`'s stored pairs, whatever coefficients they have, and the
     /// arena slot of the first where they lie in the arena; `None` for a
     /// node the level's description implies.
