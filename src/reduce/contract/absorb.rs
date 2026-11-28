@@ -18,7 +18,8 @@
 //! it drops, less [`COPY_WEIGHT_PCT`] percent of the pairs it may copy, are
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
 //! pass written costs a twin fixpoint over the parent. A parent level of one
-//! node has its own bars ([`LONE_MIN_DENSITY`], [`LONE_SHARE_PER_MILLE`]).
+//! node has its own bars ([`LONE_MIN_DENSITY`], [`LONE_SHARE_PER_MILLE`],
+//! [`LONE_MAX_COPY_PCT`]).
 //! On a large parent
 //! level the whole search follows a search over a sample of its nodes
 //! ([`Sample`]), and the side is refused where the sample drops too little.
@@ -53,6 +54,12 @@ const LONE_MIN_DENSITY: u64 = 10;
 /// the twin fixpoint, keyed on contexts, does not merge, and every later
 /// operand multiplies them.
 const LONE_SHARE_PER_MILLE: u64 = 10;
+/// Where the parent level has one node, the most pairs a pass may copy, in
+/// percent of the child level's live pairs. A root pass copying more leaves
+/// child nodes many times the size of those it absorbed, and the diagrams
+/// built on it carry them. The paying passes seen copy up to 2.42 times,
+/// the losing ones from 2.57 times: the bar sits between.
+const LONE_MAX_COPY_PCT: u64 = 250;
 /// The least yield of a pass written, per mille of the parent pairs read.
 const YIELD_PER_MILLE: u64 = 200;
 /// The weight of a pair an absorb may copy against a parent pair it drops,
@@ -64,6 +71,7 @@ struct Gate {
     min_density: u64,
     lone_min_density: u64,
     lone_share_per_mille: u64,
+    lone_max_copy_pct: u64,
     yield_per_mille: u64,
     copy_weight_pct: u64,
 }
@@ -72,6 +80,7 @@ const GATE: Gate = Gate {
     min_density: MIN_DENSITY,
     lone_min_density: LONE_MIN_DENSITY,
     lone_share_per_mille: LONE_SHARE_PER_MILLE,
+    lone_max_copy_pct: LONE_MAX_COPY_PCT,
     yield_per_mille: YIELD_PER_MILLE,
     copy_weight_pct: COPY_WEIGHT_PCT,
 };
@@ -98,6 +107,12 @@ impl Gate {
     /// in a diagram of `diagram_pairs` may have a pass written.
     fn lone_holds_share(self, parent_pairs: u64, diagram_pairs: u64) -> bool {
         parent_pairs * 1000 >= self.lone_share_per_mille * diagram_pairs
+    }
+
+    /// Whether a pass at a parent level of one node that may copy `copied`
+    /// pairs into a child level of `child_pairs` live pairs is written.
+    fn lone_copy_fits(self, copied: u64, child_pairs: u64) -> bool {
+        copied * 100 <= self.lone_max_copy_pct.saturating_mul(child_pairs)
     }
 
     /// Whether a pass that drops `dropped` parent pairs and may copy
@@ -379,9 +394,12 @@ pub(super) fn absorb_at(
             check_plan(tdd, parent, i == 0, s);
         }
         // Last: the diagram's pairs are a walk over the levels.
+        let copied: u64 = s.plan.iter().map(|&(_, u)| u64::from(s.small[u as usize])).sum();
         let taken = found
-            && pays(gate, s)
-            && (parent_nodes != 1 || lone_holds_share(gate, pairs, tdd.levels.pair_count() as u64));
+            && pays(gate, s, copied)
+            && (parent_nodes != 1
+                || lone_holds_share(gate, pairs, tdd.levels.pair_count() as u64)
+                    && lone_copy_fits(gate, copied, tdd.levels[child.idx()].live_pairs() as u64));
         let b = &mut backoff[slot];
         if !taken {
             b[0] = (b[0] + 1).min(MAX_BACKOFF);
@@ -410,10 +428,20 @@ fn lone_holds_share(gate: Gate, parent_pairs: u64, diagram_pairs: u64) -> bool {
     holds
 }
 
+/// [`Gate::lone_copy_fits`], counted as a pass gated where it fails.
+fn lone_copy_fits(gate: Gate, copied: u64, child_pairs: u64) -> bool {
+    let fits = gate.lone_copy_fits(copied, child_pairs);
+    if !fits {
+        stats::add(stats::GATED, 1);
+        #[cfg(test)]
+        tests::note_wide();
+    }
+    fits
+}
+
 /// Whether the planned pass drops enough parent pairs for what it read and
-/// what it may copy.
-fn pays(gate: Gate, s: &AbsorbScratch) -> bool {
-    let copied: u64 = s.plan.iter().map(|&(_, u)| u64::from(s.small[u as usize])).sum();
+/// the `copied` pairs it may copy.
+fn pays(gate: Gate, s: &AbsorbScratch, copied: u64) -> bool {
     let pays = gate.pays(s.drops.len() as u64, copied, s.read);
     if !pays {
         stats::add(stats::GATED, 1);

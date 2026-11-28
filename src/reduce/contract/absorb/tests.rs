@@ -13,6 +13,7 @@ thread_local! {
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SPARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static THIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCED_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
     static FORCED_SAMPLE: std::cell::Cell<Option<Sample>> = const { std::cell::Cell::new(None) };
     /// Samples searched: refused, passed, passed and then written.
@@ -33,6 +34,11 @@ pub(super) fn note_sparse() {
 /// diagram.
 pub(super) fn note_thin() {
     THIN.with(|n| n.set(n.get() + 1));
+}
+
+/// Count a pass not written for what it copies at a one-node parent level.
+pub(super) fn note_wide() {
+    WIDE.with(|n| n.set(n.get() + 1));
 }
 
 /// The gate [`force_gate`] set on this thread, if any.
@@ -70,8 +76,14 @@ fn small_sample(min_shift: u32, refuse_per_mille: u64) -> Sample {
 
 /// A gate that searches every side and writes nearly every pass, so that
 /// small diagrams absorb.
-const LOOSE: Gate =
-    Gate { min_density: 0, lone_min_density: 0, lone_share_per_mille: 0, yield_per_mille: 5, copy_weight_pct: 133 };
+const LOOSE: Gate = Gate {
+    min_density: 0,
+    lone_min_density: 0,
+    lone_share_per_mille: 0,
+    lone_max_copy_pct: u64::MAX,
+    yield_per_mille: 5,
+    copy_weight_pct: 133,
+};
 
 /// Plans a pass over child nodes given by their contexts, each its (parent
 /// node, sibling) entries and its pair count: the parent nodes hold the
@@ -182,6 +194,28 @@ fn a_one_node_parent_under_its_share_writes_nothing() {
     let (written, thin) = (WRITTEN.with(std::cell::Cell::get) - written, THIN.with(std::cell::Cell::get) - thin);
     eprintln!("{written} passes written, {thin} refused at one-node parents");
     assert!(thin > 0, "no pass refused at a one-node parent");
+}
+
+/// A pass at a one-node parent level may copy up to 250 % of the child
+/// level's live pairs.
+#[test]
+fn a_one_node_parent_copies_at_most_two_and_a_half_child_levels() {
+    assert!(GATE.lone_copy_fits(250, 100));
+    assert!(!GATE.lone_copy_fits(251, 100));
+    assert!(!GATE.lone_copy_fits(1, 0));
+}
+
+/// Under the loose gate with a copy bar of 0 at one-node parents: no pass
+/// is written there, model counts equal.
+#[test]
+fn a_one_node_parent_copying_too_much_writes_nothing() {
+    force_gate(Gate { lone_max_copy_pct: 0, ..LOOSE });
+    let wide = WIDE.with(std::cell::Cell::get);
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
+    assert!(WIDE.with(std::cell::Cell::get) > wide, "no pass refused for its copies at a one-node parent");
 }
 
 /// A side is sampled from 65536 live parent pairs at one parent node in
