@@ -80,8 +80,9 @@ fn a_listed_pass_level_is_the_conjunction_on_the_home_and_costs_its_live_cells()
                 (all_listed, all_every) = (all_listed + listed, all_every + every);
                 if levels > 0 && 4 * emitted <= cells {
                     sparse += 1;
-                    saved += every - listed;
-                    dead += cells - emitted;
+                    // A small level can cost more listed than emitted.
+                    saved += every as i64 - listed as i64;
+                    dead += (cells - emitted) as i64;
                 }
             }
         }
