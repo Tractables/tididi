@@ -840,9 +840,11 @@ impl PassRows<'_> {
 
     /// [`PassRows::emit_listed`] where the passing operand is `f`, whose
     /// node is the major index: the products of every carrier pair are
-    /// gathered in carrier order into one bucket per passing node, a stable
-    /// counting sort, so a bucket holds its cells in carrier node order and
-    /// each cell's pairs in the carrier's order.
+    /// gathered in carrier order and grouped by passing node, stably, so a
+    /// group holds its cells in carrier node order and each cell's pairs in
+    /// the carrier's order. Where the products are fewer than half the
+    /// passing nodes they are sorted; otherwise counted into one bucket per
+    /// passing node, which costs the passing nodes as well.
     fn emit_listed_by_passing<'p, const LEFT: bool>(
         &mut self,
         lim: &crate::limits::Limits,
@@ -852,25 +854,55 @@ impl PassRows<'_> {
     ) -> Result<(), OperationError> {
         use crate::limits::growth::Transient;
         let carrier = self.carrier;
+        let (mut dropped, mut total, meets) = (false, 0, self.meets());
+        carrier.for_each_node_pair(|_, pair| {
+            let found = products(passed_side::<LEFT>(&pair).0).len() / 2;
+            dropped |= found < meets;
+            total += found;
+        });
+        self.dropped |= dropped;
+        if total == 0 {
+            return Ok(());
+        }
+        if 2 * total < self.passing {
+            // Keyed by passing node, then by place in carrier order.
+            let mut cells: Transient<'_, Vec<((u64, u32), ChildPair)>> = Transient::new(lim, Vec::new());
+            lim.reserve(&mut *cells, total)?;
+            carrier.try_for_each_node::<OperationError>(0..self.width, |j, pairs| {
+                self.gate.poll(pairs.len() as u64)?;
+                for pair in pairs {
+                    let (y, other) = passed_side::<LEFT>(pair);
+                    for found in products(y).chunks_exact(2) {
+                        let seq = cells.len() as u64;
+                        cells.push((((found[0] as u64) << 32 | seq, j as u32), carried::<LEFT>(other, found[1])));
+                    }
+                }
+                Ok(())
+            })?;
+            cells.sort_unstable_by_key(|&((key, _), _)| key);
+            self.gate.poll(total as u64)?;
+            lim.reserve(list, total)?;
+            let mut k = 0;
+            while k < cells.len() {
+                let ((key, j), _) = cells[k];
+                let i = key >> 32;
+                let run = k + cells[k..].iter().take_while(|&&((key, x), _)| key >> 32 == i && x == j).count();
+                self.push_cell(level, list, (i as u32, j), &cells[k..run])?;
+                k = run;
+            }
+            return Ok(());
+        }
         // Bucket `i` starts at `ends[i]`, which then runs to its end as the
         // bucket is written.
         let mut ends: Transient<'_, Vec<usize>> = Transient::new(lim, Vec::new());
         lim.try_resize(&mut *ends, self.passing + 1, 0)?;
-        let (mut dropped, meets) = (false, self.meets());
         carrier.for_each_node_pair(|_, pair| {
-            let found = products(passed_side::<LEFT>(&pair).0);
-            dropped |= found.len() / 2 < meets;
-            for found in found.chunks_exact(2) {
+            for found in products(passed_side::<LEFT>(&pair).0).chunks_exact(2) {
                 ends[found[0] as usize + 1] += 1;
             }
         });
-        self.dropped |= dropped;
         for i in 0..self.passing {
             ends[i + 1] += ends[i];
-        }
-        let total = ends[self.passing];
-        if total == 0 {
-            return Ok(());
         }
         let mut bucket: Transient<'_, Vec<(u32, ChildPair)>> = Transient::new(lim, Vec::new());
         lim.try_resize(&mut *bucket, total, (0, ChildPair::new(NodeIdx(0), NodeIdx(0))))?;

@@ -25,6 +25,7 @@ pub(super) fn conjoin_projections<'a>(eng: &Engine, mut f: Cow<'a, Tdd>, mut g: 
     if f.vtree().num_nodes() == 0 || g.vtree().num_nodes() == 0 {
         return conjoin_constant(eng, f, g);
     }
+    eng.limits().charge_work((f.vtree().num_nodes() + g.vtree().num_nodes()) as u64);
     // The order is by leaf count alone, so that an owned and a borrowed
     // operand take the same route.
     if g.vtree().num_leaves() > f.vtree().num_leaves() {
@@ -136,6 +137,7 @@ fn conjoin_nested<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>) -> Result<
 pub(super) fn conjoin_projections_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>) -> Result<Tdd, AndRefused<'a>> {
     let plain = |t: &Tdd| !t.has_marginal_level();
     if f.vtree().num_nodes() != 0 && g.vtree().num_nodes() != 0 && plain(&f) && plain(&g) {
+        eng.limits().charge_work((f.vtree().num_nodes() + g.vtree().num_nodes()) as u64);
         let into = match Vtree::leaf_sets_unbuilt(f.vtree(), g.vtree()) {
             Err(error) => return Err(AndRefused { error, f, g }),
             Ok(Some(LeafSets::Equal(_))) => None,

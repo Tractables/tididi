@@ -595,6 +595,7 @@ fn apply_and_held(
     // Early return for zero inputs: `x ∧ 0 = 0`.
     // Avoids allocating the output's levels and arenas for unsatisfiable operands.
     let num_nodes = vtree.num_nodes();
+    lim.charge_work(num_nodes as u64);
     if f.tdd().is_zero() || g.tdd().is_zero() {
         lim.check_stop()?;
         let levels = diagram::try_take_levels(eng, num_nodes)?;

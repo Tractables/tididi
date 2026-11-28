@@ -491,6 +491,9 @@ impl Products {
         }
         offsets.copy_within(0..width, 1);
         offsets[0] = 0;
+        // Charged where the inversion is used: one refused costs the scan of
+        // a dense route that charges more.
+        lim.charge_work((list.len() + width) as u64);
         Ok(true)
     }
 
@@ -523,6 +526,7 @@ impl Products {
             }
             partner[x] = other;
         }
+        eng.limits().charge_work(list.len() as u64);
         Ok(true)
     }
 
@@ -546,6 +550,7 @@ impl Products {
     ) -> Result<(), OperationError> {
         out.clear();
         eng.limits().try_resize(out, rows * width, super::NO_PRODUCT)?;
+        eng.limits().charge_work((rows * width + self.product_lists[c].len()) as u64);
         for e in &self.product_lists[c] {
             let (k, other) = if carrier_f { (e.f_idx.idx(), e.g_idx.0) } else { (e.g_idx.idx(), e.f_idx.0) };
             let row = match pinned {

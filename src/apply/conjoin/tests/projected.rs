@@ -449,3 +449,27 @@ fn a_pass_level_with_carrier_g_emits_its_live_cells() {
     assert!(levels > 0, "no pass level with carrier g read its child's list");
     assert!(emitted < cells, "{levels} levels emitted {emitted} of {cells} cells");
 }
+
+/// A conjunction of operands on two projections reads both vtrees to find
+/// their union before it sweeps a level: it charges at least their nodes,
+/// borrowed operands as owned ones.
+#[test]
+fn a_conjunction_on_projections_charges_the_vtrees_it_reads() {
+    let eng = Engine::new();
+    let hv = rotated_home(40, 7);
+    let home = Home::new(Arc::clone(&hv));
+    let fp = Vtree::projection(&home, (1..=24).map(VarId)).unwrap();
+    let gp = Vtree::projection(&home, (17..=40).map(VarId)).unwrap();
+    let f = eng.literal(&Home::new(Arc::clone(&fp)), 3).unwrap();
+    let g = eng.literal(&Home::new(Arc::clone(&gp)), -38).unwrap();
+    let read = (fp.num_nodes() + gp.num_nodes()) as u64;
+    let w = eng.limits().work_units();
+    let borrowed = eng.and(&f, &g).unwrap();
+    let borrowed_work = eng.limits().work_units() - w;
+    let w = eng.limits().work_units();
+    let owned = eng.and(f.clone(), g.clone()).unwrap();
+    let owned_work = eng.limits().work_units() - w;
+    assert!(borrowed_work >= read, "{borrowed_work} units, {read} vtree nodes read");
+    assert_eq!(borrowed_work, owned_work);
+    assert!(eng.equivalent(&on_home(&borrowed, &hv), &on_home(&owned, &hv)).unwrap());
+}

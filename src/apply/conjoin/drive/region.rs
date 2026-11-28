@@ -56,6 +56,7 @@ pub(super) fn take_regions(
     closed: Operands<bool>,
 ) -> Result<usize, OperationError> {
     let cone = run.cone;
+    lim.charge_work((cone.tops.len() + cone.free.len()) as u64);
     for &t in cone.tops {
         let at = t.idx();
         let stack = &mut run.lists.stack;
