@@ -816,6 +816,9 @@ thread_local! {
     /// their count, the cells they emitted and the cells of their grids
     /// ([`pass_listed_g_census`]).
     static PASS_LISTED_G: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// The work units pass levels on this thread charged for their column
+    /// tables ([`pass_table_census`]).
+    static PASS_TABLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether no pass level on this thread is carried whole for keeping
     /// its child's numbering ([`pass_numbered_off`]).
     static PASS_NUMBERED_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -854,6 +857,16 @@ pub(super) fn note_pass_listed(carrier_f: bool, cells: usize, grid: usize) {
             c.set([levels + 1, emitted + cells as u64, all + grid as u64]);
         });
     }
+}
+
+pub(super) fn note_pass_table(units: u64) {
+    PASS_TABLES.with(|c| c.set(c.get() + units));
+}
+
+/// The work units pass levels on this thread charged so far for the column
+/// tables they built from their passed child's product list.
+pub(super) fn pass_table_census() -> u64 {
+    PASS_TABLES.with(std::cell::Cell::get)
 }
 
 /// Run `f` with every pass level emitting all its cells: the oracle the

@@ -417,10 +417,14 @@ pub(super) fn take_pass_level(
     // products in `inverse`.
     let mut columns = pools.relabel_left.checkout(eng);
     let mut inverse = pools.relabel_right.checkout(eng);
-    let mut sparse = false;
+    let (mut sparse, mut sorted) = (false, false);
     if let Some(Grid::Lists) = grid {
-        sparse = !pass_listed_forced_off()
-            && run.products.invert_columns(eng, c, carrier_f, (pinned, wp), stride, (&mut columns, &mut inverse))?;
+        if !pass_listed_forced_off()
+            && let Some(rising) =
+                run.products.invert_columns(eng, c, carrier_f, (pinned, wp), stride, (&mut columns, &mut inverse))?
+        {
+            (sparse, sorted) = (true, rising);
+        }
         if !sparse {
             run.products.scatter_columns(eng, c, carrier_f, (pinned, wp), stride, &mut columns)?;
         }
@@ -469,8 +473,8 @@ pub(super) fn take_pass_level(
     // Safety, for the reads below: a structural reference indexes its child
     // level, whose width the grid and the columns were built over.
     match (passed_left, grid) {
-        (true, Some(Grid::Lists)) if sparse => rows.emit_listed::<true>(lim, level, &mut list, &columns, &inverse)?,
-        (false, Some(Grid::Lists)) if sparse => rows.emit_listed::<false>(lim, level, &mut list, &columns, &inverse)?,
+        (true, Some(Grid::Lists)) if sparse => rows.emit_listed::<true>(lim, level, &mut list, (&columns, &inverse), sorted)?,
+        (false, Some(Grid::Lists)) if sparse => rows.emit_listed::<false>(lim, level, &mut list, (&columns, &inverse), sorted)?,
         (true, None) => rows.emit::<true, true, _>(level, &mut map, |i| { let x = fixed(i) as usize; move |k| CONJOIN_GRID[k as usize][x] })?,
         (false, None) => rows.emit::<false, true, _>(level, &mut map, |i| { let x = fixed(i) as usize; move |k| CONJOIN_GRID[k as usize][x] })?,
         (true, Some(Grid::Cells)) => rows.emit::<true, false, _>(level, &mut map, |i| { let b = base(i); move |k| (b + k as usize * sk) as u32 })?,
@@ -734,31 +738,33 @@ impl PassRows<'_> {
     /// nothing. The live cells go to `list` in cell order. A listed child is
     /// internal: on a chain over a leaf it lists no product of a label the
     /// chain leaves out ([`Held::literals`]), so the cells of that label die
-    /// here.
+    /// here. Where `rising`, each node's products rise by passing node.
     fn emit_listed<const LEFT: bool>(
         &mut self,
         lim: &crate::limits::Limits,
         level: &mut TddLevel,
         list: &mut Vec<ProductEntry>,
-        offsets: &[u32],
-        inverse: &[u32],
+        (offsets, inverse): (&[u32], &[u32]),
+        rising: bool,
     ) -> Result<(), OperationError> {
         let products = |y: u32| &inverse[2 * offsets[y as usize] as usize..2 * offsets[y as usize + 1] as usize];
         match self.f_major {
             true => self.emit_listed_by_passing::<LEFT>(lim, level, list, &products),
-            false => self.emit_listed_by_carrier::<LEFT>(lim, level, list, &products),
+            false => self.emit_listed_by_carrier::<LEFT>(lim, level, list, &products, rising),
         }
     }
 
     /// [`PassRows::emit_listed`] where the carrier is `f`, whose node is
     /// the major index: a carrier node's pairs are carried to their products
-    /// with every passing node at once and grouped by passing node.
+    /// with every passing node at once and grouped by passing node, by a
+    /// merge where its products rise by passing node and it has few pairs.
     fn emit_listed_by_carrier<'p, const LEFT: bool>(
         &mut self,
         lim: &crate::limits::Limits,
         level: &mut TddLevel,
         list: &mut Vec<ProductEntry>,
         products: &impl Fn(u32) -> &'p [u32],
+        rising: bool,
     ) -> Result<(), OperationError> {
         let carrier = self.carrier;
         // A product's pair keyed by its passing node, then by its place in
@@ -775,7 +781,7 @@ impl PassRows<'_> {
             // A one-pair node's products sorted by passing node are its cells
             // in order. A child's list is not always in cell order.
             if let [pair] = pairs
-                && products(passed_side::<LEFT>(pair).0).chunks_exact(2).is_sorted_by_key(|found| found[0])
+                && (rising || products(passed_side::<LEFT>(pair).0).chunks_exact(2).is_sorted_by_key(|found| found[0]))
             {
                 let (y, other) = passed_side::<LEFT>(pair);
                 let found = products(y);
@@ -805,6 +811,10 @@ impl PassRows<'_> {
             self.gate.poll(total as u64)?;
             if total == 0 {
                 return Ok(());
+            }
+            if rising && pairs.len() <= MERGED_PAIRS {
+                lim.reserve(list, total)?;
+                return self.merge_cells::<LEFT>(level, list, x as u32, pairs, products);
             }
             cell.clear();
             lim.reserve(&mut *cell, total)?;
@@ -935,6 +945,56 @@ impl PassRows<'_> {
         Ok(())
     }
 
+    /// The cells of carrier node `x`, whose `pairs` are at most
+    /// [`MERGED_PAIRS`] and whose products rise by passing node: each cell
+    /// takes the head of every pair's products at the least passing node
+    /// left, in pair order. `list` has room for every product.
+    fn merge_cells<'p, const LEFT: bool>(
+        &mut self,
+        level: &mut TddLevel,
+        list: &mut Vec<ProductEntry>,
+        x: u32,
+        pairs: &[ChildPair],
+        products: &impl Fn(u32) -> &'p [u32],
+    ) -> Result<(), OperationError> {
+        let m = pairs.len();
+        let mut heads: [(&[u32], EncodedChildRef); MERGED_PAIRS] = [(&[], EncodedChildRef(0)); MERGED_PAIRS];
+        for (head, pair) in heads.iter_mut().zip(pairs) {
+            let (y, other) = passed_side::<LEFT>(pair);
+            *head = (products(y), other);
+        }
+        let heads = &mut heads[..m];
+        loop {
+            let i = heads.iter().filter_map(|(found, _)| found.first()).fold(u32::MAX, |i, &p| i.min(p));
+            if i == u32::MAX {
+                return Ok(());
+            }
+            list.push(ProductEntry {
+                f_idx: FNodeIdx(x),
+                g_idx: GNodeIdx(i),
+                prod_idx: ProductNodeIdx(level.nodes.stored().len() as u32),
+            });
+            let out = level.pairs.stored_mut();
+            let start = out.len();
+            for (found, other) in heads.iter_mut() {
+                if let [p, product, rest @ ..] = *found
+                    && *p == i
+                {
+                    out.push(carried::<LEFT>(*other, *product));
+                    *found = rest;
+                }
+            }
+            let n = out.len() - start;
+            if n == 1 {
+                let pair = out.pop().expect("one pair");
+                level.nodes.stored_mut().push(EncodedNode::inline(pair));
+                self.inline += 1;
+            } else {
+                level.try_push_multi_by_range(self.width_cap, start, n)?;
+            }
+        }
+    }
+
     /// The passing nodes each carrier pair meets: those `literals` keeps.
     fn meets(&self) -> usize {
         match self.literals {
@@ -1043,6 +1103,10 @@ impl PassRows<'_> {
         }
     }
 }
+
+/// The most pairs of a carrier node whose cells [`PassRows::merge_cells`]
+/// merges: each cell reads every pair's head.
+const MERGED_PAIRS: usize = 8;
 
 /// The fewest cells of a carrier node that [`count_by_passing`] sorts.
 const COUNTED_CELLS: usize = 64;

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::{pass_listed_g_census, pass_listed_off};
+use super::{pass_listed_g_census, pass_listed_off, pass_table_census};
 use crate::limits::{LimitConfig, SparseRoute};
 use crate::vtree::rng::Lcg;
 use crate::vtree::{Home, VarId, Vtree};
@@ -26,9 +26,12 @@ fn cnf(eng: &Engine, vtree: &Arc<Vtree>, vars: &[u32], clauses: usize, rng: &mut
     f
 }
 
-/// No conjunction costs more work units than with every cell of its pass
-/// levels emitted, and the conjunctions whose listed pass levels with
-/// carrier `g` have at most a quarter of their cells live save, together,
+/// No conjunction's levels cost more work units than with every cell of its
+/// pass levels emitted, the column tables aside: a listed level hands its
+/// parent a list the parent inverts, a unit per product and per node, where
+/// an emitted level hands it a grid read in place. Tables included, the
+/// conjunctions together cost less listed. Those whose listed pass levels
+/// with carrier `g` have at most a quarter of their cells live save, together,
 /// at least one unit per dead cell. A small level can save less than that:
 /// its buckets cost about what its few dead cells do.
 #[test]
@@ -36,6 +39,7 @@ fn a_listed_pass_level_is_the_conjunction_on_the_home_and_costs_its_live_cells()
     let eng = Engine::new();
     let n = 26u32;
     let (mut sparse, mut saved, mut dead) = (0, 0, 0);
+    let (mut all_listed, mut all_every) = (0, 0);
     for seed in 0..40u64 {
         let mut rng = Lcg::new(seed ^ 0x9e37_79b9);
         let home = Home::new(Arc::new(Vtree::random(n, seed)));
@@ -58,19 +62,22 @@ fn a_listed_pass_level_is_the_conjunction_on_the_home_and_costs_its_live_cells()
                     .limits()
                     .scope(LimitConfig::none().with_sparse_route(SparseRoute::new(1, 0)));
                 let census = pass_listed_g_census();
-                let w = eng.limits().work_units();
+                let (w, t) = (eng.limits().work_units(), pass_table_census());
                 let h = eng.and_restoring(x, y).map_err(|r| r.error).unwrap();
                 let listed = eng.limits().work_units() - w;
+                let lt = pass_table_census() - t;
                 let [levels, emitted, cells] =
                     std::array::from_fn(|k| pass_listed_g_census()[k] - census[k]);
-                let w = eng.limits().work_units();
+                let (w, t) = (eng.limits().work_units(), pass_table_census());
                 pass_listed_off(|| eng.and_restoring(x, y).map_err(|r| r.error).unwrap());
                 let every = eng.limits().work_units() - w;
+                let et = pass_table_census() - t;
                 assert!(eng.equivalent(&on_home(&h), &expected).unwrap(), "{at}");
                 assert!(
-                    listed <= every,
-                    "{at}: {listed} units listed, {every} emitting every cell"
+                    listed - lt <= every - et,
+                    "{at}: {listed} units listed ({lt} on tables), {every} emitting every cell ({et})"
                 );
+                (all_listed, all_every) = (all_listed + listed, all_every + every);
                 if levels > 0 && 4 * emitted <= cells {
                     sparse += 1;
                     saved += every - listed;
@@ -79,6 +86,7 @@ fn a_listed_pass_level_is_the_conjunction_on_the_home_and_costs_its_live_cells()
             }
         }
     }
+    assert!(all_listed < all_every, "{all_listed} units listed, {all_every} emitting every cell");
     assert!(
         sparse > 0,
         "no pass level with carrier g had a quarter of its cells live"

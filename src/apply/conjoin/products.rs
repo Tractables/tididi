@@ -438,9 +438,13 @@ impl Products {
     /// of node `x` are `entries[2 * k]`, the other operand's node or 0 for a
     /// `pinned` one, and `entries[2 * k + 1]`, the product, for `k` from
     /// `offsets[x]` to `offsets[x + 1]`, in list order; only those of the
-    /// other operand's first `rows` nodes, or of the pinned one. False, with neither
-    /// written, where over a quarter of those cells have a product: there
-    /// reading each cell costs less than gathering and sorting products.
+    /// other operand's first `rows` nodes, or of the pinned one. Whether each
+    /// node's entries rise by the other operand's node, as they do where the
+    /// list is in cell order; `None`, with neither written, where over a
+    /// quarter of those cells have a product: there reading each cell costs
+    /// less than gathering products. Charges a unit per listed product and
+    /// per carrier node, on success only: a refused inversion costs the
+    /// scan of a dense route that charges every cell.
     ///
     /// # Errors
     ///
@@ -453,7 +457,7 @@ impl Products {
         (pinned, rows): (Option<u32>, usize),
         width: usize,
         (offsets, entries): (&mut Vec<u32>, &mut Vec<u32>),
-    ) -> Result<bool, OperationError> {
+    ) -> Result<Option<bool>, OperationError> {
         let lim = eng.limits();
         let row = |other: u32| match pinned {
             Some(p) => (other == p).then_some(0),
@@ -463,8 +467,12 @@ impl Products {
         let list = &self.product_lists[c];
         offsets.clear();
         lim.try_resize(offsets, width + 1, 0)?;
+        let (mut sorted, mut last) = (true, None);
         for e in list {
             let (x, other) = sides(e);
+            let cell = (e.f_idx.0, e.g_idx.0);
+            sorted &= last < Some(cell);
+            last = Some(cell);
             if row(other).is_some() {
                 offsets[x + 1] += 1;
             }
@@ -474,8 +482,10 @@ impl Products {
         }
         let cells = width * if pinned.is_some() { 1 } else { rows };
         if 4 * offsets[width] as usize > cells {
-            return Ok(false);
+            return Ok(None);
         }
+        lim.charge_work((list.len() + width) as u64);
+        super::note_pass_table((list.len() + width) as u64);
         entries.clear();
         lim.try_resize(entries, 2 * offsets[width] as usize, 0)?;
         // Each node's offset runs to its end as its entries are written, and
@@ -491,7 +501,7 @@ impl Products {
         }
         offsets.copy_within(0..width, 1);
         offsets[0] = 0;
-        Ok(true)
+        Ok(Some(sorted || pinned.is_some()))
     }
 
     /// Whether child level `c`'s listed products are the carrier's `width`
@@ -547,6 +557,9 @@ impl Products {
     ) -> Result<(), OperationError> {
         out.clear();
         eng.limits().try_resize(out, rows * width, super::NO_PRODUCT)?;
+        // The dense emit that reads these rows charges each of their cells.
+        eng.limits().charge_work(self.product_lists[c].len() as u64);
+        super::note_pass_table(self.product_lists[c].len() as u64);
         for e in &self.product_lists[c] {
             let (k, other) = if carrier_f { (e.f_idx.idx(), e.g_idx.0) } else { (e.g_idx.idx(), e.f_idx.0) };
             let row = match pinned {
