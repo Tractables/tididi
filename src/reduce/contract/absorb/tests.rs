@@ -1,22 +1,42 @@
 //! Absorption: the plan on contexts written by hand, and diagrams reduced
 //! with it against the same diagrams reduced without.
 
-use super::{AbsorbScratch, plan, read_node, start_read};
+use super::{AbsorbScratch, GATE, Gate, plan, read_node, start_read};
 use crate::diagram::{ChildPair, NodeIdx};
 use crate::Engine;
 use crate::diagram::Tdd;
 use crate::limits::Limits;
 use crate::reduce::ReductionPlan;
-use crate::test_helpers::{Lcg, compile_clauses_on, vtree_shapes};
+use crate::test_helpers::{Lcg, assert_same_shape, compile_clauses_on, vtree_shapes};
 
 thread_local! {
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FORCED_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
 }
 
 /// Count a pass of absorbs written.
 pub(super) fn note_written() {
     WRITTEN.with(|n| n.set(n.get() + 1));
 }
+
+/// Count a side left unsearched for its parent level's density.
+pub(super) fn note_sparse() {
+    SPARSE.with(|n| n.set(n.get() + 1));
+}
+
+/// The gate [`force_gate`] set on this thread, if any.
+pub(super) fn forced_gate() -> Option<Gate> {
+    FORCED_GATE.with(std::cell::Cell::get)
+}
+
+fn force_gate(gate: Gate) {
+    FORCED_GATE.with(|g| g.set(Some(gate)));
+}
+
+/// A gate that searches every side and writes nearly every pass, so that
+/// small diagrams absorb.
+const LOOSE: Gate = Gate { min_density: 0, yield_per_mille: 5, copy_weight_pct: 133 };
 
 /// Plans a pass over child nodes given by their contexts, each its (parent
 /// node, sibling) entries and its pair count: the parent nodes hold the
@@ -87,6 +107,21 @@ fn the_gates_hold() {
     assert!(planned(&[(&A, 1), (&twice, 1)]).plan.is_empty());
 }
 
+/// A side is searched from 24 parent pairs a child node; a pass is written
+/// where the pairs it drops, less twice those it may copy, are a fifth of
+/// the parent pairs it read.
+#[test]
+fn the_gate_wants_dense_parents_and_a_fifth_dropped() {
+    assert!(GATE.searches(240, 10));
+    assert!(!GATE.searches(239, 10));
+    assert!(GATE.searches(0, 0));
+    // Read 1000: 200 net drops pay, 199 do not.
+    assert!(GATE.pays(200, 0, 1000));
+    assert!(!GATE.pays(199, 0, 1000));
+    assert!(GATE.pays(300, 50, 1000));
+    assert!(!GATE.pays(300, 51, 1000));
+}
+
 /// Random contexts: every absorbed node is no absorber before it is
 /// absorbed, every dropped pair is dropped once, and each absorb drops as
 /// many pairs as its absorbing node's context holds.
@@ -150,12 +185,10 @@ fn assert_records_hold(f: &Tdd, what: &str) {
     }
 }
 
-/// Products of summed diagrams, reduced on a counted home with and without
-/// absorption: equal model counts, the records hold, and absorbs fire.
-#[test]
-fn absorbing_keeps_the_model_count() {
+/// Products of summed diagrams on small vtrees, reduced on a counted home
+/// with and without absorption, the reduced pair each round in `seen`.
+fn absorb_rounds(seen: &mut dyn FnMut(usize, &str, [&Tdd; 2])) {
     let mut rng = Lcg::new(0xab50_4b0d);
-    let before = WRITTEN.with(std::cell::Cell::get);
     for round in 0..40 {
         let n = 8 + rng.below(6) as u32;
         let mut own: [Vec<u32>; 3] = Default::default();
@@ -172,7 +205,7 @@ fn absorbing_keeps_the_model_count() {
         let fc = clauses(&mut rng, &f_vars, f_vars.len());
         let gc = clauses(&mut rng, &g_vars, g_vars.len());
         for (name, vtree) in vtree_shapes(n) {
-            let mut counts = Vec::new();
+            let mut reduced = Vec::new();
             for absorbs in [false, true] {
                 crate::vtree::tests::counted_home::force_counted(true);
                 crate::vtree::tests::counted_home::force_absorbs(absorbs);
@@ -186,13 +219,34 @@ fn absorbing_keeps_the_model_count() {
                 let (f, g) = (summed(&fc, &f_sum), summed(&gc, &g_sum));
                 let mut h = eng.and(&f, &g).unwrap_or_else(|e| panic!("round {round} {name}: {e:?}"));
                 eng.reduce_plain(&mut h, ReductionPlan::default()).unwrap();
-                assert_records_hold(&h, &format!("round {round} {name}"));
-                counts.push(h.model_count().unwrap());
+                reduced.push(h);
             }
-            assert_eq!(counts[0], counts[1], "round {round} {name}: model counts");
+            seen(round, name, [&reduced[0], &reduced[1]]);
         }
     }
+}
+
+/// With a gate loose enough to absorb on small diagrams: equal model
+/// counts, the records hold, and absorbs fire.
+#[test]
+fn absorbing_keeps_the_model_count() {
+    force_gate(LOOSE);
+    let before = WRITTEN.with(std::cell::Cell::get);
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
     let written = WRITTEN.with(std::cell::Cell::get) - before;
     eprintln!("{written} passes of absorbs written");
     assert!(written > 0, "no absorb fired");
+}
+
+/// The same diagrams under the library's gate: their parent levels are too
+/// sparse to search, so they reduce as without absorption.
+#[test]
+fn the_gate_leaves_small_diagrams_alone() {
+    let (written, sparse) = (WRITTEN.with(std::cell::Cell::get), SPARSE.with(std::cell::Cell::get));
+    absorb_rounds(&mut |round, name, [off, on]| assert_same_shape(off, on, &format!("round {round} {name}")));
+    assert_eq!(WRITTEN.with(std::cell::Cell::get), written, "a pass written");
+    assert!(SPARSE.with(std::cell::Cell::get) > sparse, "no side refused");
 }

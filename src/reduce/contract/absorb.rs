@@ -11,7 +11,10 @@
 //! diagram of a counted home without weights. An
 //! absorb is taken where |C(v)| >= [`MIN_CONTEXT`] and pairs(u) <=
 //! min([`MAX_ABSORBED_PAIRS`], |C(v)|): a large absorbed node is a copy a
-//! later operand multiplies. A pass is written only where the parent pairs
+//! later operand multiplies. A side is searched only where the parent level
+//! holds [`MIN_DENSITY`] pairs or more a node of the child level: on a
+//! sparser parent the absorbs are few and those taken make later diagrams
+//! larger. A pass is written only where the parent pairs
 //! it drops, less [`COPY_WEIGHT_PCT`] percent of the pairs it may copy, are
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
 //! pass written costs a twin fixpoint over the parent. A (parent level, side)
@@ -35,11 +38,47 @@ const MAX_ABSORBED_PAIRS: u32 = 16;
 /// The doublings of the skips after passes not written: up to `2^6 - 1`
 /// skips.
 const MAX_BACKOFF: u8 = 6;
+/// The fewest parent pairs a child node of a side searched.
+const MIN_DENSITY: u64 = 24;
 /// The least yield of a pass written, per mille of the parent pairs read.
-const YIELD_PER_MILLE: u64 = 5;
+const YIELD_PER_MILLE: u64 = 200;
 /// The weight of a pair an absorb may copy against a parent pair it drops,
 /// in percent.
-const COPY_WEIGHT_PCT: u64 = 133;
+const COPY_WEIGHT_PCT: u64 = 200;
+/// What a side must offer to be searched and a pass to be written.
+#[derive(Clone, Copy, Debug)]
+struct Gate {
+    min_density: u64,
+    yield_per_mille: u64,
+    copy_weight_pct: u64,
+}
+
+const GATE: Gate = Gate { min_density: MIN_DENSITY, yield_per_mille: YIELD_PER_MILLE, copy_weight_pct: COPY_WEIGHT_PCT };
+
+impl Gate {
+    /// [`GATE`], or the gate a test set on this thread.
+    fn current() -> Gate {
+        #[cfg(test)]
+        if let Some(gate) = tests::forced_gate() {
+            return gate;
+        }
+        GATE
+    }
+
+    /// Whether a side whose parent level holds `parent_pairs` live pairs
+    /// and whose child level holds `child_nodes` nodes is searched.
+    fn searches(self, parent_pairs: u64, child_nodes: usize) -> bool {
+        parent_pairs >= self.min_density * child_nodes as u64
+    }
+
+    /// Whether a pass that drops `dropped` parent pairs and may copy
+    /// `copied` pairs, after reading `read` parent pairs, is written.
+    fn pays(self, dropped: u64, copied: u64, read: u64) -> bool {
+        let net = (dropped * 100).saturating_sub(copied * self.copy_weight_pct);
+        net * 10 >= self.yield_per_mille * read
+    }
+}
+
 /// The plan's work a call, in member reads per parent pair read; a call
 /// that spends it keeps the absorbs planned so far.
 const WORK_BUDGET: u64 = 24;
@@ -200,8 +239,17 @@ pub(super) fn absorb_at(
     }
     let (left, right) = tdd.vtree.children(parent);
     let mut fired = [false; 2];
+    let gate = Gate::current();
+    let mut parent_pairs = None;
     for (i, child) in [left, right].into_iter().enumerate() {
         if !rewritable(tdd, s, parent, child) {
+            continue;
+        }
+        let pairs = *parent_pairs.get_or_insert_with(|| tdd.levels[parent.idx()].live_pairs() as u64);
+        if !gate.searches(pairs, tdd.levels[child.idx()].nodes().len()) {
+            stats::add(stats::SPARSE, 1);
+            #[cfg(test)]
+            tests::note_sparse();
             continue;
         }
         let slot = 2 * parent.idx() + i;
@@ -215,7 +263,7 @@ pub(super) fn absorb_at(
         if found && (cfg!(debug_assertions) || stats::check()) {
             check_plan(tdd, parent, i == 0, s);
         }
-        let taken = found && pays(s);
+        let taken = found && pays(gate, s);
         let b = &mut backoff[slot];
         if !taken {
             b[0] = (b[0] + 1).min(MAX_BACKOFF);
@@ -231,10 +279,9 @@ pub(super) fn absorb_at(
 
 /// Whether the planned pass drops enough parent pairs for what it read and
 /// what it may copy.
-fn pays(s: &AbsorbScratch) -> bool {
+fn pays(gate: Gate, s: &AbsorbScratch) -> bool {
     let copied: u64 = s.plan.iter().map(|&(_, u)| u64::from(s.small[u as usize])).sum();
-    let net = (s.drops.len() as u64 * 100).saturating_sub(copied * COPY_WEIGHT_PCT);
-    let pays = net * 10 >= YIELD_PER_MILLE * s.read;
+    let pays = gate.pays(s.drops.len() as u64, copied, s.read);
     if !pays {
         stats::add(stats::GATED, 1);
     }
@@ -858,13 +905,14 @@ pub(super) mod stats {
     pub(crate) const GATED: usize = 15;
     pub(crate) const STOPS: usize = 16;
     pub(crate) const VISITS: usize = 17;
-    const NAMES: [&str; 18] = [
+    pub(crate) const SPARSE: usize = 18;
+    const NAMES: [&str; 19] = [
         "calls", "scanned", "absorbs", "dropped", "copies", "skips", "search", "write", "refix", "twin", "plan", "lookups", "tries",
-        "head", "place", "gated", "stops", "visits",
+        "head", "place", "gated", "stops", "visits", "sparse",
     ];
 
     thread_local! {
-        static SWEEP: RefCell<(u64, [u64; 18])> = const { RefCell::new((0, [0; 18])) };
+        static SWEEP: RefCell<(u64, [u64; 19])> = const { RefCell::new((0, [0; 19])) };
         static FD: RefCell<Option<std::fs::File>> = RefCell::new(open());
     }
 
@@ -980,6 +1028,7 @@ pub(super) mod stats {
     pub(crate) const GATED: usize = 15;
     pub(crate) const STOPS: usize = 16;
     pub(crate) const VISITS: usize = 17;
+    pub(crate) const SPARSE: usize = 18;
 
     #[inline(always)]
     pub(crate) fn clock() -> u64 {
