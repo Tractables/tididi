@@ -200,9 +200,11 @@ What changes:
 | 24 | Subsumed stores: a summed-out level whose parent is summed out holds no value store; a weight-marginal leaf keeps its column (item 11). | marginalization and the marginalizing conjunction, which free a child's store as its parent is summed out | `test_helpers::check::marginal::check_subsumed_stores_empty` |
 | 25 | Pair coefficients: a level stores a pair once with a coefficient, its number of copies, only in an unweighted diagram on a counted vtree ([`Home::counted`], kept by a copy of the root), and only at a structural level with a summed-out level under it. So an operation that refuses every summed-out level, such as [`Engine::and_indexed`] and [`Engine::sum_indexed`], reads no coefficient. After a reduction every such level without a summed-out child is collected, no node repeating a pair, or declined: it has no coefficients and its nodes that repeat a pair hold under nine tenths of its pairs, or collecting them would remove under a fifth of its pairs. | the reduction collects repeated pairs only on a counted vtree; [`Tdd::restructure_to`] and [`Engine::transport`] store the copies again where the target is not counted | `test_helpers::check::marginal::check_pair_counts_placed` |
 
-Items 5, 6, 11, 22, 23 and 24 hold throughout. Items 7 to 10 and 12 hold after
-the pass that establishes them, and together at the end of a full reduction:
-`check_canonicity` (rule 4) decides them there in place of item 3.
+Items 5, 6, 11, 22, 23 and 24 hold throughout, and so does the first sentence
+of item 25. Items 7 to 10 and 12 hold after the pass that establishes them, and
+together at the end of a full reduction: `check_canonicity` (rule 4) decides
+them there in place of item 3. Item 25's last sentence, collected or declined,
+holds after a reduction.
 
 ## Where the checks run
 
