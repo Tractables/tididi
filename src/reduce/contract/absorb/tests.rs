@@ -71,7 +71,7 @@ fn force_sample(sample: Sample) {
 /// A sample taken on small diagrams, one parent node in `2^min_shift` or
 /// fewer, that refuses below `refuse_per_mille`.
 fn small_sample(min_shift: u32, refuse_per_mille: u64) -> Sample {
-    Sample { min_pairs: 0, pairs_per_child: 1, min_nodes: 1, min_shift, max_shift: 4, refuse_per_mille }
+    Sample { min_pairs: 0, pairs_per_child: 1, min_read_log2: 0, min_nodes: 1, min_shift, max_shift: 4, refuse_per_mille }
 }
 
 /// A gate that searches every side and writes nearly every pass, so that
@@ -100,7 +100,7 @@ fn planned(nodes: &[(&[(u32, u32)], u8)]) -> AbsorbScratch {
     start_read(&lim, &mut s, nodes.len(), 16, 64).unwrap();
     for (i, pairs) in parents.iter().enumerate() {
         if !pairs.is_empty() {
-            read_node::<true>(&lim, &mut s, i, pairs, None).unwrap();
+            read_node::<true, false>(&lim, &mut s, i, pairs, None, 0).unwrap();
         }
     }
     plan(&lim, &mut s, false, 0, 0, |k| usize::from(nodes[k].1)).unwrap();
@@ -218,25 +218,34 @@ fn a_one_node_parent_copying_too_much_writes_nothing() {
     assert!(WIDE.with(std::cell::Cell::get) > wide, "no pass refused for its copies at a one-node parent");
 }
 
-/// A side is sampled from 65536 live parent pairs at one parent node in
-/// 4 to 16, 8 parent pairs a child node and 64 parent nodes at least; a
-/// sample is refused under 250 dropped per mille read.
+/// A side is sampled from 65536 live parent pairs at one pair in 4 to 16,
+/// reading 8 parent pairs a child node and 2^14 pairs at least, by parent
+/// node down to 64 nodes and by sibling below; a sample is refused under 250
+/// dropped per mille read.
 #[test]
 fn the_sample_wants_large_parents_and_refuses_under_250_per_mille() {
     let parent_nodes = 64 << 4;
-    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 9), Some(4));
+    assert_eq!(SAMPLE.shift(1 << 18, parent_nodes, 1 << 9), Some((4, 0)));
+    // 2^16 pairs: 2^14 of them read.
+    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 9), Some((2, 0)));
     assert_eq!(SAMPLE.shift((1 << 16) - 1, parent_nodes, 1), None);
-    // 2^16 pairs over 8 · 2^11 child nodes: 1 node in 4.
-    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, 1 << 11), Some(2));
-    assert_eq!(SAMPLE.shift(1 << 16, parent_nodes, (1 << 11) + 1), None);
-    assert_eq!(SAMPLE.shift(1 << 20, 64 * 8, 1), Some(3));
-    assert_eq!(SAMPLE.shift(1 << 20, 64 * 4 - 1, 1), None);
+    // 2^18 pairs over 8 · 2^13 child nodes: 1 pair in 4.
+    assert_eq!(SAMPLE.shift(1 << 18, parent_nodes, 1 << 13), Some((2, 0)));
+    assert_eq!(SAMPLE.shift(1 << 18, parent_nodes, (1 << 13) + 1), None);
+    assert_eq!(SAMPLE.shift(1 << 20, 64 * 8, 1), Some((3, 1)));
+    assert_eq!(SAMPLE.shift(1 << 20, 64 * 4 - 1, 1), Some((1, 3)));
+    assert_eq!(SAMPLE.shift(1 << 20, 1, 1), Some((0, 4)));
+    assert_eq!(SAMPLE.shift(1 << 17, 1, 1), Some((0, 3)));
     assert!(SAMPLE.refuses(249, 1000));
     assert!(!SAMPLE.refuses(250, 1000));
     assert!(SAMPLE.refuses(0, 1));
     // One node in 2^k: about that share of a large level.
     let kept = (0..1 << 16).filter(|&i| super::sampled(i, 4)).count();
     assert!((3800..4400).contains(&kept), "{kept} of 65536 sampled at 1 in 16");
+    let kept = (0..1 << 16).filter(|&g| super::sampled_sibling(g, 4)).count();
+    assert!((3800..4400).contains(&kept), "{kept} of 65536 siblings sampled at 1 in 16");
+    let both = (0..1 << 16).filter(|&i| super::sampled(i as usize, 2) && super::sampled_sibling(i, 2)).count();
+    assert!((3800..4400).contains(&both), "{both} of 65536 kept by both selections at 1 in 4");
 }
 
 /// Random contexts: every absorbed node is no absorber before it is

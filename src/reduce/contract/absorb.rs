@@ -21,7 +21,7 @@
 //! node has its own bars ([`LONE_MIN_DENSITY`], [`LONE_SHARE_PER_MILLE`],
 //! [`LONE_MAX_COPY_PCT`]).
 //! On a large parent
-//! level the whole search follows a search over a sample of its nodes
+//! level the whole search follows a search over a sample of its groups
 //! ([`Sample`]), and the side is refused where the sample drops too little.
 //! A (parent level, side) whose pass is not written, or that a sample
 //! refused, is skipped 1, 3, 7, ... times after, up to `2^`[`MAX_BACKOFF`]`
@@ -126,19 +126,24 @@ impl Gate {
 /// The fewest context entries of an absorbing node in a sample.
 const SAMPLE_MIN_CONTEXT: u32 = 2;
 
-/// Where a side's whole search is preceded by a search over one parent node
-/// in `2^k`, all of its pairs, and how much that sample must drop. A subset
-/// context on the level is one on any subset of its parent nodes, so every
-/// absorb of the whole plan whose absorbed node keeps two entries is in the
-/// sample, and the sample drops at least the whole plan's share of the pairs
-/// it reads.
+/// Where a side's whole search is preceded by a search over a sample of one
+/// parent pair in `2^k`, and how much that sample must drop. The sample keeps
+/// one parent node in `2^kn` and, in a node kept, the groups of one sibling
+/// in `2^kg`, `kn + kg = k`, so each group is whole in it or absent. A subset
+/// context on the level is one on any subset of its groups, so every absorb
+/// of the whole plan whose absorbed node keeps two entries is in the sample,
+/// and the sample drops at least the whole plan's share of the pairs it
+/// reads.
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     /// The fewest live parent pairs of a side sampled.
     min_pairs: u64,
-    /// The fewest parent pairs a child node, and parent nodes, a sample
-    /// reads.
+    /// The fewest parent pairs a child node a sample reads, and pairs in
+    /// all, `2^min_read_log2`.
     pairs_per_child: u64,
+    min_read_log2: u32,
+    /// The fewest parent nodes a sample reads; the rest of `k` is a group
+    /// sample.
     min_nodes: u64,
     min_shift: u32,
     max_shift: u32,
@@ -150,8 +155,15 @@ struct Sample {
     refuse_per_mille: u64,
 }
 
-const SAMPLE: Sample =
-    Sample { min_pairs: 1 << 16, pairs_per_child: 8, min_nodes: 64, min_shift: 2, max_shift: 4, refuse_per_mille: 250 };
+const SAMPLE: Sample = Sample {
+    min_pairs: 1 << 16,
+    pairs_per_child: 8,
+    min_read_log2: 14,
+    min_nodes: 64,
+    min_shift: 2,
+    max_shift: 4,
+    refuse_per_mille: 250,
+};
 
 impl Sample {
     /// [`SAMPLE`], or the sample a test set on this thread.
@@ -163,18 +175,23 @@ impl Sample {
         SAMPLE
     }
 
-    /// The `k` of a side's sample, `None` where the whole search runs alone.
-    fn shift(self, parent_pairs: u64, parent_nodes: usize, child_nodes: usize) -> Option<u32> {
+    /// The `(kn, kg)` of a side's sample, `None` where the whole search runs
+    /// alone.
+    fn shift(self, parent_pairs: u64, parent_nodes: usize, child_nodes: usize) -> Option<(u32, u32)> {
         if parent_pairs < self.min_pairs {
             return None;
         }
         let per_child = parent_pairs / (self.pairs_per_child * child_nodes.max(1) as u64);
-        let nodes = parent_nodes as u64 / self.min_nodes;
-        if per_child == 0 || nodes == 0 {
+        let over = parent_pairs >> self.min_read_log2;
+        if per_child == 0 || over == 0 {
             return None;
         }
-        let k = self.max_shift.min(per_child.ilog2()).min(nodes.ilog2());
-        (k >= self.min_shift).then_some(k)
+        let k = self.max_shift.min(per_child.ilog2()).min(over.ilog2());
+        if k < self.min_shift {
+            return None;
+        }
+        let kn = k.min((parent_nodes as u64 / self.min_nodes).checked_ilog2().unwrap_or(0));
+        Some((kn, k - kn))
     }
 
     /// Whether a sample that drops `dropped` parent pairs of the `read` it
@@ -188,6 +205,15 @@ impl Sample {
 /// parent node `i`.
 fn sampled(i: usize, shift: u32) -> bool {
     shift == 0 || (i as u32).wrapping_mul(0x9E37_79B1) >> (32 - shift) == 0
+}
+
+/// Whether the hashed selection of a group sample of one in `2^shift` keeps
+/// the groups of sibling `sg`. The multiplier differs from [`sampled`]'s, so
+/// that the two selections are independent where node and sibling indices
+/// coincide.
+#[inline(always)]
+fn sampled_sibling(sg: u32, shift: u32) -> bool {
+    shift == 0 || sg.wrapping_mul(0x85EB_CA6B) >> (32 - shift) == 0
 }
 
 /// The plan's work a call, in member reads per parent pair read; a call
@@ -389,7 +415,8 @@ pub(super) fn absorb_at(
                 refused
             }
         };
-        let found = !refused && stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, 0, s))?;
+        let found =
+            !refused && stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, (0, 0), s))?;
         if found && (cfg!(debug_assertions) || stats::check()) {
             check_plan(tdd, parent, i == 0, s);
         }
@@ -449,8 +476,8 @@ fn pays(gate: Gate, s: &AbsorbScratch, copied: u64) -> bool {
     pays
 }
 
-/// Reads the contexts of `child` under `parent`, from the sampled parent
-/// nodes where `shift` is not 0, and plans one pass of absorbs into `s.plan`
+/// Reads the contexts of `child` under `parent`, from the sample
+/// [`Sample::shift`] gave as `(kn, kg)` where it is not `(0, 0)`, and plans one pass of absorbs into `s.plan`
 /// and `s.drops`. Says whether any was planned.
 fn search_side(
     lim: &Limits,
@@ -458,9 +485,10 @@ fn search_side(
     parent: VtreeIdx,
     child: VtreeIdx,
     left: bool,
-    shift: u32,
+    (kn, kg): (u32, u32),
     s: &mut AbsorbScratch,
 ) -> Result<bool, OperationError> {
+    let shift = kn + kg;
     let cl = &tdd.levels[child.idx()];
     let pl = &tdd.levels[parent.idx()];
     let n = cl.nodes().len();
@@ -476,7 +504,7 @@ fn search_side(
     start_read(lim, s, n, siblings, pl.arena_len() >> shift)?;
     let column = pl.pair_counts_column().filter(|c| !c.is_trivial());
     let read =
-        if left { read_level::<true>(lim, s, pl, column, shift) } else { read_level::<false>(lim, s, pl, column, shift) };
+        if left { read_level::<true>(lim, s, pl, column, kn, kg) } else { read_level::<false>(lim, s, pl, column, kn, kg) };
     match read {
         Ok(()) => {}
         Err(Stop::Closed) => return Ok(false),
@@ -512,17 +540,23 @@ fn read_level<const LEFT: bool>(
     s: &mut AbsorbScratch,
     pl: &TddLevel,
     column: Option<&CountColumn>,
-    shift: u32,
+    kn: u32,
+    kg: u32,
 ) -> Result<(), Stop> {
     let mut visit = |i, pairs: &[ChildPair], at: Option<usize>| {
-        read_node::<LEFT>(lim, s, i, pairs, column.zip(at)).map_err(Stop::Failed)?;
+        if kg == 0 {
+            read_node::<LEFT, false>(lim, s, i, pairs, column.zip(at), 0)
+        } else {
+            read_node::<LEFT, true>(lim, s, i, pairs, column.zip(at), kg)
+        }
+        .map_err(Stop::Failed)?;
         if s.open == 0 { Err(Stop::Closed) } else { Ok(()) }
     };
-    let read = if shift == 0 {
+    let read = if kn == 0 {
         pl.try_for_each_stored_node(visit)
     } else {
         (0..pl.nodes().len())
-            .filter(|&i| sampled(i, shift))
+            .filter(|&i| sampled(i, kn))
             .filter_map(|i| pl.stored_counted_of(i).map(|(pairs, at)| (i, pairs, at)))
             .try_for_each(|(i, pairs, at)| visit(i, pairs, at))
     };
@@ -532,20 +566,23 @@ fn read_level<const LEFT: bool>(
 
 /// Reads parent node `i`: its pairs' groups, records and the live counts of
 /// the child nodes they name (the child on the left where `LEFT`), with
-/// their coefficients from `coefs` (column, first slot) where given.
+/// their coefficients from `coefs` (column, first slot) where given; only the
+/// pairs whose sibling a group sample of one in `2^kg` keeps where `GROUPS`.
 #[inline(always)]
-fn read_node<const LEFT: bool>(
+fn read_node<const LEFT: bool, const GROUPS: bool>(
     lim: &Limits,
     s: &mut AbsorbScratch,
     i: usize,
     pairs: &[ChildPair],
     coefs: Option<(&CountColumn, usize)>,
+    kg: u32,
 ) -> Result<(), OperationError> {
-    let k = pairs.len();
-    s.read += k as u64;
     let side = |p: &ChildPair| if LEFT { (p.left.0, p.right.0) } else { (p.right.0, p.left.0) };
+    let kept = |p: &&ChildPair| !GROUPS || sampled_sibling(side(p).1, kg);
+    let k = if GROUPS { pairs.iter().filter(kept).count() } else { pairs.len() };
+    s.read += k as u64;
     if k < 2 {
-        for p in pairs {
+        for p in pairs.iter().filter(kept) {
             let t = side(p).0 as usize;
             s.open -= usize::from(s.live[t] & LONE == 0);
             s.live[t] = (s.live[t] + 1) | LONE;
@@ -565,7 +602,7 @@ fn read_node<const LEFT: bool>(
     let AbsorbScratch { live, sib, extra, records, gsize, gparent, run, open, .. } = s;
     let (live, sib): (&mut [u32], &mut [u64]) = (live, sib);
     let coefs = match coefs {
-        Some((column, at)) => column.run_of(at, k, run),
+        Some((column, at)) => column.run_of(at, pairs.len(), run),
         None => &[][..],
     };
     let records = &mut records[nr..nr + k];
@@ -574,7 +611,7 @@ fn read_node<const LEFT: bool>(
     let (gsize, gparent) = (&mut gsize[ng..ng + k], &mut gparent[ng..ng + k]);
     let stamp = (i as u64 + 1) << 32;
     let mut m = 0;
-    for (pos, (p, r)) in pairs.iter().zip(records.iter_mut()).enumerate() {
+    for (r, (pos, p)) in records.iter_mut().zip(pairs.iter().enumerate().filter(|(_, p)| kept(p))) {
         let (t, sg) = side(p);
         let cell = match sib.get_mut(sg as usize) {
             Some(cell) => cell,
