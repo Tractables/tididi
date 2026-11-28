@@ -550,19 +550,12 @@ fn carry_numbered(
     lim.reserve(&mut list, wo)?;
     let mut gate = lim.gate_with(APPLY_POLL_STRIDE);
     let carrier = if carrier_f { f.level(ti) } else { g.level(ti) };
-    let mut last = 0;
-    let walked = carrier.try_for_each_node::<Option<OperationError>>(0..wo, |j, pairs| {
-        gate.poll(pairs.len() as u64).map_err(Some)?;
-        let passed = |pair: &ChildPair| partner[if passed_left { pair.left.raw() } else { pair.right.raw() } as usize];
-        let i = passed(&pairs[0]);
-        if pairs[1..].iter().any(|pair| passed(pair) != i) || (!carrier_f && i < last) {
-            return Err(None);
-        }
-        last = i;
-        let (fi, gi) = if carrier_f { (j as u32, i) } else { (i, j as u32) };
-        list.push(ProductEntry { f_idx: FNodeIdx(fi), g_idx: GNodeIdx(gi), prod_idx: ProductNodeIdx(j as u32) });
-        Ok(())
-    });
+    let walked = match (passed_left, carrier_f) {
+        (true, true) => numbered_cells::<true, true>(carrier, &partner, wo, &mut gate, &mut list),
+        (true, false) => numbered_cells::<true, false>(carrier, &partner, wo, &mut gate, &mut list),
+        (false, true) => numbered_cells::<false, true>(carrier, &partner, wo, &mut gate, &mut list),
+        (false, false) => numbered_cells::<false, false>(carrier, &partner, wo, &mut gate, &mut list),
+    };
     match walked {
         Ok(()) => {}
         Err(None) => {
@@ -581,6 +574,55 @@ fn carry_numbered(
     note_pass_numbered(true);
     run.products.publish_listed(ti, (wf, wg), list, wo)?;
     Ok(true)
+}
+
+/// [`carry_numbered`]'s walk: the cell of each of the carrier's first `wo`
+/// nodes, the passing node `partner` gives its pairs' passed child on the
+/// left where `LEFT`, into `list`, which has room; `Err(None)` where a
+/// node's pairs meet two passing nodes, or, where the carrier is `g`, the
+/// passing nodes fall.
+fn numbered_cells<const LEFT: bool, const CARRIER_F: bool>(
+    carrier: &TddLevel,
+    partner: &[u32],
+    wo: usize,
+    gate: &mut crate::limits::PollGate<'_>,
+    list: &mut Vec<ProductEntry>,
+) -> Result<(), Option<OperationError>> {
+    let mut last = 0;
+    match carrier.stored() {
+        Some(stored) => {
+            for (j, node) in stored.nodes()[..wo].iter().enumerate() {
+                numbered_cell::<LEFT, CARRIER_F>(j, stored.of(node), partner, &mut last, gate, list)?;
+            }
+            Ok(())
+        }
+        None => carrier.try_for_each_node(0..wo, |j, pairs| {
+            numbered_cell::<LEFT, CARRIER_F>(j, pairs, partner, &mut last, gate, list)
+        }),
+    }
+}
+
+/// [`numbered_cells`] at carrier node `j`, after a node whose passing node
+/// was `last`.
+#[inline(always)]
+fn numbered_cell<const LEFT: bool, const CARRIER_F: bool>(
+    j: usize,
+    pairs: &[ChildPair],
+    partner: &[u32],
+    last: &mut u32,
+    gate: &mut crate::limits::PollGate<'_>,
+    list: &mut Vec<ProductEntry>,
+) -> Result<(), Option<OperationError>> {
+    gate.poll(pairs.len() as u64).map_err(Some)?;
+    let passed = |pair: &ChildPair| partner[passed_side::<LEFT>(pair).0 as usize];
+    let i = passed(&pairs[0]);
+    if pairs[1..].iter().any(|pair| passed(pair) != i) || (!CARRIER_F && i < *last) {
+        return Err(None);
+    }
+    *last = i;
+    let (fi, gi) = if CARRIER_F { (j as u32, i) } else { (i, j as u32) };
+    list.push(ProductEntry { f_idx: FNodeIdx(fi), g_idx: GNodeIdx(gi), prod_idx: ProductNodeIdx(j as u32) });
+    Ok(())
 }
 
 /// [`take_pass_level`] where the passed child's cells the carrier reads are
@@ -747,7 +789,8 @@ impl PassRows<'_> {
         (offsets, inverse): (&[u32], &[u32]),
         rising: bool,
     ) -> Result<(), OperationError> {
-        let products = |y: u32| &inverse[2 * offsets[y as usize] as usize..2 * offsets[y as usize + 1] as usize];
+        let (found, _) = inverse.as_chunks::<2>();
+        let products = |y: u32| &found[offsets[y as usize] as usize..offsets[y as usize + 1] as usize];
         match self.f_major {
             true => self.emit_listed_by_passing::<LEFT>(lim, level, list, &products),
             false => self.emit_listed_by_carrier::<LEFT>(lim, level, list, &products, rising),
@@ -763,7 +806,7 @@ impl PassRows<'_> {
         lim: &crate::limits::Limits,
         level: &mut TddLevel,
         list: &mut Vec<ProductEntry>,
-        products: &impl Fn(u32) -> &'p [u32],
+        products: &impl Fn(u32) -> &'p [[u32; 2]],
         rising: bool,
     ) -> Result<(), OperationError> {
         let carrier = self.carrier;
@@ -781,14 +824,14 @@ impl PassRows<'_> {
             // A one-pair node's products sorted by passing node are its cells
             // in order. A child's list is not always in cell order.
             if let [pair] = pairs
-                && (rising || products(passed_side::<LEFT>(pair).0).chunks_exact(2).is_sorted_by_key(|found| found[0]))
+                && (rising || products(passed_side::<LEFT>(pair).0).is_sorted_by_key(|found| found[0]))
             {
                 let (y, other) = passed_side::<LEFT>(pair);
                 let found = products(y);
-                self.gate.poll((found.len() / 2) as u64)?;
-                self.dropped |= found.len() / 2 < self.meets();
-                lim.reserve(list, found.len() / 2)?;
-                for found in found.chunks_exact(2) {
+                self.gate.poll(found.len() as u64)?;
+                self.dropped |= found.len() < self.meets();
+                room(lim, list, found.len())?;
+                for found in found {
                     list.push(ProductEntry {
                         f_idx: FNodeIdx(x as u32),
                         g_idx: GNodeIdx(found[0]),
@@ -796,12 +839,12 @@ impl PassRows<'_> {
                     });
                     level.nodes.stored_mut().push(EncodedNode::inline(carried::<LEFT>(other, found[1])));
                 }
-                self.inline += found.len() / 2;
+                self.inline += found.len();
                 return Ok(());
             }
             let (mut total, mut fewest) = (0, usize::MAX);
             for pair in pairs {
-                let n = products(passed_side::<LEFT>(pair).0).len() / 2;
+                let n = products(passed_side::<LEFT>(pair).0).len();
                 total += n;
                 fewest = fewest.min(n);
             }
@@ -813,14 +856,14 @@ impl PassRows<'_> {
                 return Ok(());
             }
             if rising && pairs.len() <= MERGED_PAIRS {
-                lim.reserve(list, total)?;
+                room(lim, list, total)?;
                 return self.merge_cells::<LEFT>(level, list, x as u32, pairs, products);
             }
             cell.clear();
-            lim.reserve(&mut *cell, total)?;
+            room(lim, &mut *cell, total)?;
             for pair in pairs {
                 let (y, other) = passed_side::<LEFT>(pair);
-                for found in products(y).chunks_exact(2) {
+                for found in products(y) {
                     let seq = cell.len() as u64;
                     cell.push(((found[0] as u64) << 32 | seq, carried::<LEFT>(other, found[1])));
                 }
@@ -836,7 +879,7 @@ impl PassRows<'_> {
                 cell.sort_unstable_by_key(|&(key, _)| key);
                 &cell
             };
-            lim.reserve(list, cells.len())?;
+            room(lim, list, cells.len())?;
             let mut k = 0;
             while k < cells.len() {
                 let i = cells[k].0 >> 32;
@@ -860,13 +903,13 @@ impl PassRows<'_> {
         lim: &crate::limits::Limits,
         level: &mut TddLevel,
         list: &mut Vec<ProductEntry>,
-        products: &impl Fn(u32) -> &'p [u32],
+        products: &impl Fn(u32) -> &'p [[u32; 2]],
     ) -> Result<(), OperationError> {
         use crate::limits::growth::Transient;
         let carrier = self.carrier;
         let (mut dropped, mut total, meets) = (false, 0, self.meets());
         carrier.for_each_node_pair(|_, pair| {
-            let found = products(passed_side::<LEFT>(&pair).0).len() / 2;
+            let found = products(passed_side::<LEFT>(&pair).0).len();
             dropped |= found < meets;
             total += found;
         });
@@ -882,7 +925,7 @@ impl PassRows<'_> {
                 self.gate.poll(pairs.len() as u64)?;
                 for pair in pairs {
                     let (y, other) = passed_side::<LEFT>(pair);
-                    for found in products(y).chunks_exact(2) {
+                    for found in products(y) {
                         let seq = cells.len() as u64;
                         cells.push((((found[0] as u64) << 32 | seq, j as u32), carried::<LEFT>(other, found[1])));
                     }
@@ -906,42 +949,48 @@ impl PassRows<'_> {
         // bucket is written.
         let mut ends: Transient<'_, Vec<usize>> = Transient::new(lim, Vec::new());
         lim.try_resize(&mut *ends, self.passing + 1, 0)?;
+        let ends: &mut [usize] = &mut ends;
         carrier.for_each_node_pair(|_, pair| {
-            for found in products(passed_side::<LEFT>(&pair).0).chunks_exact(2) {
+            for found in products(passed_side::<LEFT>(&pair).0) {
                 ends[found[0] as usize + 1] += 1;
             }
         });
         for i in 0..self.passing {
             ends[i + 1] += ends[i];
         }
-        let mut bucket: Transient<'_, Vec<(u32, ChildPair)>> = Transient::new(lim, Vec::new());
-        lim.try_resize(&mut *bucket, total, (0, ChildPair::new(NodeIdx(0), NodeIdx(0))))?;
+        // Bucket entry `k` is the carrier node `owners[k]`'s pair `moved[k]`.
+        let mut owners: Transient<'_, Vec<u32>> = Transient::new(lim, Vec::new());
+        lim.try_resize(&mut *owners, total, 0)?;
+        let mut moved: Transient<'_, Vec<ChildPair>> = Transient::new(lim, Vec::new());
+        lim.try_resize(&mut *moved, total, ChildPair::new(NodeIdx(0), NodeIdx(0)))?;
+        let (owners, moved): (&mut [u32], &mut [ChildPair]) = (&mut owners, &mut moved);
+        let gate = &mut self.gate;
         carrier.try_for_each_node::<OperationError>(0..self.width, |j, pairs| {
-            self.gate.poll(pairs.len() as u64)?;
+            gate.poll(pairs.len() as u64)?;
             for pair in pairs {
                 let (y, other) = passed_side::<LEFT>(pair);
-                for found in products(y).chunks_exact(2) {
+                for found in products(y) {
                     let at = &mut ends[found[0] as usize];
-                    bucket[*at] = (j as u32, carried::<LEFT>(other, found[1]));
+                    owners[*at] = j as u32;
+                    moved[*at] = carried::<LEFT>(other, found[1]);
                     *at += 1;
                 }
             }
             Ok(())
         })?;
         lim.reserve(list, total)?;
-        let mut start = 0;
-        for i in 0..self.passing {
-            let end = ends[i];
-            self.gate.poll((end - start) as u64)?;
-            let mut k = start;
-            while k < end {
-                let j = bucket[k].0;
-                let run = k + bucket[k..end].iter().take_while(|&&(x, _)| x == j).count();
-                self.push_cell(level, list, (i as u32, j), &bucket[k..run])?;
-                k = run;
+        let width_cap = self.width_cap;
+        let buckets = (&ends[..self.passing], &*owners, &*moved);
+        let gate = &mut self.gate;
+        let wrote = CellRoom::write_with(list, level, (total, total), width_cap, |room| emit_buckets(room, gate, buckets));
+        self.inline += match wrote {
+            Some(inline) => inline?,
+            None => {
+                let mut pushes = Pushes { level, list, width_cap, inline: 0 };
+                emit_buckets(&mut pushes, gate, buckets)?;
+                pushes.inline
             }
-            start = end;
-        }
+        };
         Ok(())
     }
 
@@ -955,20 +1004,22 @@ impl PassRows<'_> {
         list: &mut Vec<ProductEntry>,
         x: u32,
         pairs: &[ChildPair],
-        products: &impl Fn(u32) -> &'p [u32],
+        products: &impl Fn(u32) -> &'p [[u32; 2]],
     ) -> Result<(), OperationError> {
-        let m = pairs.len();
-        let mut heads: [(&[u32], EncodedChildRef); MERGED_PAIRS] = [(&[], EncodedChildRef(0)); MERGED_PAIRS];
-        for (head, pair) in heads.iter_mut().zip(pairs) {
+        // A spent list keys `u32::MAX`.
+        let mut lists: [&[[u32; 2]]; MERGED_PAIRS] = [&[]; MERGED_PAIRS];
+        let mut others = [EncodedChildRef(0); MERGED_PAIRS];
+        let mut keys = [u32::MAX; MERGED_PAIRS];
+        let mut i = u32::MAX;
+        for (h, pair) in pairs.iter().enumerate() {
             let (y, other) = passed_side::<LEFT>(pair);
-            *head = (products(y), other);
+            lists[h] = products(y);
+            others[h] = other;
+            keys[h] = lists[h].first().map_or(u32::MAX, |p| p[0]);
+            i = i.min(keys[h]);
         }
-        let heads = &mut heads[..m];
-        loop {
-            let i = heads.iter().filter_map(|(found, _)| found.first()).fold(u32::MAX, |i, &p| i.min(p));
-            if i == u32::MAX {
-                return Ok(());
-            }
+        let m = pairs.len();
+        while i != u32::MAX {
             list.push(ProductEntry {
                 f_idx: FNodeIdx(x),
                 g_idx: GNodeIdx(i),
@@ -976,13 +1027,14 @@ impl PassRows<'_> {
             });
             let out = level.pairs.stored_mut();
             let start = out.len();
-            for (found, other) in heads.iter_mut() {
-                if let [p, product, rest @ ..] = *found
-                    && *p == i
-                {
-                    out.push(carried::<LEFT>(*other, *product));
-                    *found = rest;
+            let mut next = u32::MAX;
+            for h in 0..m {
+                if keys[h] == i {
+                    out.push(carried::<LEFT>(others[h], lists[h][0][1]));
+                    lists[h] = &lists[h][1..];
+                    keys[h] = lists[h].first().map_or(u32::MAX, |p| p[0]);
                 }
+                next = next.min(keys[h]);
             }
             let n = out.len() - start;
             if n == 1 {
@@ -992,7 +1044,9 @@ impl PassRows<'_> {
             } else {
                 level.try_push_multi_by_range(self.width_cap, start, n)?;
             }
+            i = next;
         }
+        Ok(())
     }
 
     /// The passing nodes each carrier pair meets: those `literals` keeps.
@@ -1005,6 +1059,7 @@ impl PassRows<'_> {
 
     /// Write the cell `(f, g)`, whose pairs are those of `run` in order, as
     /// the next node of `level`, and its entry in `list`, which has room.
+    #[inline(always)]
     fn push_cell<K>(
         &mut self,
         level: &mut TddLevel,
@@ -1104,6 +1159,198 @@ impl PassRows<'_> {
     }
 }
 
+/// [`PassRows::emit_listed_by_passing`]'s cells into `sink`: bucket `i`,
+/// from the previous bucket's end to `ends[i]`, holds passing node `i`'s
+/// pairs, `moved[k]` of carrier node `owners[k]`, in carrier order.
+#[inline(always)]
+fn emit_buckets<S: CellSink>(
+    sink: &mut S,
+    gate: &mut crate::limits::PollGate<'_>,
+    (ends, owners, moved): (&[usize], &[u32], &[ChildPair]),
+) -> Result<(), OperationError> {
+    let mut start = 0;
+    for (i, &end) in ends.iter().enumerate() {
+        if end == start {
+            continue;
+        }
+        gate.poll((end - start) as u64)?;
+        let (js, cells) = (&owners[start..end], &moved[start..end]);
+        let mut k = 0;
+        while k < js.len() {
+            let j = js[k];
+            sink.entry(i as u32, j);
+            let first = sink.pairs();
+            let mut last = cells[k];
+            sink.pair(last);
+            k += 1;
+            while k < js.len() && js[k] == j {
+                last = cells[k];
+                sink.pair(last);
+                k += 1;
+            }
+            sink.close(first, last)?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Where the listed routes write cells in cell order: a cell is its
+/// [`entry`](Self::entry), then its pairs, then [`close`](Self::close).
+trait CellSink {
+    /// The cell `(f, g)`'s product list entry, naming the node `close` makes.
+    fn entry(&mut self, f: u32, g: u32);
+    fn pair(&mut self, pair: ChildPair);
+    /// The pairs written so far.
+    fn pairs(&mut self) -> usize;
+    /// Make the pairs written since `first`, the last of them `last`, one
+    /// node: inline where there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`OperationError::IndexOverflow`] where a node of several pairs
+    /// would pass the level width cap, and [`OperationError::OverBudget`]
+    /// where its encoding's growth is refused.
+    fn close(&mut self, first: usize, last: ChildPair) -> Result<(), OperationError>;
+}
+
+/// A [`CellSink`] that pushes onto the level and the list.
+struct Pushes<'l> {
+    level: &'l mut TddLevel,
+    list: &'l mut Vec<ProductEntry>,
+    width_cap: usize,
+    inline: usize,
+}
+
+impl CellSink for Pushes<'_> {
+    #[inline(always)]
+    fn entry(&mut self, f: u32, g: u32) {
+        let prod = self.level.nodes.stored().len() as u32;
+        self.list.push(ProductEntry { f_idx: FNodeIdx(f), g_idx: GNodeIdx(g), prod_idx: ProductNodeIdx(prod) });
+    }
+
+    #[inline(always)]
+    fn pair(&mut self, pair: ChildPair) {
+        self.level.pairs.stored_mut().push(pair);
+    }
+
+    #[inline(always)]
+    fn pairs(&mut self) -> usize {
+        self.level.pairs.stored_mut().len()
+    }
+
+    #[inline(always)]
+    fn close(&mut self, first: usize, last: ChildPair) -> Result<(), OperationError> {
+        let n = self.pairs() - first;
+        if n == 1 {
+            self.level.pairs.stored_mut().truncate(first);
+            self.level.nodes.stored_mut().push(EncodedNode::inline(last));
+            self.inline += 1;
+            return Ok(());
+        }
+        self.level.try_push_multi_by_range(self.width_cap, first, n)
+    }
+}
+
+/// A [`CellSink`] that writes into room the level and the list already
+/// have, keeping the counts in registers rather than in the vectors.
+struct CellRoom<'l> {
+    list: &'l mut [std::mem::MaybeUninit<ProductEntry>],
+    nodes: &'l mut [std::mem::MaybeUninit<EncodedNode>],
+    pairs: &'l mut [std::mem::MaybeUninit<ChildPair>],
+    /// The level's nodes and pairs before the first cell.
+    base: (usize, usize),
+    /// The entries, nodes and pairs written.
+    written: (usize, usize, usize),
+    width_cap: usize,
+    inline: usize,
+}
+
+impl CellRoom<'_> {
+    /// Run `write` on the room `list` and `level` have for `cells` cells of
+    /// `pairs` pairs in all, then give the vectors the lengths it wrote; the
+    /// inline nodes it wrote. `None`, with `write` not run, where the room
+    /// is short or a pair index could need the ranged encoding. Where
+    /// `write` fails, the vectors keep their lengths.
+    fn write_with(
+        list: &mut Vec<ProductEntry>,
+        level: &mut TddLevel,
+        (cells, pairs): (usize, usize),
+        width_cap: usize,
+        write: impl FnOnce(&mut CellRoom<'_>) -> Result<(), OperationError>,
+    ) -> Option<Result<usize, OperationError>> {
+        let nodes = level.nodes.stored_mut();
+        let out = level.pairs.stored_mut();
+        let base = (nodes.len(), out.len());
+        let fits = list.capacity() - list.len() >= cells
+            && nodes.capacity() - nodes.len() >= cells
+            && out.capacity() - out.len() >= pairs
+            && base.1 + pairs < 1 << 31;
+        if !fits {
+            return None;
+        }
+        let mut room = CellRoom {
+            list: list.spare_capacity_mut(),
+            nodes: nodes.spare_capacity_mut(),
+            pairs: out.spare_capacity_mut(),
+            base,
+            written: (0, 0, 0),
+            width_cap,
+            inline: 0,
+        };
+        if let Err(error) = write(&mut room) {
+            return Some(Err(error));
+        }
+        let ((l, n, p), inline) = (room.written, room.inline);
+        // Safety: `entry`, `close` and `pair` wrote, in order, every slot of
+        // the spare capacity below these counts (`close` takes back the slot
+        // of a lone pair, which its inline node holds).
+        unsafe {
+            list.set_len(list.len() + l);
+            level.nodes.stored_mut().set_len(base.0 + n);
+            level.pairs.stored_mut().set_len(base.1 + p);
+        }
+        Some(Ok(inline))
+    }
+}
+
+impl CellSink for CellRoom<'_> {
+    #[inline(always)]
+    fn entry(&mut self, f: u32, g: u32) {
+        let prod = (self.base.0 + self.written.1) as u32;
+        self.list[self.written.0].write(ProductEntry { f_idx: FNodeIdx(f), g_idx: GNodeIdx(g), prod_idx: ProductNodeIdx(prod) });
+        self.written.0 += 1;
+    }
+
+    #[inline(always)]
+    fn pair(&mut self, pair: ChildPair) {
+        self.pairs[self.written.2].write(pair);
+        self.written.2 += 1;
+    }
+
+    #[inline(always)]
+    fn pairs(&mut self) -> usize {
+        self.base.1 + self.written.2
+    }
+
+    #[inline(always)]
+    fn close(&mut self, first: usize, last: ChildPair) -> Result<(), OperationError> {
+        let n = self.pairs() - first;
+        let node = match n {
+            1 => {
+                self.written.2 -= 1;
+                self.inline += 1;
+                EncodedNode::inline(last)
+            }
+            _ if self.base.0 + self.written.1 >= self.width_cap => return Err(OperationError::IndexOverflow),
+            _ => EncodedNode::multi_pair(first as u32, n as u32),
+        };
+        self.nodes[self.written.1].write(node);
+        self.written.1 += 1;
+        Ok(())
+    }
+}
+
 /// The most pairs of a carrier node whose cells [`PassRows::merge_cells`]
 /// merges: each cell reads every pair's head.
 const MERGED_PAIRS: usize = 8;
@@ -1139,6 +1386,17 @@ pub(super) fn count_by_passing(
     }
     starts[..=passing].fill(0);
     Ok(())
+}
+
+/// [`Limits::reserve`](crate::limits::Limits::reserve) of room for `n`
+/// more in `v`, past a test inline: a call per carrier node costs about a
+/// product's worth of the route where the room is there.
+#[inline(always)]
+fn room<T>(lim: &crate::limits::Limits, v: &mut Vec<T>, n: usize) -> Result<(), OperationError> {
+    match v.capacity() - v.len() < n {
+        true => lim.reserve(v, n),
+        false => Ok(()),
+    }
 }
 
 /// A carrier pair's child on the passed side, and its other side.

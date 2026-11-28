@@ -459,28 +459,23 @@ impl Products {
         (offsets, entries): (&mut Vec<u32>, &mut Vec<u32>),
     ) -> Result<Option<bool>, OperationError> {
         let lim = eng.limits();
-        let row = |other: u32| match pinned {
-            Some(p) => (other == p).then_some(0),
-            None => ((other as usize) < rows).then_some(other),
-        };
-        let sides = |e: &ProductEntry| if carrier_f { (e.f_idx.idx(), e.g_idx.0) } else { (e.g_idx.idx(), e.f_idx.0) };
         let list = &self.product_lists[c];
+        // A row is the other operand's node less `low`, kept below `rows`:
+        // one test for a pinned node and for the first `rows`.
+        let (low, kept) = match pinned {
+            Some(p) => (p, 1),
+            None => (0, rows),
+        };
         offsets.clear();
         lim.try_resize(offsets, width + 1, 0)?;
-        let (mut sorted, mut last) = (true, None);
-        for e in list {
-            let (x, other) = sides(e);
-            let cell = (e.f_idx.0, e.g_idx.0);
-            sorted &= last < Some(cell);
-            last = Some(cell);
-            if row(other).is_some() {
-                offsets[x + 1] += 1;
-            }
-        }
+        let sorted = match carrier_f {
+            true => count_columns::<true>(list, (low, kept), offsets),
+            false => count_columns::<false>(list, (low, kept), offsets),
+        };
         for x in 0..width {
             offsets[x + 1] += offsets[x];
         }
-        let cells = width * if pinned.is_some() { 1 } else { rows };
+        let cells = width * kept;
         if 4 * offsets[width] as usize > cells {
             return Ok(None);
         }
@@ -488,16 +483,10 @@ impl Products {
         super::note_pass_table((list.len() + width) as u64);
         entries.clear();
         lim.try_resize(entries, 2 * offsets[width] as usize, 0)?;
-        // Each node's offset runs to its end as its entries are written, and
-        // is then the next node's start.
-        for e in list {
-            let (x, other) = sides(e);
-            if let Some(r) = row(other) {
-                let at = &mut offsets[x];
-                entries[2 * *at as usize] = r;
-                entries[2 * *at as usize + 1] = e.prod_idx.0;
-                *at += 1;
-            }
+        let (found, _) = entries.as_chunks_mut::<2>();
+        match carrier_f {
+            true => fill_columns::<true>(list, (low, kept), offsets, found),
+            false => fill_columns::<false>(list, (low, kept), offsets, found),
         }
         offsets.copy_within(0..width, 1);
         offsets[0] = 0;
@@ -526,15 +515,14 @@ impl Products {
         }
         partner.clear();
         eng.limits().try_resize(partner, width, super::NO_PRODUCT)?;
-        for e in list {
-            let (x, other) = if carrier_f { (e.f_idx.idx(), e.g_idx.0) } else { (e.g_idx.idx(), e.f_idx.0) };
-            if e.prod_idx.0 as usize != x || other as usize >= rows || partner[x] != super::NO_PRODUCT {
-                return Ok(false);
-            }
-            partner[x] = other;
+        let numbered = match carrier_f {
+            true => partners::<true>(list, rows, partner),
+            false => partners::<false>(list, rows, partner),
+        };
+        if numbered {
+            eng.limits().charge_work(list.len() as u64);
         }
-        eng.limits().charge_work(list.len() as u64);
-        Ok(true)
+        Ok(numbered)
     }
 
     /// Child level `c`'s products along each of `rows` nodes of the narrow
@@ -731,4 +719,54 @@ impl Products {
         self.ensure_product_list_for_child(eng, idx, f_width, g_width, g_identity, f_identity)?;
         self.arena.ensure_grid(eng, idx, f_width, g_width, &self.product_lists[idx])
     }
+}
+
+/// An entry's carrier node and the other operand's, `f`'s first where
+/// `CARRIER_F`.
+#[inline(always)]
+fn carrier_sides<const CARRIER_F: bool>(e: &ProductEntry) -> (usize, u32) {
+    if CARRIER_F { (e.f_idx.idx(), e.g_idx.0) } else { (e.g_idx.idx(), e.f_idx.0) }
+}
+
+/// [`Products::invert_columns`]'s count: each carrier node's entries whose
+/// other node less `low` is below `kept`, into `offsets[x + 1]`; whether
+/// the list is in cell order.
+fn count_columns<const CARRIER_F: bool>(list: &[ProductEntry], (low, kept): (u32, usize), offsets: &mut [u32]) -> bool {
+    let (mut sorted, mut next) = (true, 0u64);
+    for e in list {
+        let cell = (e.f_idx.0 as u64) << 32 | e.g_idx.0 as u64;
+        sorted &= cell >= next;
+        next = cell + 1;
+        let (x, other) = carrier_sides::<CARRIER_F>(e);
+        offsets[x + 1] += ((other.wrapping_sub(low) as usize) < kept) as u32;
+    }
+    sorted
+}
+
+/// [`Products::invert_columns`]'s fill: each kept entry's row and product
+/// at its carrier node's offset, which runs to the node's end.
+fn fill_columns<const CARRIER_F: bool>(
+    list: &[ProductEntry], (low, kept): (u32, usize), offsets: &mut [u32], found: &mut [[u32; 2]],
+) {
+    for e in list {
+        let (x, other) = carrier_sides::<CARRIER_F>(e);
+        let row = other.wrapping_sub(low);
+        if (row as usize) < kept {
+            let at = &mut offsets[x];
+            found[*at as usize] = [row, e.prod_idx.0];
+            *at += 1;
+        }
+    }
+}
+
+/// [`Products::carrier_numbered`]'s check, writing `partner` as it goes.
+fn partners<const CARRIER_F: bool>(list: &[ProductEntry], rows: usize, partner: &mut [u32]) -> bool {
+    for e in list {
+        let (x, other) = carrier_sides::<CARRIER_F>(e);
+        if e.prod_idx.0 as usize != x || other as usize >= rows || partner[x] != super::NO_PRODUCT {
+            return false;
+        }
+        partner[x] = other;
+    }
+    true
 }
