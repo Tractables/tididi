@@ -140,11 +140,11 @@ pub(super) fn conjoin_projections_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow
         eng.limits().charge_work((f.vtree().num_nodes() + g.vtree().num_nodes()) as u64);
         let into = match Vtree::leaf_sets_unbuilt(f.vtree(), g.vtree()) {
             Err(error) => return Err(AndRefused { error, f, g }),
-            Ok(Some(LeafSets::Equal(_))) => None,
-            Ok(Some(LeafSets::AInB)) => Some(Arc::clone(g.vtree())),
-            Ok(Some(LeafSets::BInA)) => Some(Arc::clone(f.vtree())),
-            Ok(Some(LeafSets::Union(_))) => return conjoin_borrowing(eng, f, g),
-            Ok(None) => return conjoin_union_kept(eng, f, g),
+            Ok(Ok(LeafSets::Equal(_))) => None,
+            Ok(Ok(LeafSets::AInB)) => Some(Arc::clone(g.vtree())),
+            Ok(Ok(LeafSets::BInA)) => Some(Arc::clone(f.vtree())),
+            Ok(Ok(LeafSets::Union(_))) => return conjoin_borrowing(eng, f, g),
+            Ok(Err(k)) => return conjoin_union_kept(eng, f, g, k),
         };
         let mut out = match into {
             None => conjoin_kept(eng, f, g, Operands::default(), Operands::default(), Operands::default(), Operands::default())?,
@@ -188,7 +188,7 @@ fn conjoin_onto_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>, into: &
 /// [`union::conjoin_union`] with its levels moved; a refusal hands back
 /// both as given.
 #[expect(clippy::result_large_err, reason = "the refusal hands back what it was given")]
-fn conjoin_union_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>) -> Result<Tdd, AndRefused<'a>> {
+fn conjoin_union_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>, k: usize) -> Result<Tdd, AndRefused<'a>> {
     if !union::readable(&f) || !union::readable(&g) {
         return conjoin_borrowing(eng, f, g);
     }
@@ -201,9 +201,8 @@ fn conjoin_union_kept<'a>(eng: &Engine, f: Cow<'a, Tdd>, g: Cow<'a, Tdd>) -> Res
         false => AndRefused { error, f, g },
     };
     let mut reader = union::Reader::new(eng, (f.vtree(), g.vtree()));
-    let into = match Vtree::leaf_sets_reading(f.vtree(), g.vtree(), Some(&mut reader)) {
-        Ok(LeafSets::Union(into)) => into,
-        Ok(_) => unreachable!("leaf sets neither equal nor nested make a union"),
+    let into = match Vtree::union_read(f.vtree(), g.vtree(), k, &mut reader) {
+        Ok(into) => into,
         Err(error) => return Err(back(error, f, g)),
     };
     let mut tables = reader.into_tables().expect("a union begins the reader");
@@ -258,7 +257,7 @@ pub(super) fn check_shared_regions(f: &Tdd, g: &Tdd) -> Result<(), OperationErro
 /// `f ∧ g` where one operand is a constant on the empty projection: false,
 /// or the other operand.
 pub(super) fn conjoin_constant(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>) -> Result<Tdd, OperationError> {
-    Vtree::leaf_sets_unbuilt(f.vtree(), g.vtree())?;
+    Vtree::check_leaf_sets(f.vtree(), g.vtree())?;
     let (constant, other) = match f.vtree().num_nodes() {
         0 => (f, g),
         _ => (g, f),

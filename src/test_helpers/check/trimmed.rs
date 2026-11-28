@@ -126,7 +126,7 @@ fn regions(tdd: &Tdd) -> Result<(), String> {
             return Err(format!("level {} is summed out {}, a region {}", t.0, tdd.level(t).is_marginal(), vtree.node(t).is_region()));
         }
     }
-    let mut spans: Vec<(u32, u32)> = vtree.regions().flat_map(|t| vtree.region_at(t).1.into_vec()).collect();
+    let mut spans: Vec<(u32, u32)> = vtree.regions().flat_map(|t| vtree.region_at(t).1.to_vec()).collect();
     spans.extend(vtree.bottomup().filter(|&t| vtree.node(t).is_var_leaf()).map(|t| {
         let rank = home.rank(vtree.leaf_var(t)).expect("a variable of the home");
         (rank, rank + 1)

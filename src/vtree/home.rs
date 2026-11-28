@@ -477,7 +477,7 @@ pub(crate) struct HomeLink {
 
 /// Home ranks as half-open intervals, ascending, neither touching nor
 /// overlapping.
-pub(crate) type Extent = Box<[(u32, u32)]>;
+pub(crate) type Extent = Arc<[(u32, u32)]>;
 
 /// The home variables a region ([`VtreeNode::is_region`]) stands for, and
 /// where it sits.
@@ -615,6 +615,20 @@ impl HomeLink {
     }
 }
 
+/// The ranks of `a` and `b`, both ascending, once each.
+fn merged(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
+        out.push(x.min(y));
+        i += usize::from(x <= y);
+        j += usize::from(y <= x);
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 /// The extent covering `intervals`, which do not overlap.
 pub(crate) fn coalesce(mut intervals: Vec<(u32, u32)>) -> Extent {
     intervals.sort_unstable();
@@ -625,7 +639,7 @@ pub(crate) fn coalesce(mut intervals: Vec<(u32, u32)>) -> Extent {
             _ => extent.push((lo, hi)),
         }
     }
-    extent.into_boxed_slice()
+    extent.into()
 }
 
 /// Whether every rank of `short` is in `long`, both ascending; `found` is
@@ -1000,54 +1014,71 @@ impl Vtree {
     pub(crate) fn leaf_sets_reading(
         a: &Arc<Vtree>,
         b: &Arc<Vtree>,
-        mut read: Option<&mut impl UnionReader>,
+        read: Option<&mut impl UnionReader>,
     ) -> Result<LeafSets, OperationError> {
         let (la, lb, k) = match Self::compare_leaf_sets(a, b)? {
             Compared::Sets(sets) => return Ok(sets),
             Compared::Union(la, lb, k) => (la, lb, k),
         };
-        if let Some(read) = read.as_deref_mut() {
-            read.begin(k)?;
-        }
-        Ok(match read {
-            None => LeafSets::Union(Self::seated(&la.home, k, false, || Self::union_of((a, la), (b, lb), k, None::<&mut fn(VtreeIdx, [Reading; 2], u32)>))),
-            Some(read) if k == la.home.index().leaf_at.len() => {
-                let index = la.home.index();
-                // The union's nodes are the home's: each built node is
-                // read under the id of the home node it stands for.
-                let mut home_of = vec![VtreeIdx(0); 2 * k - 1];
-                let mut read_home = |t: VtreeIdx, readings: [Reading; 2], seat: u32| {
-                    let at = match t.idx() < k {
-                        true => index.leaf_at[seat as usize],
-                        false => index.gap_node[seat as usize],
-                    };
-                    home_of[t.idx()] = at;
-                    read.read(at, readings.map(|r| match r {
-                        Reading::Pass(c) => Reading::Pass(home_of[c.idx()]),
-                        r => r,
-                    }));
-                };
-                Self::union_of((a, la), (b, lb), k, Some(&mut read_home));
-                LeafSets::Union(Arc::clone(&la.home))
-            }
-            Some(read) => {
-                let mut read_own = |t: VtreeIdx, readings: [Reading; 2], _: u32| read.read(t, readings);
-                LeafSets::Union(Arc::new(Self::union_of((a, la), (b, lb), k, Some(&mut read_own))))
-            }
-        })
+        Ok(LeafSets::Union(match read {
+            None => Self::seated(&la.home, k, false, || Self::union_of((a, la), (b, lb), k, None::<&mut fn(VtreeIdx, [Reading; 2], u32)>)),
+            Some(read) => Self::union_read(a, b, k, read)?,
+        }))
     }
 
-    /// [`Vtree::leaf_sets`] where it builds no projection: `None` where the
-    /// leaf sets of `a` and `b`, which have no region, are neither equal
-    /// nor nested.
+    /// The union of `a` and `b`, of which [`Vtree::leaf_sets_unbuilt`] gave
+    /// `k`, each node given to `read` as [`Vtree::leaf_sets_reading`] gives
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`UnionReader::begin`].
+    pub(crate) fn union_read(a: &Arc<Vtree>, b: &Arc<Vtree>, k: usize, read: &mut impl UnionReader) -> Result<Arc<Vtree>, OperationError> {
+        let (Some(la), Some(lb)) = (a.home.as_ref(), b.home.as_ref()) else { unreachable!("a union is of two projections") };
+        read.begin(k)?;
+        if k < la.home.index().leaf_at.len() {
+            let mut read_own = |t: VtreeIdx, readings: [Reading; 2], _: u32| read.read(t, readings);
+            return Ok(Arc::new(Self::union_of((a, la), (b, lb), k, Some(&mut read_own))));
+        }
+        let index = la.home.index();
+        // The union's nodes are the home's: each built node is
+        // read under the id of the home node it stands for.
+        let mut home_of = vec![VtreeIdx(0); 2 * k - 1];
+        let mut read_home = |t: VtreeIdx, readings: [Reading; 2], seat: u32| {
+            let at = match t.idx() < k {
+                true => index.leaf_at[seat as usize],
+                false => index.gap_node[seat as usize],
+            };
+            home_of[t.idx()] = at;
+            read.read(at, readings.map(|r| match r {
+                Reading::Pass(c) => Reading::Pass(home_of[c.idx()]),
+                r => r,
+            }));
+        };
+        Self::union_of((a, la), (b, lb), k, Some(&mut read_home));
+        Ok(Arc::clone(&la.home))
+    }
+
+    /// Whether [`Vtree::leaf_sets`] of `a` and `b` would refuse them.
     ///
     /// # Errors
     ///
     /// Those of [`Vtree::leaf_sets`].
-    pub(crate) fn leaf_sets_unbuilt(a: &Arc<Vtree>, b: &Arc<Vtree>) -> Result<Option<LeafSets>, OperationError> {
+    pub(crate) fn check_leaf_sets(a: &Arc<Vtree>, b: &Arc<Vtree>) -> Result<(), OperationError> {
+        Self::compare_leaf_sets(a, b).map(drop)
+    }
+
+    /// [`Vtree::leaf_sets`] where it builds no projection: `Err(k)` where
+    /// the leaf sets of `a` and `b`, which have no region, are neither equal
+    /// nor nested, `k` the number of leaves of their union.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Vtree::leaf_sets`].
+    pub(crate) fn leaf_sets_unbuilt(a: &Arc<Vtree>, b: &Arc<Vtree>) -> Result<Result<LeafSets, usize>, OperationError> {
         Ok(match Self::compare_leaf_sets(a, b)? {
-            Compared::Sets(sets) => Some(sets),
-            Compared::Union(..) => None,
+            Compared::Sets(sets) => Ok(sets),
+            Compared::Union(.., k) => Err(k),
         })
     }
 
@@ -1391,8 +1422,13 @@ impl Vtree {
     #[cold]
     fn region_leaf_sets((a, la): (&Arc<Vtree>, &HomeLink), (b, lb): (&Arc<Vtree>, &HomeLink), shared: bool) -> Result<LeafSets, OperationError> {
         let anchor = |link: &HomeLink, region: &Region| link.ranks()[region.at as usize];
+        // Anchors ascend with positions.
         let in_other = |link: &HomeLink, other: &HomeLink, region: &Region| {
-            shared && other.regions.iter().any(|r| r.extent == region.extent && anchor(other, r) == anchor(link, region))
+            shared
+                && other
+                    .regions
+                    .binary_search_by_key(&anchor(link, region), |r| anchor(other, r))
+                    .is_ok_and(|i| other.regions[i].extent == region.extent)
         };
         let mut intervals = Vec::new();
         for (link, other, first) in [(la, lb, true), (lb, la, false)] {
@@ -1404,7 +1440,7 @@ impl Vtree {
                     }
                     continue;
                 }
-                for &(lo, hi) in &region.extent {
+                for &(lo, hi) in region.extent.iter() {
                     let j = other.ranks().partition_point(|&r| r < lo);
                     if other.ranks().get(j).is_some_and(|&r| r < hi) {
                         return Err(OperationError::MarginalLevel(node));
@@ -1423,9 +1459,7 @@ impl Vtree {
             }
             furthest = furthest.max(hi);
         }
-        let mut union = [la.ranks(), lb.ranks()].concat();
-        union.sort_unstable();
-        union.dedup();
+        let union = merged(la.ranks(), lb.ranks());
         match (union.len() > lb.k(), union.len() > la.k()) {
             (false, false) => return Ok(LeafSets::Equal(SameLayout::new(a, b))),
             (false, true) => return Ok(LeafSets::AInB),

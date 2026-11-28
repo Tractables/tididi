@@ -274,7 +274,7 @@ fn only_a_file_that_names_every_leaf_of_its_projection_skips_the_trim() {
 #[test]
 fn a_vtree_with_a_region_is_refused() {
     let home = Home::new(Vtree::balanced(4));
-    let own = Vtree::project_regions(&home, vec![0, 1], vec![(2, vec![(2, 4)].into_boxed_slice())]);
+    let own = Vtree::project_regions(&home, vec![0, 1], vec![(2, vec![(2, 4)].into())]);
     assert!(own.has_regions());
     let f = Tdd::cube(&crate::vtree::Home::unchecked(&Arc::new(Vtree::balanced(4))), [1, 2]).unwrap();
     for back in both_readers(&f, &own) {

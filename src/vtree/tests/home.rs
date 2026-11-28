@@ -191,8 +191,8 @@ fn leaf_sets_compare_and_unite() {
             assert_eq!(vars.len(), other.len());
         }
         match (Vtree::leaf_sets_unbuilt(&a, &b).unwrap(), &got) {
-            (None, LeafSets::Union(_)) => {}
-            (Some(LeafSets::Equal(_)), LeafSets::Equal(_)) | (Some(LeafSets::AInB), LeafSets::AInB) | (Some(LeafSets::BInA), LeafSets::BInA) => {}
+            (Err(k), LeafSets::Union(union)) => assert_eq!(k, union.num_leaves() as usize),
+            (Ok(LeafSets::Equal(_)), LeafSets::Equal(_)) | (Ok(LeafSets::AInB), LeafSets::AInB) | (Ok(LeafSets::BInA), LeafSets::BInA) => {}
             (unbuilt, _) => panic!("unbuilt {unbuilt:?} where the leaf sets are {got:?}"),
         }
         assert_eq!(matches!(Vtree::leaf_sets(&a, tree), Ok(LeafSets::AInB)), a.link_home().is_some());

@@ -17,7 +17,8 @@ use crate::Engine;
 /// One operand's tables, by node of the union: its target, its slot and
 /// whether it passes through, every entry [`Target::Free`], [`Slot::Free`]
 /// and false between conjunctions; the image of each of its nodes; the
-/// internal nodes it is not free at, children before parents.
+/// internal nodes it is not free at, children before parents; the number of
+/// nodes of the union, the entries [`Side::clear`] frees.
 #[derive(Default)]
 struct Side {
     targets: Vec<Target>,
@@ -26,6 +27,7 @@ struct Side {
     embedding: Vec<VtreeIdx>,
     cone: Vec<VtreeIdx>,
     pass_throughs: usize,
+    nodes: usize,
 }
 
 impl Side {
@@ -48,10 +50,11 @@ impl Side {
         self.cone.clear();
         lim.reserve_exact(&mut self.cone, nodes / 2)?;
         self.pass_throughs = 0;
+        self.nodes = nodes;
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, u: VtreeIdx, reading: Reading, leaves: usize) {
         match reading {
             Reading::Own(s) => {
@@ -79,17 +82,10 @@ impl Side {
 
     /// Every entry written free again.
     fn clear(&mut self) {
-        for &u in self.embedding.iter().chain(&self.cone) {
-            if let Some(target) = self.targets.get_mut(u.idx()) {
-                *target = Target::Free;
-            }
-            if let Some(slot) = self.slots.get_mut(u.idx()) {
-                *slot = Slot::Free;
-            }
-            if let Some(passes) = self.passes.get_mut(u.idx()) {
-                *passes = false;
-            }
-        }
+        let n = std::mem::take(&mut self.nodes);
+        self.targets.iter_mut().take(n).for_each(|target| *target = Target::Free);
+        self.slots.iter_mut().take(n).for_each(|slot| *slot = Slot::Free);
+        self.passes.iter_mut().take(n).for_each(|passes| *passes = false);
         self.embedding.clear();
         self.cone.clear();
     }

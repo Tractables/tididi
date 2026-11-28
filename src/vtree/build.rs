@@ -615,7 +615,14 @@ impl<const LINK: bool> InOrderBuilder<LINK> {
         debug_assert!(k > 0);
         InOrderBuilder {
             nodes: Vec::with_capacity(2 * k - 1),
-            slot: if LINK { vec![0; 3 * k - 2] } else { Vec::new() },
+            // Not `vec![0; _]`: a zeroed allocation costs more than the fill.
+            slot: if LINK {
+                let mut slot = Vec::with_capacity(3 * k - 2);
+                slot.resize(3 * k - 2, u32::MAX);
+                slot
+            } else {
+                Vec::new()
+            },
             k,
             regions: Vec::new(),
         }
@@ -688,12 +695,10 @@ impl<const LINK: bool> InOrderBuilder<LINK> {
             false => childless_among_regions(&regions, k, i),
         };
         // The nodes whose right side is still open, depths ascending from the
-        // bottom: depth, gap position, left side; with `CLOSING`, the first
-        // position of each in `firsts`. Until its node closes, the home gap
-        // of gap position `i` waits in the slot of its node.
-        let mut open: Vec<(u32, u32, VtreeIdx)> = Vec::with_capacity(k - 1);
-        let mut firsts: Vec<u32> = if CLOSING { Vec::with_capacity(k - 1) } else { Vec::new() };
-        let first = |firsts: &mut Vec<u32>| if CLOSING { firsts.pop().unwrap_or(0) } else { 0 };
+        // bottom: depth, gap position, left side and, with `CLOSING`, its first
+        // position. Until its node closes, the home gap of gap position `i`
+        // waits in the slot of its node.
+        let mut open: Vec<(u32, u32, VtreeIdx, u32)> = Vec::with_capacity(k - 1);
         let (mut last, mut last_lo) = (childless(0), 0);
         let mut close = |nodes: &mut Vec<VtreeNode>, slot: &mut [u32], (at, left, lo): (u32, VtreeIdx, u32), right: VtreeIdx, hi: u32| {
             let t = VtreeIdx(nodes.len() as u32);
@@ -711,24 +716,19 @@ impl<const LINK: bool> InOrderBuilder<LINK> {
         for i in 0..k - 1 {
             let word = gap(&slot, i);
             let depth = (word >> 32) as u32;
-            while let Some(&(top, at, left)) = open.last()
+            while let Some(&(top, at, left, lo)) = open.last()
                 && top > depth
             {
                 open.pop();
-                let lo = first(&mut firsts);
                 (last, last_lo) = (close(&mut nodes, &mut slot, (at, left, lo), last, i as u32), lo);
             }
             if LINK {
                 slot[k + i] = word as u32;
             }
-            open.push((depth, i as u32, last));
-            if CLOSING {
-                firsts.push(last_lo);
-            }
+            open.push((depth, i as u32, last, if CLOSING { last_lo } else { 0 }));
             (last, last_lo) = (childless(i + 1), i as u32 + 1);
         }
-        while let Some((_, at, left)) = open.pop() {
-            let lo = first(&mut firsts);
+        while let Some((_, at, left, lo)) = open.pop() {
             last = close(&mut nodes, &mut slot, (at, left, lo), last, k as u32 - 1);
         }
         (nodes, last, slot)

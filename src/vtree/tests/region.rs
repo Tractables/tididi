@@ -46,7 +46,7 @@ fn free_vars_under(own: &Vtree, t: VtreeIdx) -> Vec<VarId> {
 }
 
 /// The extent as ascending intervals of ranks, from ranks in any order.
-fn intervals(mut ranks: Vec<u32>) -> Box<[(u32, u32)]> {
+fn intervals(mut ranks: Vec<u32>) -> Arc<[(u32, u32)]> {
     ranks.sort_unstable();
     ranks.dedup();
     let mut extent: Vec<(u32, u32)> = Vec::new();
@@ -56,7 +56,7 @@ fn intervals(mut ranks: Vec<u32>) -> Box<[(u32, u32)]> {
             _ => extent.push((r, r + 1)),
         }
     }
-    extent.into_boxed_slice()
+    extent.into()
 }
 
 /// The projection of `home` on the variable leaves `leaves` and one region
@@ -582,7 +582,7 @@ fn the_producers_build_the_projection_by_definition() {
             if rng.below(3) == 0 {
                 let end = ra.get(i + 1).copied().unwrap_or(n).min(r + 1 + rng.below(3) as u32);
                 let count = end - r;
-                regions.push(Region { at: i as u32, extent: Box::new([(r, end)]), count });
+                regions.push(Region { at: i as u32, extent: Arc::from([(r, end)]), count });
             }
         }
         if regions.is_empty() {

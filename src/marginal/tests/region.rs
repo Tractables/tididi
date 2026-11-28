@@ -527,7 +527,7 @@ impl crate::diagram::ColumnAlgebra for CountColumns {
 fn lacked<A: EvalAlgebra>(f: &Tdd, algebra: &A, ranks: impl Iterator<Item = u32>) -> A::Value {
     let vtree = f.vtree();
     let home = vtree.home().expect("on a home");
-    let extents: Vec<(u32, u32)> = vtree.regions().flat_map(|t| vtree.region_at(t).1.into_vec()).collect();
+    let extents: Vec<(u32, u32)> = vtree.regions().flat_map(|t| vtree.region_at(t).1.to_vec()).collect();
     let var_at = |r: u32| (1..=home.num_leaves()).map(VarId).find(|&v| home.rank(v) == Some(r)).expect("a rank of the home");
     ranks
         .filter(|&r| !extents.iter().any(|&(lo, hi)| (lo..hi).contains(&r)))
