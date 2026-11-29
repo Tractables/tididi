@@ -13,20 +13,18 @@ use crate::apply::conjoin::*;
 use super::Sweep;
 use crate::Engine;
 
-/// A fold route's instructions a product folded whole, and a wanted
-/// product folded on the level's wanted cells only.
-#[derive(Clone, Copy)]
-struct Route {
-    whole: f64,
-    wanted: f64,
-}
-
-/// The described sum, where both operand levels are described.
-const DESC: Route = Route { whole: 6.5, wanted: 100.0 };
-/// The row loop. A wanted product took 1.0 to 3.7 times a product folded
-/// whole on six levels of one spine forced onto its wanted cells (shares
-/// 0.25 and 0.5); `wanted` is their geometric mean, 1.8, times `whole`.
-const ROWS: Route = Route { whole: 25.0, wanted: 45.0 };
+// A level's fold, whole or on its wanted cells, is priced at `C_PRODUCT` a
+// product its side keeps live, plus a cost per row and per f pair of a row
+// it reads, and on wanted cells also per cell. Fitted on 115 spine levels
+// of nine networks, each folded whole and forced onto its wanted cells; a
+// product folded whole cost 4 to 180, which no constant a product
+// predicts, while rows and f pairs cost more on wanted cells.
+const C_PRODUCT: f64 = 15.0;
+const C_PAIR: f64 = 70.0;
+const C_ROW: f64 = 900.0;
+const C_WANTED_PAIR: f64 = 200.0;
+const C_WANTED_ROW: f64 = 500.0;
+const C_WANTED_CELL: f64 = 110.0;
 /// Instructions a row or column of a level the pass reads, its own or its
 /// child's: each decodes its pairs.
 const C_LINE: f64 = 300.0;
@@ -53,6 +51,12 @@ pub(crate) struct Wanted {
     all: u64,
     /// Whether every cell is wanted.
     every: bool,
+    cells: u64,
+    /// The rows with a wanted cell, and their f pairs.
+    rows: u64,
+    pairs: u64,
+    /// Whether its level's fold costs less on these cells than whole.
+    pays: bool,
 }
 
 impl Wanted {
@@ -70,9 +74,8 @@ impl Wanted {
         &self.bits
     }
 
-    /// Whether the level's fold pays on its wanted cells on `route`.
-    fn pays(&self, route: Route) -> bool {
-        !self.every && (self.products as f64) * route.wanted < (self.all as f64) * route.whole
+    fn every(all: u64) -> Self {
+        Wanted { bits: Vec::new(), products: all, all, every: true, cells: 0, rows: 0, pairs: 0, pays: false }
     }
 }
 
@@ -177,23 +180,11 @@ impl Sets {
 }
 
 /// Whether a level of the stream route is folded on its wanted cells: where
-/// its wanted products cost less than every product on the route it would
-/// take whole, the described sum where both children are complete and both
-/// operand levels described. Folded whole over a child that holds only its
-/// wanted cells, the level's other cells hold sums of some of their
-/// products, which nothing reads.
-pub(super) fn on_wanted(fold: &Fold<'_>, described: bool) -> bool {
-    !fold.wanted.every
-        && (crate::apply::conjoin::wanted_forced() || fold.wanted.pays(if described { DESC } else { ROWS }))
-}
-
-/// The route level `u` is folded on: [`DESC`] where both operand levels
-/// are described.
-fn route(f: &Held<'_>, g: &Held<'_>, u: VtreeIdx) -> Route {
-    match f.level(u.idx()).implicit().is_some() && g.level(u.idx()).implicit().is_some() {
-        true => DESC,
-        false => ROWS,
-    }
+/// that costs less than its fold whole. Folded whole over a child that
+/// holds only its wanted cells, the level's other cells hold sums of some
+/// of their products, which nothing reads.
+pub(super) fn on_wanted(fold: &Fold<'_>) -> bool {
+    !fold.wanted.every && (crate::apply::conjoin::wanted_forced() || fold.wanted.pays)
 }
 
 /// One spine level as the price reads it.
@@ -201,12 +192,41 @@ struct Step {
     t: VtreeIdx,
     /// Its products.
     products: f64,
-    route: Route,
     /// The live share of its side, 1 where the side kills nothing.
     live: f64,
     /// Its rows and columns.
     lines: f64,
     cells: f64,
+    rows: f64,
+    /// Its f pairs.
+    pairs: f64,
+}
+
+impl Step {
+    fn whole(&self) -> f64 {
+        C_PRODUCT * self.live * self.products + C_PAIR * self.pairs + C_ROW * self.rows
+    }
+
+    /// The fold on a predicted share `sigma` of its products and cells, every
+    /// row keeping a wanted cell.
+    fn predicted(&self, sigma: f64) -> f64 {
+        sigma * (C_PRODUCT * self.live * self.products + C_WANTED_CELL * self.cells)
+            + C_WANTED_PAIR * self.pairs
+            + C_WANTED_ROW * self.rows
+    }
+
+    fn on(&self, w: &Wanted) -> f64 {
+        C_PRODUCT * self.live * w.products as f64
+            + C_WANTED_CELL * w.cells as f64
+            + C_WANTED_PAIR * w.pairs as f64
+            + C_WANTED_ROW * w.rows as f64
+    }
+
+    /// Wanted set `w` of this level, with whether its fold pays.
+    fn settle(&self, mut w: Wanted) -> Wanted {
+        w.pays = !w.every && self.on(&w) < self.whole();
+        w
+    }
 }
 
 /// The spine's wanted sets, top-down from the root while the price says the
@@ -244,26 +264,26 @@ pub(super) fn find(
     lim.reserve(&mut steps, spine.len())?;
     for (i, &k) in spine.iter().enumerate() {
         let t = cone.built[k];
-        let products = f.level(t.idx()).live_pairs() as f64 * g.level(t.idx()).live_pairs() as f64;
+        let pairs = f.level(t.idx()).live_pairs() as f64;
+        let products = pairs * g.level(t.idx()).live_pairs() as f64;
         let live = match i.checked_sub(1) {
             Some(below) => side_live(run, f, g, sweep, t, cone.built[spine[below]]),
             None => 1.0,
         };
         let (fw, gw) = (run.f_widths[t.idx()], run.g_widths[t.idx()]);
         let (lines, cells) = ((fw + gw) as f64, fw as f64 * gw as f64);
-        steps.push(Step { t, products, route: route(f, g, t), live, lines, cells });
+        steps.push(Step { t, products, live, lines, cells, rows: fw as f64, pairs });
     }
     for _ in spine {
         lim.try_push(&mut sets.by, None)?;
     }
-    let spent_cap = CAP * steps.iter().map(|s| s.products * s.route.whole).sum::<f64>();
+    let spent_cap = CAP * steps.iter().map(Step::whole).sum::<f64>();
     // The pass from level `u` into its child, whose predicted share is
     // `sigma`.
     let mark_cost = |u: usize, sigma: f64| C_LINE * (steps[u].lines + steps[u - 1].lines) + C_CELL * sigma * steps[u - 1].cells;
     let mut unrecovered = 0.0;
     let top = spine.len() - 1;
-    let p = steps[top].products as u64;
-    let mut wanted = Wanted { bits: Vec::new(), products: p, all: p, every: true };
+    let mut wanted = Wanted::every(steps[top].products as u64);
     for i in (1..=top).rev() {
         let step = &steps[i];
         let share = wanted.products as f64 / step.products.max(1.0);
@@ -287,26 +307,26 @@ pub(super) fn find(
                 kill = kill.min(live);
             }
             let sigma = top_share * kill;
-            saved += (below.products * (below.route.whole - sigma * below.route.wanted)).max(0.0);
+            saved += (below.whole() - below.predicted(sigma)).max(0.0);
             saving = saving.max(saved - 2.0 * spent);
             if u > 0 {
                 spent += mark_cost(u, sigma * below.live);
             }
         }
         if !forced && (saving <= 0.0 || unrecovered + pass > spent_cap) {
-            sets.by[i] = Some(wanted);
+            sets.by[i] = Some(step.settle(wanted));
             break;
         }
         let c = steps[i - 1].t;
         let child = mark(eng, run, f, g, sweep, (step.t, c), &wanted)?;
         unrecovered += pass;
-        sets.by[i] = Some(wanted);
+        sets.by[i] = Some(step.settle(wanted));
         let below = &steps[i - 1];
-        unrecovered -= (below.route.whole * below.products - below.route.wanted * child.products as f64).max(0.0);
+        unrecovered -= (below.whole() - below.on(&child)).max(0.0);
         crate::apply::conjoin::note_wanted(i, child.products, child.all);
         wanted = child;
         if i == 1 {
-            sets.by[0] = Some(wanted);
+            sets.by[0] = Some(steps[0].settle(wanted));
             break;
         }
     }
@@ -338,6 +358,10 @@ fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: Vtr
     let vtree = sweep.vtree;
     let (l, r) = vtree.children(t);
     let s = if c == l { r } else { l };
+    if run.products.is_complete(s.idx()) {
+        return None;
+    }
+    let base = run.products.arena.materialized(s.idx())?.idx();
     let shape = run.shape(t, l, r);
     let here = Operands { f: f.here(shape), g: g.here(shape) };
     let marginal = run.level_marginal(here, shape, sweep.targets);
@@ -346,10 +370,9 @@ fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: Vtr
         true => plan.sides.right.is_passthrough(),
         false => plan.sides.left.is_passthrough(),
     };
-    if carried || run.products.is_complete(s.idx()) {
+    if carried {
         return None;
     }
-    let base = run.products.arena.materialized(s.idx())?.idx();
     Some(Side { s, base, fw: run.f_widths[s.idx()], gw: run.g_widths[s.idx()] })
 }
 
@@ -461,13 +484,15 @@ fn mark(
         g_len.push(g_c.pairs_read(b, &mut scratch).len() as u64);
     }
     let cells: u64 = bits.iter().map(|w| u64::from(w.count_ones())).sum();
-    let mut products = 0u64;
+    let (mut products, mut rows, mut pairs) = (0u64, 0u64, 0u64);
     for a in 0..fw_c {
         let row = &bits[a * words_c..(a + 1) * words_c];
         if row.iter().all(|&w| w == 0) {
             continue;
         }
         let fl = f_c.pairs_read(a, &mut scratch).len() as u64;
+        rows += 1;
+        pairs += fl;
         let mut sum = 0u64;
         for (w, &word) in row.iter().enumerate() {
             let mut m = word;
@@ -483,7 +508,7 @@ fn mark(
     if every {
         bits = Vec::new();
     }
-    Ok(Wanted { bits, products, all, every })
+    Ok(Wanted { bits, products, all, every, cells, rows, pairs, pays: false })
 }
 
 const NONE: u32 = u32::MAX;

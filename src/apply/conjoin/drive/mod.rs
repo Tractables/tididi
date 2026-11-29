@@ -325,11 +325,9 @@ fn build_level(
         }
         route.validate(here, shape, &marginal, run)?;
         note_route(t, route);
-        let complete = run.products.is_complete(left_idx) && run.products.is_complete(right_idx);
-        let described = complete && here.f.t.implicit().is_some() && here.g.t.implicit().is_some();
         let wanted = fold
             .as_ref()
-            .filter(|w| matches!(route, Route::Stream { .. }) && wanted::on_wanted(w, described))
+            .filter(|w| matches!(route, Route::Stream { .. }) && wanted::on_wanted(w))
             .map(|w| w.wanted);
         assert!(matches!(route, Route::Stream { .. }) || !keeps, "spine level {} over a wanted fold takes {route:?}", t.idx());
         on_wanted = wanted.is_some();
