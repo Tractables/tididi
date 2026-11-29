@@ -1,14 +1,13 @@
 //! The spine of a summing sweep, and the order it puts the sweep in.
 //!
 //! The spine is a path of summed levels down from the root: at each level
-//! it steps to an eligible child ([`eligible`]), the one whose subtree holds
+//! it steps to an eligible child, the one whose subtree holds
 //! more grid cells where both are, and the other child is the level's side.
 //! The sweep then builds every level off the spine in the cone's order, and
 //! the spine bottom-up after them, so each side is complete before the
 //! spine's lowest level is built. Every level is still folded whole.
 
 use crate::apply::conjoin::held::Held;
-use crate::apply::conjoin::relabel::single_pair;
 use crate::apply::conjoin::*;
 use super::Sweep;
 use crate::Engine;
@@ -21,6 +20,10 @@ const MIN_CELLS: u64 = 1 << 20;
 /// sweep has none: it sums nothing, its grids hold under [`MIN_CELLS`]
 /// cells (unless a test forces a spine), the cone is a chain, an operand's
 /// output sits below the root, or no child of the root is eligible.
+///
+/// A level is eligible when it is a summed level of the cone, both
+/// operands store pairs there, and neither has one node at every level of
+/// its subtree.
 ///
 /// # Errors
 ///
@@ -42,6 +45,36 @@ pub(super) fn choose(
     {
         return Ok(Vec::new());
     }
+    let stores = |op: &Held<'_>, at: usize| !op.passes(at) && !op.level(at).is_marginal();
+    let summed = |c: VtreeIdx| {
+        let at = c.idx();
+        !vtree.node(c).is_leaf() && sweep.targets.contains(at) && !cone.free_at(at) && stores(f, at) && stores(g, at)
+    };
+    let (left, right) = vtree.children(root);
+    if !summed(left) && !summed(right) {
+        return Ok(Vec::new());
+    }
+    let lim = eng.limits();
+    // Per level, the grid cells of its subtree, and whether `f` (bit 0) or
+    // `g` (bit 1) has one node at every level of it: such an operand may be
+    // the identity there, and the level then taken by a fast path.
+    let mut below: Vec<(u64, u8)> = Vec::new();
+    lim.try_resize(&mut below, vtree.num_nodes(), (0, 0))?;
+    let under = |below: &[(u64, u8)], c: VtreeIdx| match vtree.node(c).is_leaf() || cone.free_at(c.idx()) {
+        true => (0, 3),
+        false => below[c.idx()],
+    };
+    for &t in cone.built {
+        let (l, r) = vtree.children(t);
+        let ((cl, il), (cr, ir)) = (under(&below, l), under(&below, r));
+        let (fw, gw) = (run.f_widths[t.idx()], run.g_widths[t.idx()]);
+        let one = u8::from(fw == 1) | u8::from(gw == 1) << 1;
+        let cells = (fw as u64).saturating_mul(gw as u64);
+        below[t.idx()] = (cells.saturating_add(cl).saturating_add(cr), one & il & ir);
+    }
+    if below[root.idx()].0 < MIN_CELLS && !crate::apply::conjoin::spine_forced() {
+        return Ok(Vec::new());
+    }
     let position = |c: VtreeIdx| {
         let k = cone.built.partition_point(|&s| vtree.topo_pos(s) < vtree.topo_pos(c));
         (cone.built.get(k) == Some(&c)).then_some(k)
@@ -49,28 +82,9 @@ pub(super) fn choose(
     let eligible = |c: VtreeIdx| -> Option<usize> {
         let at = c.idx();
         let k = position(c)?;
-        let stores = |op: &Held<'_>, width: usize| {
-            !op.passes(at) && !op.level(at).is_marginal() && single_pair(op, at, width).is_none()
-        };
-        (sweep.targets.contains(at) && stores(f, run.f_widths[at]) && stores(g, run.g_widths[at])).then_some(k)
+        (summed(c) && below[at].1 == 0).then_some(k)
     };
-    let (left, right) = vtree.children(root);
     if eligible(left).is_none() && eligible(right).is_none() {
-        return Ok(Vec::new());
-    }
-    let lim = eng.limits();
-    let cells_at = |t: VtreeIdx| (run.f_widths[t.idx()] as u64).saturating_mul(run.g_widths[t.idx()] as u64);
-    let mut below: Vec<u64> = Vec::new();
-    lim.try_resize(&mut below, vtree.num_nodes(), 0)?;
-    let under = |below: &[u64], c: VtreeIdx| match vtree.node(c).is_leaf() || cone.free_at(c.idx()) {
-        true => 0,
-        false => below[c.idx()],
-    };
-    for &t in cone.built {
-        let (l, r) = vtree.children(t);
-        below[t.idx()] = cells_at(t).saturating_add(under(&below, l)).saturating_add(under(&below, r));
-    }
-    if below[root.idx()] < MIN_CELLS && !crate::apply::conjoin::spine_forced() {
         return Ok(Vec::new());
     }
     let mut spine = Vec::new();
@@ -79,7 +93,7 @@ pub(super) fn choose(
     loop {
         let (l, r) = vtree.children(t);
         let step = match (eligible(l), eligible(r)) {
-            (Some(_), Some(kr)) if below[r.idx()] > below[l.idx()] => (r, kr),
+            (Some(_), Some(kr)) if below[r.idx()].0 > below[l.idx()].0 => (r, kr),
             (Some(kl), Some(_)) => (l, kl),
             (Some(kl), None) => (l, kl),
             (None, Some(kr)) => (r, kr),
