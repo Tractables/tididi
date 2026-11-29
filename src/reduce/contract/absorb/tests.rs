@@ -16,8 +16,9 @@ thread_local! {
     static WIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCED_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
     static FORCED_SAMPLE: std::cell::Cell<Option<Sample>> = const { std::cell::Cell::new(None) };
-    /// Samples searched: refused, passed, passed and then written.
-    static SAMPLES: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// Samples searched: refused on drops, passed, passed and then written,
+    /// refused on their plan's copies.
+    static SAMPLES: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
 /// Count a pass of absorbs written.
@@ -50,7 +51,8 @@ fn force_gate(gate: Gate) {
     FORCED_GATE.with(|g| g.set(Some(gate)));
 }
 
-/// Count a sample searched: 0 refused, 1 passed, 2 passed and written.
+/// Count a sample searched: 0 refused on drops, 1 passed, 2 passed and
+/// written, 3 refused on its plan's copies.
 pub(super) fn note_sample(outcome: usize) {
     SAMPLES.with(|n| {
         let mut c = n.get();
@@ -397,6 +399,23 @@ fn a_passing_sample_lets_the_whole_search_write() {
     eprintln!("samples refused {}, passed {}, then written {}", now[0] - samples[0], now[1] - samples[1], now[2] - samples[2]);
     assert!(now[2] > samples[2], "no pass written after a sample");
     assert!(WRITTEN.with(std::cell::Cell::get) > written, "no pass written");
+}
+
+/// Under the loose gate with copies weighing 1000 dropped pairs, a sample
+/// that passes on drops alone: samples whose plan copies are refused, model
+/// counts equal.
+#[test]
+fn a_sample_refuses_on_its_plans_copies() {
+    force_gate(Gate { copy_weight_pct: 100_000, ..LOOSE });
+    force_sample(small_sample(1, 0));
+    let samples = SAMPLES.with(std::cell::Cell::get);
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
+    let now = SAMPLES.with(std::cell::Cell::get);
+    assert!(now[3] > samples[3], "no sample refused on its plan's copies");
+    assert_eq!(now[2], samples[2], "a pass written after a sample");
 }
 
 /// The same diagrams under the library's gate: their parent levels are too

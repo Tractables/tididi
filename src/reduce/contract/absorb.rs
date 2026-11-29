@@ -22,7 +22,8 @@
 //! [`LONE_MAX_COPY_PCT`]).
 //! On a large parent
 //! level the whole search follows a search over a sample of its groups
-//! ([`Sample`]), and the side is refused where the sample drops too little.
+//! ([`Sample`]), and the side is refused where the sample drops too little
+//! or its plan, scaled to the side, would not be written.
 //! A (parent level, side) whose pass is not written, or that a sample
 //! refused, is skipped 1, 3, 7, ... times after, up to `2^`[`MAX_BACKOFF`]`
 //! - 1`.
@@ -133,7 +134,10 @@ const SAMPLE_MIN_CONTEXT: u32 = 2;
 /// context on the level is one on any subset of its groups, so every absorb
 /// of the whole plan whose absorbed node keeps two entries is in the sample,
 /// and the sample drops at least the whole plan's share of the pairs it
-/// reads.
+/// reads. The side is refused also where the sample's plan, its drops and
+/// pairs read scaled by `2^k` and its copies counted once, fails the write
+/// test: that is an estimate, not a bound, as an absorb's copies do not
+/// scale with its context and may fall either side of the whole plan's.
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     /// The fewest live parent pairs of a side sampled.
@@ -405,13 +409,16 @@ pub(super) fn absorb_at(
         let shift = sample.shift(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len());
         let refused = match shift {
             None => false,
-            Some(k) => {
-                let found = stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, k, s))?;
-                let refused = !found || sample.refuses(s.drops.len() as u64, s.read);
+            Some((kn, kg)) => {
+                let found =
+                    stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, (kn, kg), s))?;
+                let (dropped, k) = (s.drops.len() as u64, kn + kg);
+                let thin = !found || sample.refuses(dropped, s.read);
+                let refused = thin || !gate.pays(dropped << k, planned_copies(s), s.read << k);
                 stats::add(stats::SAMPLED, 1);
                 stats::add(stats::REFUSED, u64::from(refused));
                 #[cfg(test)]
-                tests::note_sample(usize::from(!refused));
+                tests::note_sample(if !refused { 1 } else if thin { 0 } else { 3 });
                 refused
             }
         };
@@ -421,7 +428,7 @@ pub(super) fn absorb_at(
             check_plan(tdd, parent, i == 0, s);
         }
         // Last: the diagram's pairs are a walk over the levels.
-        let copied: u64 = s.plan.iter().map(|&(_, u)| u64::from(s.small[u as usize])).sum();
+        let copied = planned_copies(s);
         let taken = found
             && pays(gate, s, copied)
             && (parent_nodes != 1
@@ -442,6 +449,11 @@ pub(super) fn absorb_at(
         fired[i] = true;
     }
     Ok((fired[0], fired[1]))
+}
+
+/// The pairs the planned absorbs may copy: each absorbed node's.
+fn planned_copies(s: &AbsorbScratch) -> u64 {
+    s.plan.iter().map(|&(_, u)| u64::from(s.small[u as usize])).sum()
 }
 
 /// [`Gate::lone_holds_share`], counted as a pass gated where it fails.
