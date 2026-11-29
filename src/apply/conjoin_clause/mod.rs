@@ -660,9 +660,31 @@ impl crate::Engine {
         f: Tdd,
         clause: &[L],
     ) -> Result<Tdd, OperationError> {
+        if f.has_tables()
+            && let Some(home) = f.vtree().home()
+        {
+            return and_clause_tables(self, f, &home, clause);
+        }
         let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         conjoin_clause_on(self, f, clause)
     }
+}
+
+/// [`Engine::and_clause`] of a table diagram: [`Engine::and`] with the
+/// clause, which expands only the tables the clause reads and keeps the
+/// coefficients, where the spine walk expands every table and writes each
+/// coefficient as that many copies of its pair.
+#[cold]
+fn and_clause_tables<L: crate::LiteralInput>(
+    eng: &Engine,
+    f: Tdd,
+    home: &crate::vtree::Home,
+    clause: &[L],
+) -> Result<Tdd, OperationError> {
+    let mut literals = Vec::new();
+    L::collect(eng, f.vtree(), clause, &mut literals)?;
+    let c = eng.clause_on(home, &literals)?;
+    eng.and(f, c)
 }
 
 #[cfg(test)]

@@ -282,8 +282,8 @@ fn tables_against<'f, 'g>(
     if !f.has_tables() && !g.has_tables() {
         return Ok((f, g));
     }
-    let f = crate::diagram::tdd::tables::expanded_against(eng.limits(), f, &g, summable)?;
-    let g = crate::diagram::tdd::tables::expanded_against(eng.limits(), g, &f, summable)?;
+    let f = crate::diagram::tdd::tables::expanded_against(eng, f, &g, summable)?;
+    let g = crate::diagram::tdd::tables::expanded_against(eng, g, &f, summable)?;
     Ok((f, g))
 }
 

@@ -256,6 +256,23 @@ fn and_model_count_reads_tables() {
     }
 }
 
+/// `and_clause` on a table diagram counts as on the table-free one and
+/// keeps a table the clause does not read.
+#[test]
+fn and_clause_keeps_unread_tables() {
+    let eng = Engine::new();
+    let (_, plain, t) = clause_table(&eng, 34);
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    for (lits, kept) in [(vec![1], true), (vec![-1], true), (vec![-2, 3], false), (vec![1, -3], false)] {
+        let want = eng.and_clause(plain.clone(), &lits).unwrap().model_count().unwrap();
+        let got = eng.and_clause(t.clone(), &lits).unwrap();
+        assert_eq!(got.model_count().unwrap(), want, "{lits:?}");
+        if kept {
+            assert!(got.has_tables(), "{lits:?}: the table is expanded");
+        }
+    }
+}
+
 /// The readers that keep a column per level refuse a table diagram
 /// instead of reading a table level's nodes.
 #[test]
@@ -328,6 +345,50 @@ fn structure_entries_name_a_table() {
     let root = t.table_roots()[0];
     assert_eq!(eng.negate(&t).unwrap_err(), crate::OperationError::TableLevel(root));
     assert_eq!(eng.or(t.clone(), t).unwrap_err(), crate::OperationError::TableLevel(root));
+}
+
+/// A table over a node whose leaves are all summed, made by a
+/// conjunction that puts two summed leaves under a new node; the table
+/// is expanded for an operand with a leaf under it that the diagram
+/// lacks, which leaves that node an internal summed level, and the
+/// diagram is placed onto the wider projection. The conjunction and the
+/// summing conjunction count as without tables, in both orders.
+#[test]
+fn an_expanded_operand_is_placed() {
+    let eng = Engine::new();
+    let home = Home::counted(Vtree::linear(5)).unwrap();
+    let summed_side = |lits: &[i32], v: u32| {
+        let mut f = eng.clause(&home, lits.to_vec()).unwrap();
+        eng.marginalize(&mut f, |u| u.0 == v).unwrap();
+        f
+    };
+    let (f, g) = (summed_side(&[1, 2, 4], 4), summed_side(&[-1, -2, 5], 5));
+    let plain = eng.and(&f, &g).unwrap();
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let mut t = eng.and(&f, &g).unwrap();
+    {
+        let _force = super::force_tables();
+        eng.reduce(&mut t, crate::reduce::ReductionPlan::default()).unwrap();
+    }
+    let a = super::live_counts(&t);
+    let roots = t.table_roots();
+    assert!(
+        roots.iter().any(|&r| t.vtree.bottomup().any(|u| !t.vtree.node(u).is_leaf() && a[u.idx()] == 0 && super::is_under(&t.vtree, u, r))),
+        "no table over a node with only summed leaves"
+    );
+    for lits in [vec![3], vec![-3, 1], vec![3, -2]] {
+        let c = eng.clause(&home, lits.clone()).unwrap();
+        let s = |v: VarId| v.0 == 3;
+        let want = eng.and(&plain, &c).unwrap();
+        let mut want_summed = want.clone();
+        eng.marginalize(&mut want_summed, s).unwrap();
+        for (x, y) in [(&t, &c), (&c, &t)] {
+            let got = eng.and(x, y).unwrap_or_else(|e| panic!("{lits:?}: {e}"));
+            assert_eq!(got.model_count().unwrap(), want.model_count().unwrap(), "{lits:?}");
+            let got = eng.and_marginalizing_where(x, y, s).unwrap_or_else(|e| panic!("{lits:?} summed: {e}"));
+            assert_eq!(got.model_count().unwrap(), want_summed.model_count().unwrap(), "{lits:?} summed");
+        }
+    }
 }
 
 /// The cut's factors: gain 1 allows every root gain 4 does.

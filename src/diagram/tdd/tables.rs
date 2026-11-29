@@ -933,11 +933,12 @@ pub(crate) fn touched_roots(f: &Tdd, g: &Tdd) -> Vec<VtreeIdx> {
 /// where it has one, and the tables it leaves counted as carried. The
 /// conjunction sums the variables `summable` names, none where `None`.
 pub(crate) fn expanded_against<'a>(
-    lim: &Limits,
+    eng: &Engine,
     f: std::borrow::Cow<'a, Tdd>,
     g: &Tdd,
     summable: Option<&dyn Fn(VarId) -> bool>,
 ) -> Result<std::borrow::Cow<'a, Tdd>, OperationError> {
+    let lim = eng.limits();
     if !f.has_tables() {
         return Ok(f);
     }
@@ -964,6 +965,19 @@ pub(crate) fn expanded_against<'a>(
     }
     let mut f = f.into_owned();
     expand_roots(lim, &mut f, &roots)?;
+    // An own node with only summed leaves under it comes back an internal
+    // summed level, which a placement onto `g`'s projection refuses: it
+    // becomes a region, as a sum-out leaves it.
+    let vtree = std::sync::Arc::clone(&f.vtree);
+    let summed_inside = |u: VtreeIdx| {
+        !vtree.node(u).is_leaf() && f.levels[u.idx()].is_marginal() && roots.iter().any(|&t| is_under(&vtree, u, t))
+    };
+    if !std::sync::Arc::ptr_eq(&vtree, &g.vtree)
+        && let Some(home) = vtree.home()
+        && vtree.bottomup().any(summed_inside)
+    {
+        crate::reduce::trim_summed(eng, &mut f, &home)?;
+    }
     Ok(std::borrow::Cow::Owned(f))
 }
 
