@@ -3032,15 +3032,25 @@ avx2_fn! {
             let q = unsafe { _mm256_loadu_si256(ones.as_ptr().add(x).cast()) };
             // Unsigned, so `DEAD_COLUMN` reads the rows' last floats.
             let q = _mm256_permutevar8x32_epi32(_mm256_min_epu32(q, top), apart);
-            let (li, ri) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+            let mut at = [0u32; 8];
+            // Safety: `at` holds eight `u32`s.
+            unsafe { _mm256_storeu_si256(at.as_mut_ptr().cast(), q) };
+            let [l0, l1, l2, l3, r0, r1, r2, r3] = at.map(|i| i as usize);
             // Safety: `x + 4 <= width <= sums.len()`.
             let mut acc = unsafe { _mm256_loadu_pd(sums.as_ptr().add(x)) };
             let (mut dead, mut ok) = (every, every);
             for k in 0..N {
+                // Four loads, not a gather: with gathers this loop ran
+                // slower, several times on Intel under the gather data
+                // sampling mitigation and about twice on Zen 3.
                 // Safety: each index is at most `sl` or `sr`; each row of a
                 // side holds as many floats as the first.
                 let (a, b) = unsafe {
-                    (_mm256_i32gather_pd::<8>(lv[k], li), _mm256_i32gather_pd::<8>(rv[k], ri))
+                    let (p, s) = (lv[k], rv[k]);
+                    (
+                        _mm256_setr_pd(*p.add(l0), *p.add(l1), *p.add(l2), *p.add(l3)),
+                        _mm256_setr_pd(*s.add(r0), *s.add(r1), *s.add(r2), *s.add(r3)),
+                    )
                 };
                 let p = _mm256_mul_pd(a, b);
                 acc = _mm256_add_pd(acc, p);
