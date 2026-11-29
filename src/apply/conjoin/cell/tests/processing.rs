@@ -186,6 +186,7 @@ fn unmasked_single_right_ctx() -> super::CellCtx<'static> {
         masked: false,
         sides: Sides { left: side, right: side },
         right_cols: None,
+        wanted: None,
     }
 }
 
@@ -365,6 +366,7 @@ fn the_per_cell_column_fallback_walks_what_the_table_would_have() {
             masked: true,
             sides: Sides { left: side(lm), right: side(rm) },
             right_cols,
+            wanted: None,
         };
         let mut out: Vec<ChildPair> = Vec::new();
         let mut scratch: Vec<ChildPair> = Vec::new();
@@ -510,6 +512,7 @@ fn the_grouped_walk_emits_the_pairs_of_the_ungrouped_walk() {
             masked: true,
             sides: Sides { left: side, right: side },
             right_cols: Some(&cols),
+            wanted: None,
         };
         let mut out: Vec<ChildPair> = Vec::new();
         process_cell(

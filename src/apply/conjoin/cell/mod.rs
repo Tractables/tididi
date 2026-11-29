@@ -67,6 +67,9 @@ pub(super) struct CellCtx<'a> {
     /// `None` on the levels that build no column table; [`column_pairs`]
     /// then resolves a column a cell.
     pub(crate) right_cols: Option<&'a RightColumns<'a>>,
+    /// A level folded on its wanted cells only: a bit a cell, each row of
+    /// `g_width.div_ceil(64)` words. The row loop offers no whole row.
+    pub(crate) wanted: Option<&'a [u64]>,
 }
 
 mod columns;

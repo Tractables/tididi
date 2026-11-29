@@ -15,10 +15,12 @@ use crate::diagram::ChildSide;
 /// One level's build decision: its shape, the route chosen for it, and the
 /// marginal plan the route was chosen on.
 #[derive(Clone, Copy)]
-pub(super) struct LevelBuild {
+pub(super) struct LevelBuild<'w> {
     pub(super) shape: LevelShape,
     pub(super) route: Route,
     pub(super) plan: MarginalPlan,
+    /// A spine level folded on its wanted cells only.
+    pub(super) wanted: Option<&'w super::wanted::Wanted>,
 }
 
 /// Run the sparse scatter pipeline for a level [`Route::Sparse`] was chosen
@@ -653,6 +655,7 @@ fn build_cell_ctx<'a>(
     bases: Sides<GridBase>,
     masks: Option<&'a crate::apply::conjoin::liveness::PrefilterMaskScratch>,
     right_cols: Option<&'a RightColumns>,
+    wanted: Option<&'a [u64]>,
 ) -> CellCtx<'a> {
     // A level that built no masks hands the kernel empty ones, so a read of
     // a mask it did not build is out of bounds rather than stale.
@@ -688,6 +691,7 @@ fn build_cell_ctx<'a>(
             ),
         },
         right_cols,
+        wanted,
     }
 }
 
@@ -814,12 +818,12 @@ pub(super) fn build_level_dense(
     eng: &Engine,
     run: &mut ApplyRun,
     here: Operands<Here<'_>>,
-    level: LevelBuild,
+    level: LevelBuild<'_>,
     sweep: &mut Sweep<'_>,
 ) -> Result<(), OperationError> {
     let lim = eng.limits();
     let (f_t, g_t) = (here.f.t, here.g.t);
-    let LevelBuild { shape, route, plan } = level;
+    let LevelBuild { shape, route, plan, wanted } = level;
     let LevelShape {
         t,
         left,
@@ -925,6 +929,7 @@ pub(super) fn build_level_dense(
         super::debug_assert_sides_order(run, shape, sides);
     }
     if let Some(StreamLevelState::Float(values)) = &mut stream_state
+        && wanted.is_none()
         && !crate::diagram::stored_levels_forced()
         && let Some((summed, work)) = super::compose::plan_sums(
             lim,
@@ -1110,6 +1115,7 @@ pub(super) fn build_level_dense(
             bases,
             masks,
             right_cols.as_ref(),
+            wanted.map(super::wanted::Wanted::bits),
         );
 
         match opened {
@@ -1173,6 +1179,7 @@ pub(super) fn build_level_dense(
         // where `words_pay` says so, by a sample and two cost models; a
         // streaming level needs a side that is not carried through.
         let words = !pairs
+            && wanted.is_none()
             && match route {
                 Route::PlainDense => !single_pair && stream_state.is_none(),
                 Route::Dense => stream_state.is_none(),

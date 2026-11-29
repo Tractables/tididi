@@ -313,6 +313,20 @@ pub(super) fn note_spine(_levels: usize) {}
 
 #[cfg(not(test))]
 #[inline(always)]
+pub(super) fn wanted_forced() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn note_wanted(_at: usize, _products: u64, _all: u64) {}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn note_wanted_fold() {}
+
+#[cfg(not(test))]
+#[inline(always)]
 pub(super) fn note_closed_in_sweep(_holes: bool) {}
 
 #[cfg(not(test))]

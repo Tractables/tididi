@@ -31,6 +31,7 @@ mod restoring;
 mod self_conjunction;
 mod single_rows;
 mod spine;
+mod wanted;
 mod stops;
 mod stream_slots;
 mod view;
@@ -121,6 +122,48 @@ pub(super) fn note_spine(levels: usize) {
 /// levels.
 pub(super) fn spines() -> [u64; 2] {
     SPINES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Whether every spine on this thread is passed to its bottom and every
+    /// spine level of the stream route under its root folded on its wanted
+    /// cells ([`wanted_on`]).
+    static WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The wanted sets found on this thread, and those of fewer products
+    /// than their level's ([`wanted_sets`]).
+    static WANTED_SETS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// [`WANTED`], or `TIDIDI_TEST_WANTED=1`, which runs the whole suite with it.
+pub(super) fn wanted_forced() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    WANTED.with(std::cell::Cell::get) || *ENV.get_or_init(|| std::env::var("TIDIDI_TEST_WANTED").is_ok_and(|v| v == "1"))
+}
+
+/// Run `f` with every spine passed to its bottom and folded on its wanted
+/// cells.
+pub(super) fn wanted_on<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&WANTED, f)
+}
+
+pub(super) fn note_wanted(_at: usize, products: u64, all: u64) {
+    WANTED_SETS.with(|c| {
+        let [n, proper, folded] = c.get();
+        c.set([n + 1, proper + u64::from(products < all), folded]);
+    });
+}
+
+pub(super) fn note_wanted_fold() {
+    WANTED_SETS.with(|c| {
+        let [n, proper, folded] = c.get();
+        c.set([n, proper, folded + 1]);
+    });
+}
+
+/// The wanted sets found on this thread so far, those of fewer products
+/// than their level's, and the levels folded on their wanted cells.
+pub(super) fn wanted_sets() -> [u64; 3] {
+    WANTED_SETS.with(std::cell::Cell::get)
 }
 
 /// The levels on this thread refused before they were built for passing

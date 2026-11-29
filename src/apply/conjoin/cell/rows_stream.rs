@@ -111,6 +111,7 @@ fn stream_float_level<L: ChildLookup, R: ChildLookup>(
     env: StreamEnv<'_>,
 ) -> Result<(), OperationError> {
     let words = rows.ctx.g_width >= EACH_COLUMNS
+        && rows.ctx.wanted.is_none()
         && !culls::<false, _>(rows.ctx, left)
         && !culls::<false, _>(rows.ctx, right);
     #[cfg(all(target_arch = "x86_64", not(miri)))]

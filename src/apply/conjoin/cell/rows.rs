@@ -352,6 +352,62 @@ where
         let base = ctx.output_grid_base;
         open_row(slab, base, base + f_width * g_width);
     }
+    // A level folded on its wanted cells: each row's wanted columns, after
+    // the culls; no whole row is offered.
+    if let Some(wanted) = ctx.wanted {
+        for i in 0..f_width {
+            let row_base = ctx.output_grid_base + if A::DENSE_SLAB { i * g_width } else { 0 };
+            if !whole_grid && !extend_slab(slab, row_base, row_base + g_width) {
+                mark_dead(&mut slab[row_base..row_base + g_width]);
+            }
+            let mask = &wanted[i * words..(i + 1) * words];
+            if mask.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let f_pairs = f_row(f_level, f_described, f_pairs_scratch, i, (left_view, right_view));
+            if f_pairs.is_empty() {
+                continue;
+            }
+            let (left_alive_mask, right_alive_mask) = match cull_left || cull_right {
+                true => match row_alive_masks(ctx, f_pairs) {
+                    Some(masks) => masks,
+                    None => continue,
+                },
+                false => (0, u128::MAX),
+            };
+            let mut walked = 0u64;
+            for (w, &word) in mask.iter().enumerate() {
+                let mut live = word;
+                walked += u64::from(live.count_ones());
+                while live != 0 {
+                    let j = w * 64 + live.trailing_zeros() as usize;
+                    live &= live - 1;
+                    if (!cull_left || left_alive_mask & ctx.sides.left.reach[j] != 0)
+                        && (!cull_right || right_alive_mask & ctx.sides.right.reach[j] != 0)
+                    {
+                        action.cell(
+                            eng,
+                            CellArgs {
+                                j,
+                                i,
+                                row_base,
+                                f_pairs,
+                                ctx,
+                                g_level,
+                                left,
+                                right,
+                                g_pairs_scratch: &mut *g_pairs_scratch,
+                                node_idx: &mut slab[..],
+                                gate: &mut poll,
+                            },
+                        )?;
+                    }
+                }
+            }
+            poll.poll(walked)?;
+        }
+        return poll.flush();
+    }
     let mut first_row = 0;
     if A::ROW_RUNS && !by_rows && !cull_left && !cull_right {
         first_row = action.whole_rows(

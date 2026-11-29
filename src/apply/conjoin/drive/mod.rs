@@ -37,6 +37,7 @@ mod level;
 mod owed;
 mod region;
 mod spine;
+mod wanted;
 use crate::apply::conjoin::held::Held;
 use level::{
     LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
@@ -99,6 +100,7 @@ fn sweep_levels(
     // were built in their places bottom-up.
     let mut output_nodes = 0u64;
     let spine = spine::choose(eng, run, f, g, sweep)?;
+    let mut sets = wanted::Sets::default();
     let mut order = spine::Order::new(cone.built.len(), &spine);
     let mut next = order.next().map(|k| (k, cone.built[k]));
     // The free levels counted are those under the highest level built so
@@ -118,7 +120,17 @@ fn sweep_levels(
         // stands for the checks at the free levels before it.
         let before = output_nodes + cone.free_before(highest);
         lim.level_done(before)?;
-        build_level(eng, run, f, g, sweep, (t, left, right), before)?;
+        // The spine's wanted sets are found at the turn, once every side is
+        // built.
+        let place = spine.binary_search(&k).ok();
+        if place == Some(0) {
+            sets = wanted::find(eng, run, f, g, sweep, &spine)?;
+        }
+        let fold = place.and_then(|i| sets.at(i));
+        let on_wanted = build_level(eng, run, f, g, sweep, (t, left, right), before, fold)?;
+        if let Some(i) = place {
+            sets.folded(i, on_wanted);
+        }
         lim.level_settled(run.levels[t.idx()].live_pairs() as u64);
         let nodes = run.levels[t.idx()].slot_count();
         if nodes == 0 && run.plain && sweep.counted.is_none() {
@@ -251,6 +263,10 @@ fn kept_above(run: &ApplyRun, v: VtreeIdx) -> bool {
 /// `before` is the output nodes the cap check at the next level boundary
 /// counts besides this level's: a level of known size that would fail that
 /// check is refused before it is built ([`refuse_past_cap`]).
+///
+/// `fold` is a spine level's wanted cells; whether the level was folded on
+/// them alone is returned.
+#[expect(clippy::too_many_arguments)]
 fn build_level(
     eng: &Engine,
     run: &mut ApplyRun,
@@ -259,7 +275,8 @@ fn build_level(
     sweep: &mut Sweep<'_>,
     (t, left, right): (VtreeIdx, VtreeIdx, VtreeIdx),
     before: u64,
-) -> Result<(), OperationError> {
+    fold: Option<wanted::Fold<'_>>,
+) -> Result<bool, OperationError> {
     let vtree = sweep.vtree;
     let shape = run.shape(t, left, right);
     let (left_idx, right_idx) = (left.idx(), right.idx());
@@ -281,6 +298,11 @@ fn build_level(
         t.idx(),
     );
 
+    // A level over a child that holds only its wanted cells must keep to its
+    // own: only the stream route's row loop does.
+    let keeps = fold.as_ref().is_some_and(|w| w.forced && !w.wanted.is_every());
+    assert!(!(taken && keeps), "spine level {} over a wanted fold was taken whole", t.idx());
+    let mut on_wanted = false;
     let mut child_marginal = false;
     if !taken {
         // One decision per level, taken before any of the level's storage
@@ -299,6 +321,14 @@ fn build_level(
         }
         route.validate(here, shape, &marginal, run)?;
         note_route(t, route);
+        let complete = run.products.is_complete(left_idx) && run.products.is_complete(right_idx);
+        let described = complete && here.f.t.implicit().is_some() && here.g.t.implicit().is_some();
+        let wanted = fold
+            .as_ref()
+            .filter(|w| matches!(route, Route::Stream { .. }) && wanted::on_wanted(w, described))
+            .map(|w| w.wanted);
+        assert!(matches!(route, Route::Stream { .. }) || !keeps, "spine level {} over a wanted fold takes {route:?}", t.idx());
+        on_wanted = wanted.is_some();
 
         match route {
             Route::Sparse if counts_root(sweep, f, g, shape, &plan) => {
@@ -312,7 +342,7 @@ fn build_level(
             // Claims no grid of its own: the parent that densifies its
             // product list prices that grid.
             Route::SparseMarg => {
-                build_level_dense(eng, run, here, LevelBuild { shape, route, plan }, sweep)?
+                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted: None }, sweep)?
             }
             _ => {
                 // Priced before its grid is claimed: a level that cannot fit
@@ -321,8 +351,9 @@ fn build_level(
                 refuse_past_cap(eng.limits(), run, here, shape, route, before)?;
                 #[cfg(debug_assertions)]
                 let predicted = super::price::complete_level(run, here, shape, route)
+                    .filter(|_| wanted.is_none())
                     .map(|level| (level, eng.limits().mark()));
-                build_level_dense(eng, run, here, LevelBuild { shape, route, plan }, sweep)?;
+                build_level_dense(eng, run, here, LevelBuild { shape, route, plan, wanted }, sweep)?;
                 #[cfg(debug_assertions)]
                 if let Some((level, mark)) = predicted {
                     let built = run.levels[t.idx()].slot_count() as u128;
@@ -357,7 +388,7 @@ fn build_level(
     // Release this level's children's grid regions for a later level to
     // reuse, before the next iteration's own reserve fires.
     run.reclaim_child_grids(left_idx, right_idx, f.output().vtree);
-    Ok(())
+    Ok(on_wanted)
 }
 
 /// Whether a level the sparse routes were chosen for, with a marginal child

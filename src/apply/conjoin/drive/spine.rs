@@ -14,7 +14,7 @@ use crate::Engine;
 
 /// The fewest grid cells, over the cone's internal levels, of a sweep that
 /// takes a spine.
-const MIN_CELLS: u64 = 1 << 20;
+pub(super) const MIN_CELLS: u64 = 1 << 20;
 
 /// The spine's positions in `run.cone.built`, bottom-up; empty where the
 /// sweep has none: it sums nothing, its grids hold under [`MIN_CELLS`]
