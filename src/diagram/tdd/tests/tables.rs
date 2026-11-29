@@ -410,8 +410,8 @@ fn a_looser_gain_keeps_the_tables() {
             continue;
         }
         let a = super::live_counts(&s);
-        let four = super::choose_roots(&s, TableRegions::new(8, 10), &a, &[]);
-        let one = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 1), &a, &[]);
+        let four = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 4), &a, &[]);
+        let one = super::choose_roots(&s, TableRegions::DEFAULT, &a, &[]);
         let covered = |t: crate::vtree::VtreeIdx| one.iter().any(|&u| u == t || super::is_under(&s.vtree, t, u));
         assert!(four.iter().all(|&t| covered(t)), "seed {seed}");
         strict += four.len();
@@ -434,7 +434,7 @@ fn keyed_roots_stay_pairs() {
             continue;
         }
         let a = super::live_counts(&s);
-        let knob = TableRegions::new(8, 10).with_cut(4, 1);
+        let knob = TableRegions::DEFAULT;
         let all = super::choose_roots(&s, knob, &a, &[]);
         let Some(&k) = all.first() else { continue };
         assert!(s.pair_count() as u64 <= crate::reduce::FUNCTION_MERGE_MAX_PAIRS);

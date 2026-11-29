@@ -181,6 +181,23 @@ Added:
   home on a weighted vtree or one already a home, and
   `TddBuildError::CountedLevelOffHome` a level with coefficients
   given to `TddBuilder::replace_level` on a vtree that is not counted.
+- Table levels: `LimitConfig::with_table_regions` takes a
+  `TableRegions` (cap, keep, scratch, gain; `TableRegions::DEFAULT` is
+  the measured configuration), under which a reduction of a diagram with a
+  summed-out level on a counted home stores a count subtree over few live
+  variables as one vector of counts per node where that is smaller than
+  its pairs. The model count, sum-out and the conjunction read tables;
+  operations that read every level's nodes expand them or refuse with
+  `OperationError::TableLevel`; `Engine::expand_tables` writes them back
+  as pairs. `Tdd::has_tables`, `Tdd::table_words`, `Limits::table_stats`
+  and `LimitConfig::with_table_clock` measure them.
+  `OperationError::TablesUnsupported` refuses them off a counted home.
+- The function merge: `LimitConfig::with_function_merge` merges, in each
+  full reduction of a diagram with a summed-out level on a counted home,
+  the nodes of a small subtree's root with equal vectors of counts.
+  `Limits::function_merge_stats` and `LimitConfig::with_merge_clock`
+  measure it; `OperationError::FunctionMergeUnsupported` refuses it off a
+  counted home.
 - `Vtree::renamed`: a root vtree of the same shape with each leaf's
   variable renamed.
 - `Vtree::is_on` is public.

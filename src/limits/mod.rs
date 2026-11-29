@@ -125,6 +125,10 @@ impl Default for SparseRoute {
 /// other diagram with a summed-out level refuses it
 /// ([`OperationError::TablesUnsupported`]). Changes the work and the
 /// representation, never a count.
+///
+/// An engine starts without table levels. [`TableRegions::DEFAULT`] is the
+/// configuration measured fastest on unweighted model counting, together
+/// with the function merge ([`LimitConfig::with_function_merge`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TableRegions {
@@ -142,8 +146,12 @@ pub struct TableRegions {
 }
 
 impl TableRegions {
+    /// Tables of at most 8 live variables, kept up to 10, with `scratch` 4
+    /// and `gain` 1.
+    pub const DEFAULT: TableRegions = TableRegions::new(8, 10);
+
     /// Tables of at most `cap` live variables, kept up to `keep`, with
-    /// `scratch` and `gain` 4.
+    /// `scratch` 4 and `gain` 1.
     ///
     /// # Panics
     ///
@@ -151,10 +159,11 @@ impl TableRegions {
     #[must_use]
     pub const fn new(cap: u32, keep: u32) -> TableRegions {
         assert!(cap >= 1 && cap <= 16 && keep >= cap && keep <= 16, "table caps out of range");
-        // Gain 2 made tables that cost more to make than they saved on a
-        // model-counting benchmark; scratch 1 missed subtrees whose lower
-        // levels hold about as many words as the subtree has pairs.
-        TableRegions { cap, keep, scratch: 4, gain: 4 }
+        // Measured on a model-counting benchmark with the function merge on:
+        // scratch 1 missed subtrees whose lower levels hold about as many
+        // words as the subtree has pairs, and gain 1 beat gain 4 once the
+        // merge keeps the small subtrees as pairs.
+        TableRegions { cap, keep, scratch: 4, gain: 1 }
     }
 
     /// These table regions with the cut's factors `scratch` and `gain`.

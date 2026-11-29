@@ -179,11 +179,22 @@ What changes:
 - There is no certificate and no canonical form. `minimize` reaches the
   fixpoint of its passes, at which items 7 to 10 and 12 hold, but two
   diagrams of one summed function can differ in structure, depending on the
-  operations that built them and on where content-twin scans ran
-  ([`ContentTwinPolicy`]). Exact answers (counts, exact rationals) depend
+  operations that built them, on where content-twin scans ran
+  ([`ContentTwinPolicy`]) and on the two settings below. Exact answers (counts, exact rationals) depend
   only on the function and the summed variables; float answers move by
   rounding. [`Tdd::equivalent`] refuses such a diagram.
 - Items 13, 2, 14, 15, 16, 17 and 18 hold at the structural levels as stated.
+- On a counted home, with [`TableRegions`] set, a reduction may store a
+  count subtree over few live variables as a **table**: its root level holds
+  one vector of counts per slot, one count for each assignment of those
+  variables, and the levels under it hold no node. An operation that reads
+  every level's nodes expands the tables it needs first, or refuses with
+  [`OperationError::TableLevel`].
+- On a counted home, with the function merge on
+  ([`LimitConfig::with_function_merge`]), a full reduction also merges the
+  nodes of a small subtree's root whose vectors of counts over the
+  subtree's live variables are equal, which item 9 alone does not merge
+  when their pairs differ.
 
 | # | Statement | Kept by | Decided by |
 |---|---|---|---|
@@ -252,6 +263,8 @@ What the checkers leave open:
 [`Home`]: crate::vtree::Home
 [`Home::counted`]: crate::vtree::Home::counted
 [`ImplicitLevel`]: crate::diagram::ImplicitLevel
+[`LimitConfig::with_function_merge`]: crate::limits::LimitConfig::with_function_merge
+[`OperationError::TableLevel`]: crate::OperationError::TableLevel
 [`ReductionPlan`]: crate::reduce::ReductionPlan
 [`Tdd`]: crate::Tdd
 [`Tdd::equivalent`]: crate::Tdd::equivalent
@@ -265,6 +278,7 @@ What the checkers leave open:
 [`TddBuildError::RepeatedPair`]: crate::diagram::TddBuildError::RepeatedPair
 [`TddBuilder`]: crate::diagram::TddBuilder
 [`TddBuilder::finish`]: crate::diagram::TddBuilder::finish
+[`TableRegions`]: crate::limits::TableRegions
 [`Vtree::empty_projection`]: crate::Vtree::empty_projection
 [`Vtree::home`]: crate::Vtree::home
 [`Vtree::projection`]: crate::Vtree::projection
