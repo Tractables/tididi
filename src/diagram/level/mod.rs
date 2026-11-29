@@ -13,7 +13,7 @@ mod pair_counts;
 mod table;
 pub use pair_counts::Coefficient;
 pub(crate) use table::{push_count, table_value, table_word, TableLane, TableState, TABLE_WIDE};
-pub(crate) use pair_counts::{collect_pairs, count_of, repeats_a_pair, CountColumn, PairCount, RunMut, SlideRun, Stop, StructuralReads, WIDE};
+pub(crate) use pair_counts::{collect_pairs, count_of, fold_into_values, repeats_a_pair, CountColumn, PairCount, RunMut, SlideRun, Stop, StructuralReads, WIDE};
 pub use count_overflow::CountOverflow;
 pub use implicit::{described, redescribed, stored_moved, Digit, ImplicitLevel, FLOOR};
 pub(crate) use implicit::{floor, kept_capacity, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PairArena, PlannedMove, Places, StoreRoom};

@@ -660,22 +660,25 @@ impl crate::Engine {
         f: Tdd,
         clause: &[L],
     ) -> Result<Tdd, OperationError> {
-        if f.has_tables()
+        if (f.has_tables() || (f.has_pair_counts() && f.copies_to_write() > f.pair_count()))
             && let Some(home) = f.vtree().home()
         {
-            return and_clause_tables(self, f, &home, clause);
+            return and_clause_counted(self, f, &home, clause);
         }
         let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         conjoin_clause_on(self, f, clause)
     }
 }
 
-/// [`Engine::and_clause`] of a table diagram: [`Engine::and`] with the
+/// [`Engine::and_clause`] of a table diagram, or of one whose coefficients
+/// would more than double its pairs as copies: [`Engine::and`] with the
 /// clause, which expands only the tables the clause reads and keeps the
 /// coefficients, where the spine walk expands every table and writes each
-/// coefficient as that many copies of its pair.
+/// coefficient as that many copies of its pair. A coefficient made of a
+/// table word sums a subtree and can be past any arena as copies; one that
+/// collects repeated pairs costs the copies the diagram held before.
 #[cold]
-fn and_clause_tables<L: crate::LiteralInput>(
+fn and_clause_counted<L: crate::LiteralInput>(
     eng: &Engine,
     f: Tdd,
     home: &crate::vtree::Home,

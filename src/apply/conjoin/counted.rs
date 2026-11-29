@@ -968,10 +968,8 @@ fn products_of(lim: &Limits, run: &ApplyRun<'_, '_>, shape: LevelShape) -> Resul
     Ok(ops)
 }
 
-/// Take the coefficients of level `t`, whose child `c` on `side` is
-/// marginal, into the values that side names: the pair (l, v; k) becomes
-/// (l, k·v; 1), the value written inline where it fits and appended to
-/// `c`'s store otherwise, and the level keeps no column.
+/// [`fold_into_values`](crate::diagram::fold_into_values) of a
+/// conjunction's output level.
 ///
 /// # Errors
 ///
@@ -981,31 +979,12 @@ pub(super) fn fold_into_values(
     eng: &Engine,
     levels: &mut [TddLevel],
     t: usize,
-    (c, side): (usize, ChildSide),
+    child: (usize, ChildSide),
 ) -> Result<(), OperationError> {
-    use crate::diagram::{ChildDecoder, EncodedChildRef};
-    use crate::value::slots::{push_count_slot, SlotValues};
-    use crate::value::{Count, CountRead, IntFold};
     if levels[t].pair_counts_column().is_none() {
         return Ok(());
     }
-    debug_assert!(levels[c].count_column().is_some(), "level {c} holds no counts");
-    let (lo, hi) = levels.split_at_mut(t.max(c));
-    let (level, child) = if t > c { (&mut hi[0], &mut lo[c]) } else { (&mut lo[t], &mut hi[0]) };
-    level.fold_pair_counts(side, |r, k| {
-        let values = child.count_column().expect("a marginal child of an unweighted conjunction holds counts");
-        let v = match (values.read(ChildDecoder::marginal(), r), k) {
-            (CountRead::Fast(v), CountRead::Fast(k)) => {
-                v.checked_mul(k).map_or_else(|| Count::Big(num_bigint::BigUint::from(v) * k), Count::from_u128)
-            }
-            (v, k) => crate::diagram::count_of(v.to_biguint() * k.to_biguint()),
-        };
-        let raw = match IntFold::inline_ref(&v) {
-            Some(raw) => raw,
-            None => push_count_slot(eng, child, v)?,
-        };
-        Ok(EncodedChildRef::from_raw(raw))
-    })?;
+    crate::diagram::fold_into_values(eng.limits(), levels, t, child)?;
     #[cfg(test)]
     super::tests::count_column::note_folded();
     Ok(())

@@ -279,12 +279,14 @@ fn and_clause_keeps_unread_tables() {
     }
 }
 
-/// `and_clause` on a diagram whose table was expanded and not made
-/// again, holding sums as coefficients: the counts of the table-free
-/// diagram where the words are under 2^31, and `WideCoefficient`, not a
-/// memory refusal, where one is not.
+/// `and_clause` and `and` with a clause on a diagram whose table was
+/// expanded and not made again, holding sums as coefficients over a
+/// summed child: the counts of the table-free diagram, with each
+/// coefficient folded into a value rather than written as copies, so the
+/// answer stays a few pairs where a word is 2^19 and where it is past
+/// 2^31.
 #[test]
-fn and_clause_on_expanded_words_counts_or_names_the_coefficient() {
+fn a_clause_on_expanded_words_folds_the_coefficients() {
     let eng = Engine::new();
     for n in [22, 38] {
         let (home, plain, t) = clause_table(&eng, n);
@@ -299,13 +301,47 @@ fn and_clause_on_expanded_words_counts_or_names_the_coefficient() {
         for (u, p) in [(&anded, &anded_plain), (&expanded, &plain)] {
             for lits in [vec![-1, 2], vec![1], vec![-3]] {
                 let want = eng.and_clause(p.clone(), &lits).unwrap().model_count().unwrap();
-                match eng.and_clause(u.clone(), &lits) {
-                    Ok(got) => assert_eq!(got.model_count().unwrap(), want, "{n}: {lits:?}"),
-                    Err(e) => assert!(n > 31 && e == crate::OperationError::WideCoefficient, "{n}: {lits:?}: {e:?}"),
+                let c = eng.clause(&home, &lits[..]).unwrap();
+                let before = crate::reduce::tests::count_column::expanded_levels();
+                let got = [eng.and_clause(u.clone(), &lits).unwrap(), eng.and(u, &c).unwrap()];
+                assert_eq!(crate::reduce::tests::count_column::expanded_levels(), before, "{n}: {lits:?}: copies written");
+                for g in got {
+                    assert_eq!(g.model_count().unwrap(), want, "{n}: {lits:?}");
+                    assert!(g.pair_count() <= 2 * n as usize, "{n}: {lits:?}: {} pairs", g.pair_count());
                 }
             }
         }
     }
+}
+
+/// A fold of coefficients into a summed child refused at any
+/// reservation leaves the diagram counting as before, its column in
+/// place.
+#[test]
+fn a_refused_fold_keeps_the_diagram() {
+    let eng = Engine::new();
+    let (home, _, t) = clause_table(&eng, 38);
+    let x3 = eng.clause(&home, [3]).unwrap();
+    let mut u = eng.and(&t, &x3).unwrap();
+    eng.reduce(&mut u, crate::reduce::ReductionPlan::default()).unwrap();
+    let want = u.model_count().unwrap();
+    let mut refused = 0;
+    for n in 0u32.. {
+        let mut s = u.clone();
+        eng.refuse_nth_reserve(n);
+        let got = s.expand_pair_counts(eng.limits());
+        let pending = eng.limits().refusal_pending();
+        eng.limits().grant_every_reserve();
+        if got.is_err() {
+            refused += 1;
+            assert!(s.has_pair_counts(), "reserve {n}: the column is gone");
+        }
+        assert_eq!(s.model_count().unwrap(), want, "reserve {n}: model count");
+        if pending {
+            break;
+        }
+    }
+    assert!(refused > 0);
 }
 
 /// The readers that keep a column per level refuse a table diagram

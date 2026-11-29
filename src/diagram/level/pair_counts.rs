@@ -866,16 +866,16 @@ impl super::TddLevel {
         self.live_pairs() + self.copies_beyond_pairs()
     }
 
-    /// The coefficients of the live pairs less one each.
+    /// The coefficients of the live pairs less one each, saturating.
     pub(crate) fn copies_beyond_pairs(&self) -> usize {
         let Some(column) = self.pairs.counts() else { return 0 };
-        let mut sum = 0;
+        let mut sum = 0u64;
         for node in self.nodes.stored() {
             if let Some(slots) = self.arena_range(node.kind()) {
-                sum += column.excess(slots);
+                sum = sum.saturating_add(column.excess(slots));
             }
         }
-        sum as usize
+        usize::try_from(sum).unwrap_or(usize::MAX)
     }
 
     /// Calls `f(i, pairs, cs)` with every node `i` of this stored level, in
@@ -1369,15 +1369,88 @@ impl crate::diagram::Tdd {
         Ok(std::borrow::Cow::Owned(f))
     }
 
-    /// [`expand_pair_counts`](super::TddLevel::expand_pair_counts) at level
-    /// `t`, where it has a column, for a pass at `t` that does not read
-    /// coefficients. Its record of no repeated pair is dropped.
+    /// Level `t`'s coefficients taken out, for a pass at `t` that does not
+    /// read them: folded into the values of a marginal child where the
+    /// diagram is unweighted and `t` is structural ([`fold_into_values`]),
+    /// written as copies ([`expand_pair_counts`](super::TddLevel::expand_pair_counts))
+    /// otherwise. A coefficient that sums a subtree is never that many
+    /// pairs, so copies can exhaust memory where the fold writes one value.
+    /// Its record of no repeated pair is dropped.
+    ///
+    /// # Errors
+    ///
+    /// `Err(OperationError::OverBudget)` when an allocation is refused, and
+    /// `Err(OperationError::WideCoefficient)` for copies of a coefficient at
+    /// or above [`WIDE`]; the diagram is then unchanged.
     pub(crate) fn expand_level_counts(&mut self, lim: &Limits, t: crate::vtree::VtreeIdx) -> Result<(), OperationError> {
+        if self.levels[t.idx()].pair_counts_column().is_none() {
+            return Ok(());
+        }
+        let Some(child) = self.value_child(t) else {
+            return self.write_level_copies(lim, t);
+        };
+        self.fold_level_counts(lim, t, child)?;
+        self.levels.mark_changed(t);
+        self.dirty.forget_fused(t.0);
+        Ok(())
+    }
+
+    /// The pairs [`expand_level_counts`](Self::expand_level_counts) at every
+    /// level would add as copies, saturating.
+    pub(crate) fn copies_to_write(&self) -> usize {
+        let levels = self.vtree.internal_bottomup_slice().iter().filter(|&&t| self.value_child(t).is_none());
+        levels.fold(0usize, |sum, &t| sum.saturating_add(self.levels[t.idx()].copies_beyond_pairs()))
+    }
+
+    /// Level `t`'s coefficients written as copies
+    /// ([`expand_pair_counts`](super::TddLevel::expand_pair_counts)), where
+    /// it has a column. Its record of no repeated pair is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`expand_pair_counts`](super::TddLevel::expand_pair_counts); the
+    /// diagram is then unchanged.
+    pub(crate) fn write_level_copies(&mut self, lim: &Limits, t: crate::vtree::VtreeIdx) -> Result<(), OperationError> {
         if self.levels[t.idx()].pair_counts_column().is_some() {
             self.levels[t.idx()].expand_pair_counts(lim)?;
             self.levels.mark_changed(t);
             self.dirty.forget_fused(t.0);
         }
+        Ok(())
+    }
+
+    /// The marginal child of structural level `t` of an unweighted diagram,
+    /// whose count values can take `t`'s coefficients, and its side.
+    fn value_child(&self, t: crate::vtree::VtreeIdx) -> Option<(usize, crate::diagram::ChildSide)> {
+        use crate::diagram::ChildSide;
+        if self.weight_table().is_some() || self.levels[t.idx()].is_marginal() {
+            return None;
+        }
+        let (l, r) = self.vtree.children(t);
+        let counts = |c: crate::vtree::VtreeIdx| self.levels[c.idx()].is_marginal() && self.levels[c.idx()].count_column().is_some();
+        match (counts(l), counts(r)) {
+            (true, _) => Some((l.idx(), ChildSide::Left)),
+            (false, true) => Some((r.idx(), ChildSide::Right)),
+            (false, false) => None,
+        }
+    }
+
+    /// [`fold_into_values`] at `t` with its marginal child `child`, on
+    /// copies of both levels kept until it is done, so a refusal leaves the
+    /// diagram as it was.
+    #[cold]
+    fn fold_level_counts(&mut self, lim: &Limits, t: crate::vtree::VtreeIdx, child: (usize, crate::diagram::ChildSide)) -> Result<(), OperationError> {
+        let mut saved = [super::TddLevel::new(), super::TddLevel::new()];
+        for (copy, u) in saved.iter_mut().zip([t.idx(), child.0]) {
+            self.levels[u].try_clone_over(lim, 0, 0, copy)?;
+        }
+        if let Err(e) = fold_into_values(lim, &mut self.levels[..], t.idx(), child) {
+            let [lt, lc] = saved;
+            self.levels[t.idx()] = lt;
+            self.levels[child.0] = lc;
+            return Err(e);
+        }
+        self.levels.mark_changed(crate::vtree::VtreeIdx(child.0 as u32));
         Ok(())
     }
 
@@ -1445,4 +1518,49 @@ impl crate::diagram::Tdd {
         }
         Ok(rewritten)
     }
+}
+
+/// Take the coefficients of level `t`, whose child `c` on `side` is
+/// marginal, into the values that side names: the pair (l, v; k) becomes
+/// (l, k·v; 1), the value written inline where it fits and appended to
+/// `c`'s store otherwise, and the level keeps no column.
+///
+/// # Errors
+///
+/// `Err(OperationError::OverBudget)` when an allocation is refused; the
+/// level is then left mid-rewrite and must be discarded.
+pub(crate) fn fold_into_values(
+    lim: &Limits,
+    levels: &mut [super::TddLevel],
+    t: usize,
+    (c, side): (usize, crate::diagram::ChildSide),
+) -> Result<(), OperationError> {
+    use crate::diagram::{ChildDecoder, EncodedChildRef};
+    use crate::value::slots::SlotValues;
+    use crate::value::IntFold;
+    if levels[t].pair_counts_column().is_none() {
+        return Ok(());
+    }
+    debug_assert!(levels[c].count_column().is_some(), "level {c} holds no counts");
+    let (lo, hi) = levels.split_at_mut(t.max(c));
+    let (level, child) = if t > c { (&mut hi[0], &mut lo[c]) } else { (&mut lo[t], &mut hi[0]) };
+    level.fold_pair_counts(side, |r, k| {
+        let values = child.count_column().expect("a marginal child of an unweighted conjunction holds counts");
+        let v = match (values.read(ChildDecoder::marginal(), r), k) {
+            (CountRead::Fast(v), CountRead::Fast(k)) => {
+                v.checked_mul(k).map_or_else(|| Count::Big(BigUint::from(v) * k), Count::from_u128)
+            }
+            (v, k) => count_of(v.to_biguint() * k.to_biguint()),
+        };
+        let raw = match IntFold::inline_ref(&v) {
+            Some(raw) => raw,
+            None => {
+                let (fast, big) = child.marginal_store_mut().expect("a marginal child holds a store");
+                let slot = lim.next_slot(fast.len())?;
+                super::push_count(lim, fast, big, v)?;
+                slot
+            }
+        };
+        Ok(EncodedChildRef::from_raw(raw))
+    })
 }
