@@ -126,6 +126,10 @@ fn sweep_levels(
         if place == Some(0) {
             sets = wanted::find(eng, run, f, g, sweep, &spine)?;
         }
+        #[cfg(debug_assertions)]
+        if let Some(i) = place.filter(|&i| i > 0) {
+            sets.assert_reads(run, f, g, sweep, (t, cone.built[spine[i - 1]]), i);
+        }
         let fold = place.and_then(|i| sets.at(i));
         let on_wanted = build_level(eng, run, f, g, sweep, (t, left, right), before, fold)?;
         if let Some(i) = place {

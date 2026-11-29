@@ -23,12 +23,15 @@ const C_ROWS: f64 = 25.0;
 const C_WANT: f64 = 100.0;
 /// Instructions a product the pass walks.
 const C_PASS: f64 = 10.0;
+/// Instructions a row or column of a level the pass reads, its own or its
+/// child's: each decodes its pairs.
+const C_LINE: f64 = 100.0;
 /// The share of the spine's whole fold the pass may spend before its
 /// savings are known.
 const CAP: f64 = 1.0 / 16.0;
 
 /// One spine level's wanted cells: a bit a cell, row-major, each row
-/// padded to whole words.
+/// padded to whole words; no bits where every cell is wanted.
 pub(crate) struct Wanted {
     bits: Vec<u64>,
     /// The products of the wanted cells.
@@ -90,14 +93,73 @@ impl Sets {
         (!wanted.every || self.below).then_some(Fold { wanted, forced: self.below })
     }
 
-    /// Record how position `i` was folded; its set is freed.
+    /// Record how position `i` was folded. Its child's set is freed, and in
+    /// release builds its own: debug builds keep it for
+    /// [`Sets::assert_reads`] at the parent.
     pub(super) fn folded(&mut self, i: usize, on_wanted: bool) {
         self.below |= on_wanted;
         if on_wanted {
             crate::apply::conjoin::note_wanted_fold();
         }
+        if let Some(w) = i.checked_sub(1).and_then(|c| self.by.get_mut(c)) {
+            *w = None;
+        }
+        #[cfg(not(debug_assertions))]
         if let Some(w) = self.by.get_mut(i) {
             *w = None;
+        }
+    }
+
+    /// Every child cell that a cell of position `i`'s set multiplies with a
+    /// live side is in its child's set, position `i - 1`. Checked before
+    /// position `i` is folded, on the sides its fold reads, by a walk of its
+    /// own rather than [`mark`]'s.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_reads(
+        &self,
+        run: &ApplyRun,
+        f: &Held<'_>,
+        g: &Held<'_>,
+        sweep: &Sweep<'_>,
+        (t, c): (VtreeIdx, VtreeIdx),
+        i: usize,
+    ) {
+        let Some(child) = i.checked_sub(1).and_then(|b| self.by.get(b)?.as_ref()) else {
+            return;
+        };
+        let Some(wanted) = self.by.get(i).and_then(Option::as_ref) else {
+            return;
+        };
+        if child.every {
+            return;
+        }
+        let left = sweep.vtree.children(t).0 == c;
+        let side = side_of(run, f, g, sweep, t, c);
+        let slab = run.products.arena.slab();
+        let (fw, gw) = (run.f_widths[t.idx()], run.g_widths[t.idx()]);
+        let (fw_c, gw_c) = (run.f_widths[c.idx()], run.g_widths[c.idx()]);
+        let (words, words_c) = (gw.div_ceil(64), gw_c.div_ceil(64));
+        let split = |p: &crate::diagram::ChildPair| match left {
+            true => (p.left.raw() as usize, p.right.raw() as usize),
+            false => (p.right.raw() as usize, p.left.raw() as usize),
+        };
+        let (mut fs, mut gs) = (Vec::new(), Vec::new());
+        for a in 0..fw {
+            for b in (0..gw).filter(|&b| wanted.every || wanted.row(a, words)[b / 64] >> (b % 64) & 1 == 1) {
+                for (pc, ps) in f.level(t.idx()).pairs_read(a, &mut fs).iter().map(split) {
+                    for (qc, qs) in g.level(t.idx()).pairs_read(b, &mut gs).iter().map(split) {
+                        let live = side.as_ref().is_none_or(|s| {
+                            ps >= s.fw || qs >= s.gw || slab.get(s.base + ps * s.gw + qs).is_none_or(|&n| n != NO_PRODUCT)
+                        });
+                        assert!(
+                            !live || pc >= fw_c || qc >= gw_c || child.row(pc, words_c)[qc / 64] >> (qc % 64) & 1 == 1,
+                            "spine level {} cell ({a}, {b}) reads cell ({pc}, {qc}) of level {} outside its wanted set",
+                            t.idx(),
+                            c.idx(),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -131,6 +193,8 @@ struct Step {
     whole: f64,
     /// The live share of its side, 1 where the side kills nothing.
     live: f64,
+    /// Its rows and columns.
+    lines: f64,
 }
 
 /// The spine's wanted sets, top-down from the root while the price says the
@@ -173,7 +237,8 @@ pub(super) fn find(
             Some(below) => side_live(run, f, g, sweep, t, cone.built[spine[below]]),
             None => 1.0,
         };
-        steps.push(Step { t, products, whole: whole(f, g, t), live });
+        let lines = (run.f_widths[t.idx()] + run.g_widths[t.idx()]) as f64;
+        steps.push(Step { t, products, whole: whole(f, g, t), live, lines });
     }
     for _ in spine {
         lim.try_push(&mut sets.by, None)?;
@@ -181,22 +246,30 @@ pub(super) fn find(
     let spent_cap = CAP * steps.iter().map(|s| s.products * s.whole).sum::<f64>();
     let mut unrecovered = 0.0;
     let top = spine.len() - 1;
-    let (fw, gw) = (run.f_widths[steps[top].t.idx()], run.g_widths[steps[top].t.idx()]);
-    let mut wanted = every_cell(lim, fw, gw, steps[top].products as u64)?;
+    let p = steps[top].products as u64;
+    let mut wanted = Wanted { bits: Vec::new(), products: p, all: p, every: true };
     for i in (1..=top).rev() {
         let step = &steps[i];
         let share = wanted.products as f64 / step.products.max(1.0);
-        // The saving predicted below: each level's wanted share the share
-        // here times the live shares of the sides between.
-        let mut sigma = share;
-        let mut saving = 0.0;
+        // Each level's wanted share is predicted as the share here times
+        // the least live share of the sides between: kills at successive
+        // sides are not taken to compound, as a set regrows where its cells
+        // are reached through many products. The descent goes on while,
+        // down to some level, the folds predicted to pay save twice the
+        // passes that reach them.
+        let pass = C_PASS * wanted.products as f64 + C_LINE * (step.lines + steps[i - 1].lines);
+        let (mut kill, mut saved, mut spent, mut saving) = (1.0f64, 0.0, pass, f64::MIN);
         for u in (0..i).rev() {
-            sigma *= steps[u + 1].live;
+            kill = kill.min(steps[u + 1].live);
             let below = &steps[u];
-            saving += below.products * (below.whole - sigma * (C_WANT + C_PASS)).max(0.0);
+            let sigma = share * kill;
+            saved += (below.products * (below.whole - sigma * C_WANT)).max(0.0);
+            saving = saving.max(saved - 2.0 * spent);
+            if let Some(next) = u.checked_sub(1) {
+                spent += C_PASS * sigma * below.products + C_LINE * (below.lines + steps[next].lines);
+            }
         }
-        let pass = C_PASS * wanted.products as f64;
-        if !forced && (2.0 * pass > saving || unrecovered + pass > spent_cap) {
+        if !forced && (saving <= 0.0 || unrecovered + pass > spent_cap) {
             sets.by[i] = Some(wanted);
             break;
         }
@@ -220,19 +293,6 @@ pub(super) fn find(
         }
     }
     Ok(sets)
-}
-
-/// Every cell of an `fw × gw` level wanted, of `products` products.
-fn every_cell(lim: &crate::limits::Limits, fw: usize, gw: usize, products: u64) -> Result<Wanted, OperationError> {
-    let words = gw.div_ceil(64);
-    let mut bits = Vec::new();
-    lim.try_resize(&mut bits, fw * words, u64::MAX)?;
-    if !gw.is_multiple_of(64) {
-        for row in bits.chunks_mut(words) {
-            row[words - 1] = (1u64 << (gw % 64)) - 1;
-        }
-    }
-    Ok(Wanted { bits, products, all: products, every: true })
 }
 
 /// The live share of the side of spine level `t` beside its spine child
@@ -322,9 +382,14 @@ fn mark(
     // row, none where every cell of it is live; a column past the side
     // row's end is live.
     let mut pairs: Vec<(usize, Option<&[u32]>)> = Vec::new();
+    // The columns a parent with every cell wanted walks: those with a pair.
+    let mut full: Vec<usize> = Vec::new();
+    if wanted.every {
+        lim.reserve(&mut full, gw)?;
+        full.extend((0..gw).filter(|&b| starts[b + 1] > starts[b]));
+    }
     for a in 0..fw {
-        let mask = wanted.row(a, words);
-        if mask.iter().all(|&w| w == 0) {
+        if !wanted.every && wanted.row(a, words).iter().all(|&w| w == 0) {
             continue;
         }
         pairs.clear();
@@ -338,28 +403,23 @@ fn mark(
                 lim.try_push(&mut pairs, (pc * words_c, row))?;
             }
         }
+        if pairs.is_empty() {
+            continue;
+        }
         let mut walked = 0u64;
-        for (w, &word) in mask.iter().enumerate() {
-            let mut m = word;
-            while m != 0 {
-                let b = w * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                let column = &columns[starts[b]..starts[b + 1]];
-                walked += column.len() as u64;
-                for &(at, row) in &pairs {
-                    match row {
-                        None => {
-                            for &(_, qc) in column {
-                                bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
-                            }
-                        }
-                        Some(cells) => {
-                            for &(qs, qc) in column {
-                                if cells.get(qs as usize).is_none_or(|&n| n != NO_PRODUCT) {
-                                    bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
-                                }
-                            }
-                        }
+        match wanted.every {
+            true => {
+                for &b in &full {
+                    walked += walk(&mut bits, &pairs, &columns[starts[b]..starts[b + 1]]);
+                }
+            }
+            false => {
+                for (w, &word) in wanted.row(a, words).iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let b = w * 64 + m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        walked += walk(&mut bits, &pairs, &columns[starts[b]..starts[b + 1]]);
                     }
                 }
             }
@@ -374,13 +434,17 @@ fn mark(
     for b in 0..gw_c {
         g_len.push(g_c.pairs_read(b, &mut scratch).len() as u64);
     }
-    let (mut products, mut cells) = (0u64, 0u64);
+    let cells: u64 = bits.iter().map(|w| u64::from(w.count_ones())).sum();
+    let mut products = 0u64;
     for a in 0..fw_c {
+        let row = &bits[a * words_c..(a + 1) * words_c];
+        if row.iter().all(|&w| w == 0) {
+            continue;
+        }
         let fl = f_c.pairs_read(a, &mut scratch).len() as u64;
         let mut sum = 0u64;
-        for (w, &word) in bits[a * words_c..(a + 1) * words_c].iter().enumerate() {
+        for (w, &word) in row.iter().enumerate() {
             let mut m = word;
-            cells += u64::from(m.count_ones());
             while m != 0 {
                 sum += g_len[w * 64 + m.trailing_zeros() as usize];
                 m &= m - 1;
@@ -389,5 +453,33 @@ fn mark(
         products += fl * sum;
     }
     let all = f_c.live_pairs() as u64 * g_c.live_pairs() as u64;
-    Ok(Wanted { bits, products, all, every: cells == (fw_c * gw_c) as u64 })
+    let every = cells == (fw_c * gw_c) as u64;
+    if every {
+        bits = Vec::new();
+    }
+    Ok(Wanted { bits, products, all, every })
+}
+
+/// Marks the child cells of one wanted cell's products whose side cell is
+/// live: `pairs` its row's f pairs, `column` its column's g pairs. Returns
+/// the column's length.
+#[inline(always)]
+fn walk(bits: &mut [u64], pairs: &[(usize, Option<&[u32]>)], column: &[(u32, u32)]) -> u64 {
+    for &(at, row) in pairs {
+        match row {
+            None => {
+                for &(_, qc) in column {
+                    bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
+                }
+            }
+            Some(cells) => {
+                for &(qs, qc) in column {
+                    if cells.get(qs as usize).is_none_or(|&n| n != NO_PRODUCT) {
+                        bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
+                    }
+                }
+            }
+        }
+    }
+    column.len() as u64
 }

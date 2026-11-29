@@ -102,6 +102,20 @@ pub(super) fn choose(
         lim.try_push(&mut spine, step.1)?;
         t = step.0;
     }
+    // Every side's grid is held from its build until its spine level's: a
+    // spine whose sides hold more cells than the cone's largest grid is not
+    // taken.
+    let cells = |t: VtreeIdx| (run.f_widths[t.idx()] as u64).saturating_mul(run.g_widths[t.idx()] as u64);
+    let largest = cone.built.iter().map(|&t| cells(t)).max().unwrap_or(0);
+    let held = spine.windows(2).fold(0u64, |held, k| {
+        let (t, c) = (cone.built[k[0]], cone.built[k[1]]);
+        let (l, r) = vtree.children(t);
+        let s = if c == l { r } else { l };
+        held.saturating_add(under(&below, s).0.min(cells(s)))
+    });
+    if held > largest && !crate::apply::conjoin::spine_forced() {
+        return Ok(Vec::new());
+    }
     spine.reverse();
     crate::apply::conjoin::note_spine(spine.len());
     Ok(spine)
