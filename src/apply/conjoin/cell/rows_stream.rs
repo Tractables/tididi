@@ -2549,6 +2549,9 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
         row: WholeRow<'_, '_, L, R>,
         cols: &[u32],
     ) -> Result<bool, OperationError> {
+        if row.f_pairs.len() > WANTED_ROW_PAIRS {
+            return Ok(false);
+        }
         self.picked.clear();
         if row.f_pairs.len() > 1 && !self.ones.is_empty() {
             self.picked.extend(cols.iter().map(|&j| self.ones[j as usize]));
@@ -2881,6 +2884,13 @@ avx2_fn! {
 
 /// The columns [`ones_row`] sums at a time.
 const SUM_COLUMNS: usize = 128;
+
+/// The f pairs of a wanted row above which its cells are summed one at a
+/// time: a cell of many products sums them in fewer instructions than the
+/// row's pass a pair over its few wanted columns (measured: 1440 f pairs
+/// over 4 180 of 69 984 columns took 1.24 times the cells' instructions,
+/// 56 over 16 of 486 took 0.93).
+const WANTED_ROW_PAIRS: usize = 64;
 
 /// The columns of a row a loop of [`sum_row`] sums, the `x`th at column
 /// [`col`](Self::col)`(x)`.
