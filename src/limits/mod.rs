@@ -268,6 +268,34 @@ impl TableStats {
     };
 }
 
+/// What the function merge ([`LimitConfig::with_function_merge`]) did on an
+/// engine since it was made ([`Limits::function_merge_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FunctionMergeStats {
+    /// Full reductions that keyed at least one subtree.
+    pub passes: u64,
+    /// Subtree roots keyed.
+    pub roots: u64,
+    /// Pairs at and under those roots.
+    pub keyed_pairs: u64,
+    /// Nodes at those roots.
+    pub nodes: u64,
+    /// Distinct count functions among those nodes.
+    pub classes: u64,
+    /// Roots left alone because an entry passed `u128`.
+    pub overflow_roots: u64,
+    /// Pairs at and under those roots.
+    pub overflow_pairs: u64,
+    /// Roots left alone because a node there denotes zero.
+    pub zero_roots: u64,
+    /// Pairs at and under those roots.
+    pub zero_pairs: u64,
+    /// Ticks of the merge clock ([`LimitConfig::with_merge_clock`]) spent in
+    /// the pass, its prune included.
+    pub ticks: u64,
+}
+
 /// Resource limits and callbacks to install together on an engine.
 ///
 /// Start with [`LimitConfig::none`], set the bounds needed by the application,
@@ -302,6 +330,8 @@ pub struct LimitConfig {
     sparse_route: SparseRoute,
     table_regions: Option<TableRegions>,
     table_clock: Option<fn() -> u64>,
+    function_merge: bool,
+    merge_clock: Option<fn() -> u64>,
 }
 
 impl LimitConfig {
@@ -462,6 +492,30 @@ impl LimitConfig {
         self
     }
 
+    /// Turn the function merge on or off; off by default. A full reduction
+    /// of a diagram with a summed-out level then computes, at the topmost
+    /// subtrees with at most 8 live variables and at most 2^20 pairs, each
+    /// node's vector of counts over those variables, and merges the nodes
+    /// of the subtree's root whose vectors are equal. Changes the work and
+    /// the representation, never a count. Only on unweighted diagrams on a
+    /// counted home ([`Home::counted`](crate::vtree::Home::counted)); a full
+    /// reduction of any other diagram with a summed-out level refuses it
+    /// ([`OperationError::FunctionMergeUnsupported`]).
+    #[must_use]
+    pub fn with_function_merge(mut self, on: bool) -> LimitConfig {
+        self.function_merge = on;
+        self
+    }
+
+    /// Set or clear the clock read around the function merge, whose
+    /// differences [`FunctionMergeStats::ticks`] sums; none by default. Any
+    /// monotone counter serves, an instruction counter included.
+    #[must_use]
+    pub fn with_merge_clock(mut self, clock: Option<fn() -> u64>) -> LimitConfig {
+        self.merge_clock = clock;
+        self
+    }
+
 
     /// The soft budget, in bytes, that one operation may grow its storage by
     /// before it fails with [`OperationError::OverBudget`]. `None` disables the
@@ -535,6 +589,20 @@ impl LimitConfig {
     pub fn table_clock(&self) -> Option<fn() -> u64> {
         self.table_clock
     }
+
+    /// Whether the function merge is on ([`Self::with_function_merge`]).
+    #[must_use]
+    #[inline]
+    pub fn function_merge(&self) -> bool {
+        self.function_merge
+    }
+
+    /// The merge clock set, if any ([`Self::with_merge_clock`]).
+    #[must_use]
+    #[inline]
+    pub fn merge_clock(&self) -> Option<fn() -> u64> {
+        self.merge_clock
+    }
 }
 
 /// Active resource limits and work measurements for one engine.
@@ -574,6 +642,9 @@ pub struct Limits {
     /// expanded tables expanded: that operation's serial, its home's
     /// address, the ranges.
     expanded_ranges: RefCell<(u64, usize, Vec<std::ops::Range<u32>>)>,
+    function_merge: Cell<bool>,
+    merge_clock: Cell<Option<fn() -> u64>>,
+    function_merge_stats: Cell<FunctionMergeStats>,
     memory_hooks: RefCell<MemoryHooks>,
     /// Whether `memory_hooks` holds hooks, set with it: a reservation with
     /// none reads this flag and leaves the `RefCell` alone.
@@ -647,6 +718,20 @@ impl Limits {
             table_stats: Cell::new(TableStats::ZERO),
             op_serial: Cell::new(0),
             expanded_ranges: RefCell::new((0, 0, Vec::new())),
+            function_merge: Cell::new(false),
+            merge_clock: Cell::new(None),
+            function_merge_stats: Cell::new(FunctionMergeStats {
+                passes: 0,
+                roots: 0,
+                keyed_pairs: 0,
+                nodes: 0,
+                classes: 0,
+                overflow_roots: 0,
+                overflow_pairs: 0,
+                zero_roots: 0,
+                zero_pairs: 0,
+                ticks: 0,
+            }),
             memory_hooks: RefCell::new(MemoryHooks::NONE),
             hooked: Cell::new(false),
             vas_limit: Cell::new(None),
@@ -734,6 +819,29 @@ impl Limits {
         self.table_stats.set(s);
     }
 
+    /// Whether the function merge is on ([`LimitConfig::with_function_merge`]).
+    #[inline]
+    pub(crate) fn function_merge(&self) -> bool {
+        self.function_merge.get()
+    }
+
+    /// What the function merge did on this engine so far.
+    #[must_use]
+    pub fn function_merge_stats(&self) -> FunctionMergeStats {
+        self.function_merge_stats.get()
+    }
+
+    pub(crate) fn record_function_merge(&self, f: impl FnOnce(&mut FunctionMergeStats)) {
+        let mut s = self.function_merge_stats.get();
+        f(&mut s);
+        self.function_merge_stats.set(s);
+    }
+
+    /// The merge clock now, if one is set.
+    pub(crate) fn merge_clock(&self) -> Option<u64> {
+        self.merge_clock.get().map(|clock| clock())
+    }
+
     /// Snapshot the active configuration.
     #[must_use]
     pub fn armed(&self) -> LimitConfig {
@@ -747,6 +855,8 @@ impl Limits {
             sparse_route: self.sparse_route.get(),
             table_regions: self.table_regions.get(),
             table_clock: self.table_clock.get(),
+            function_merge: self.function_merge.get(),
+            merge_clock: self.merge_clock.get(),
         }
     }
 
@@ -794,6 +904,8 @@ impl Limits {
         self.sparse_route.set(set.sparse_route);
         self.table_regions.set(set.table_regions);
         self.table_clock.set(set.table_clock);
+        self.function_merge.set(set.function_merge);
+        self.merge_clock.set(set.merge_clock);
         self.hooked.set(!set.memory_hooks.is_none());
         self.memory_hooks.replace(set.memory_hooks);
         self.vas_limit.set(None);

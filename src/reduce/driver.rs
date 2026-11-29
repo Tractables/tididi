@@ -152,6 +152,11 @@ impl<'a> Reduction<'a> {
         let c0 = self.tdd.has_tables().then(|| self.tdd.model_count());
         #[cfg(debug_assertions)]
         let check = |tdd: &Tdd, at: &str| if let Some(c) = &c0 { assert_eq!(c, &tdd.model_count(), "{at} changed a count with tables"); };
+        if self.eng.limits().function_merge() && self.marginal() {
+            super::function_merge::merge_functions(self.eng, self.tdd)?;
+            #[cfg(debug_assertions)]
+            check(self.tdd, "function merge");
+        }
         self.contract()?;
         #[cfg(debug_assertions)]
         check(self.tdd, "contract");

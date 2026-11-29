@@ -9,6 +9,10 @@ pub(crate) mod prune;
 pub(crate) mod contract;
 pub(crate) mod slot_prune; // post-tagger marginal-slot compaction
 mod driver;
+mod function_merge;
+#[cfg(any(test, feature = "testing"))]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use function_merge::force_function_merge;
 mod trim;
 pub(crate) use driver::restore_marginal_invariants;
 pub(crate) use trim::{close_constant, keeps_every_leaf, settle, trim, trim_summed};

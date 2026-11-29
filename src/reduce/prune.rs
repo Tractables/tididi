@@ -438,6 +438,54 @@ pub(crate) fn prune_unreachable(
     Ok(())
 }
 
+/// Prune what redirecting references into `roots` left unreachable, on a
+/// diagram every node of which was reachable before: each root's parent,
+/// all reached and changed in its references alone, seeds a walk that
+/// leaves the parent's other child alone and enters only levels that lost
+/// a node.
+pub(crate) fn prune_under(eng: &Engine, tdd: &mut Tdd, roots: &[VtreeIdx]) -> Result<(), OperationError> {
+    let lim = eng.limits();
+    let vtree = std::sync::Arc::clone(&tdd.vtree);
+    let mut state: Vec<u8> = Vec::new();
+    lim.try_resize(&mut state, vtree.num_nodes(), 0)?;
+    const ROOT: u8 = 4;
+    const SEED: u8 = 8;
+    const TOP: u8 = 16;
+    for &t in roots {
+        state[t.idx()] |= ROOT;
+    }
+    let (mut seeds, mut top) = (Vec::new(), Vec::new());
+    for &t in roots {
+        let p = vtree.node(t).parent().expect("a merge root has a parent");
+        debug_assert!(tdd.is_structural_internal(p));
+        if state[p.idx()] & SEED == 0 {
+            state[p.idx()] |= SEED;
+            lim.try_push(&mut seeds, p)?;
+            let mut up = vtree.node(p).parent();
+            while let Some(q) = up {
+                if state[q.idx()] & TOP != 0 {
+                    break;
+                }
+                state[q.idx()] |= TOP;
+                if tdd.is_structural_internal(q) {
+                    lim.try_push(&mut top, q)?;
+                }
+                up = vtree.node(q).parent();
+            }
+        }
+    }
+    for &p in &seeds {
+        let (l, r) = vtree.children(p);
+        for c in [l, r] {
+            if state[c.idx()] & ROOT == 0 {
+                state[c.idx()] |= CLEAN;
+            }
+        }
+    }
+    seeds.sort_unstable_by_key(|&t| std::cmp::Reverse(vtree.topo_pos(t)));
+    prune_walk(eng, tdd, None, Start::Seeds(&seeds, &state, &top))
+}
+
 /// Whether settling or counting `listed` may read as many pairs as a walk
 /// from the root reads: then the walk costs less than the read and the
 /// seeded walk after it. The bound counts a parent once for each listed

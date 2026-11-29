@@ -22,9 +22,10 @@ fn case(eng: &Engine, seed: u64) -> (Home, Tdd, Vec<VarId>, u32) {
     (home, f, summed, n)
 }
 
-/// Forced tables over random sums on counted homes: the same counts,
-/// the invariants, and after expansion the same count at every pinned
-/// assignment and the fusion records of the levels outside the tables.
+/// Forced tables over random sums on counted homes, the function merge
+/// forced too on odd seeds: the same counts, the invariants, and after
+/// expansion the same count at every pinned assignment and the fusion
+/// records of the levels outside the tables.
 #[test]
 fn forced_tables_match_the_table_free_run() {
     let mut with_tables = 0;
@@ -38,7 +39,9 @@ fn forced_tables_match_the_table_free_run() {
         let mut tabled = f.clone();
         {
             let _force = super::force_tables();
-            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+            let merge = seed % 2 == 1;
+            let _merge = merge.then(crate::reduce::force_function_merge);
+            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))).with_function_merge(merge));
             eng.marginalize(&mut tabled, summable).unwrap();
             eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
         }
@@ -89,8 +92,9 @@ fn step(eng: &Engine, f: &Tdd, c: &Tdd, op: u64, summable: &dyn Fn(VarId) -> boo
     }
 }
 
-/// Forced tables through random chains of summing conjunctions,
-/// conjunctions, sum-outs, reductions and trims: after every step the same
+/// Forced tables, with the function merge forced too on odd seeds,
+/// through random chains of summing conjunctions, conjunctions, sum-outs,
+/// reductions and trims: after every step the same
 /// count as the table-free run, and at the end the same count at
 /// pinned assignments of the live variables.
 #[test]
@@ -128,7 +132,9 @@ fn forced_table_chains_match_the_table_free_run() {
             plain = step(&eng, &plain, &c, op, &summable);
             {
                 let _force = super::force_tables();
-                let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+                let merge = seed % 2 == 1;
+                let _merge = merge.then(crate::reduce::force_function_merge);
+                let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))).with_function_merge(merge));
                 tabled = step(&eng, &tabled, &c, op, &summable);
                 eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
                 if rng.coin() {

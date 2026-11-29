@@ -64,6 +64,11 @@ pub enum OperationError {
     /// and the reduced diagram has a summed-out level but is weighted or not
     /// on a counted home.
     TablesUnsupported,
+    /// The function merge is on
+    /// ([`LimitConfig::with_function_merge`](crate::limits::LimitConfig::with_function_merge))
+    /// and a full reduction met a diagram with a summed-out level that is
+    /// weighted or not on a counted home.
+    FunctionMergeUnsupported,
     /// The sum ([`add`](crate::add)) of two diagrams with no summed-out level
     /// that share a model: the sum counts that model twice, and only a
     /// summed-out level holds a count above one.
@@ -179,6 +184,7 @@ impl std::fmt::Display for OperationError {
             OperationError::MarginalLevel(level) => write!(f, "operation requires structural data at marginal level {}", level.idx()),
             OperationError::TableLevel(level) => write!(f, "operation reads nodes at table level {}; expand the tables first", level.idx()),
             OperationError::TablesUnsupported => write!(f, "table levels need an unweighted diagram on a counted home"),
+            OperationError::FunctionMergeUnsupported => f.write_str("the function merge (LimitConfig::with_function_merge) needs an unweighted diagram on a counted home"),
             OperationError::SharedModel => f.write_str("the operands share a model, whose count of two needs a summed-out level to hold it"),
             OperationError::OverBudget => f.write_str("memory allocation refused by the byte budget or the allocator"),
             OperationError::IndexOverflow => f.write_str("an intermediate structure outgrew the 32-bit index that addresses it"),

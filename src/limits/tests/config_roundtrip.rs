@@ -32,7 +32,9 @@ fn distinctive() -> (LimitConfig, Arc<AtomicU32>) {
         .with_conjunction_progress(true)
         .with_sparse_route(SparseRoute { sparsity: 3, min_grid: 5 })
         .with_table_regions(Some(crate::limits::TableRegions::new(5, 7)))
-        .with_table_clock(Some(|| 11));
+        .with_table_clock(Some(|| 11))
+        .with_function_merge(true)
+        .with_merge_clock(Some(|| 11));
     (config, calls)
 }
 
@@ -53,6 +55,8 @@ fn every_setting_survives_install_and_reads_back_through_armed() {
         sparse_route: _,
         table_regions: _,
         table_clock: _,
+        function_merge: _,
+        merge_clock: _,
     } = &config;
 
     let lim = Limits::new();
@@ -66,6 +70,8 @@ fn every_setting_survives_install_and_reads_back_through_armed() {
     assert_eq!(back.sparse_route(), config.sparse_route());
     assert_eq!(back.table_regions(), config.table_regions());
     assert_eq!(back.table_clock().map(|clock| clock()), Some(11));
+    assert_eq!(back.function_merge(), config.function_merge());
+    assert_eq!(back.merge_clock().map(|clock| clock()), Some(11));
 
     // The callback and the hooks are closures, so they are compared by effect.
     back.stop_callback()
