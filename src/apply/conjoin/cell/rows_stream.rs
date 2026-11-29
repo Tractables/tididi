@@ -1477,8 +1477,9 @@ impl<'b> ValueSide<'b> {
     /// each lane's least and greatest nonzero floats, read where `sum` is
     /// checked, and whether a cell of its row is dead.
     #[inline(always)]
-    fn read_lanes<const RIGHT: bool, C: ChildLookup, S: RowSum>(
+    fn read_lanes<const RIGHT: bool, C: ChildLookup, S: RowSum, I: Isa>(
         &mut self,
+        isa: I,
         side: &C,
         node_idx: &[u32],
         at: &[u32],
@@ -1490,7 +1491,7 @@ impl<'b> ValueSide<'b> {
         for (k, &a) in at.iter().enumerate() {
             if k == 0 || lay {
                 self.unpin();
-                s = self.read::<RIGHT, _, _>(side, node_idx, a, sum);
+                s = self.read::<RIGHT, _, _, _>(isa, side, node_idx, a, sum);
                 let r = self.row(s);
                 found[k] = (r.lo, r.hi, r.any_dead);
                 if lay {
@@ -1542,8 +1543,9 @@ impl<'b> ValueSide<'b> {
     /// ([`rows_exact`]). A row read into a last slot holds it until
     /// [`unpin`](Self::unpin); at most `spares` rows are read between.
     #[inline(always)]
-    fn read<const RIGHT: bool, C: ChildLookup, S: RowSum>(
+    fn read<const RIGHT: bool, C: ChildLookup, S: RowSum, I: Isa>(
         &mut self,
+        isa: I,
         side: &C,
         node_idx: &[u32],
         at: u32,
@@ -1593,7 +1595,7 @@ impl<'b> ValueSide<'b> {
         note_row_read(run.is_some());
         let cells = if run.is_none() { side.cells(node_idx, row, n) } else { None };
         let factors = sum.factors::<RIGHT>();
-        if let Some(read) = cells.and_then(|c| read_cells(c, factors, &mut vals[..n], &mut dead[..n])) {
+        if let Some(read) = cells.and_then(|c| isa.read_cells(c, factors, &mut vals[..n], &mut dead[..n])) {
             any = read;
             if stats {
                 for &f in &vals[..n] {
@@ -1653,26 +1655,8 @@ impl<'b> ValueSide<'b> {
     }
 }
 
-/// The factors `f` names for `cells` into `vals`, a dead cell's as -0.0
-/// and marked in `dead`, as [`ValueSide::read`] reads each cell, and 1
-/// where a cell is dead; `None` where the instruction set reads them no
-/// faster than one at a time.
-#[inline(always)]
-fn read_cells(cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if let Some(avx2) = Avx2::detect()
-        && f.vals.len() <= i32::MAX as usize
-    {
-        // Safety: an `Avx2` exists only where the processor has the
-        // features `avx2_read_cells` enables.
-        return Some(unsafe { avx2_read_cells(avx2, cells, f, vals, dead) });
-    }
-    let _ = (cells, f, vals, dead);
-    None
-}
-
 avx2_fn! {
-    /// [`read_cells`] four cells at a time, gathering the floats of the
+    /// [`Isa::read_cells`] four cells at a time, gathering the floats of the
     /// live ones. `f.vals` holds at most `i32::MAX` floats, so a cell at or
     /// past its length, [`NO_PRODUCT`] among them, is dead whether the side
     /// kills or not.
@@ -2747,6 +2731,12 @@ trait Isa: Copy {
     /// This instruction set as the [`PlainSink`] leaves' value.
     fn leaves(self) -> Leaves;
 
+    /// The factors `f` names for `cells` into `vals`, a dead cell's as -0.0
+    /// and marked in `dead`, as [`ValueSide::read`] reads each cell, and 1
+    /// where a cell is dead; `None` where this instruction set reads them
+    /// no faster than one at a time.
+    fn read_cells(self, cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8>;
+
     /// [`add_block`] of `N` f pairs, [`add_values`] of one, compiled for
     /// this instruction set: `track` where a cell of the rows is dead,
     /// `check` where a product of them may not be its float.
@@ -2829,7 +2819,7 @@ impl Isa for Base {
         eng: &Engine,
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
-        block_rows(sum, (i, p1), (next, lay), vr, eng, row)
+        block_rows(self, sum, (i, p1), (next, lay), vr, eng, row)
     }
 
     #[inline(never)]
@@ -2868,6 +2858,11 @@ impl Isa for Base {
     #[inline(always)]
     fn leaves(self) -> Leaves {
         Leaves::Base
+    }
+
+    #[inline(always)]
+    fn read_cells(self, _: &[u32], _: Factors<'_>, _: &mut [f64], _: &mut [u8]) -> Option<u8> {
+        None
     }
 
     #[inline(always)]
@@ -2915,7 +2910,7 @@ impl Isa for Avx2 {
     ) -> Result<usize, OperationError> {
         // Safety: an `Avx2` exists only where the processor has the
         // features `avx2_block_rows` enables.
-        unsafe { avx2_block_rows(sum, (i, p1), (next, lay), vr, eng, row) }
+        unsafe { avx2_block_rows(self, sum, (i, p1), (next, lay), vr, eng, row) }
     }
 
     #[inline(always)]
@@ -2957,6 +2952,13 @@ impl Isa for Avx2 {
     #[inline(always)]
     fn leaves(self) -> Leaves {
         Leaves::Avx2(self)
+    }
+
+    #[inline(always)]
+    fn read_cells(self, cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8> {
+        // Safety: an `Avx2` exists only where the processor has the
+        // features `avx2_read_cells` enables.
+        (f.vals.len() <= i32::MAX as usize).then(|| unsafe { avx2_read_cells(self, cells, f, vals, dead) })
     }
 
     /// Whether a cell is dead is read off its float's sign, so `track` is
@@ -3095,6 +3097,7 @@ avx2_fn! {
     /// [`block_rows`] compiled with [`avx2_fn`]'s features.
     #[inline(never)]
     fn avx2_block_rows<L: ChildLookup, R: ChildLookup, S: RowSum>(
+        isa: Avx2,
         sum: &mut S,
         (i, p1): (usize, ChildPair),
         (next, lay): (&[ChildPair], Lay),
@@ -3102,7 +3105,7 @@ avx2_fn! {
         eng: &Engine,
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
-        block_rows(sum, (i, p1), (next, lay), vr, eng, row)
+        block_rows(isa, sum, (i, p1), (next, lay), vr, eng, row)
     }
 }
 
@@ -3492,8 +3495,8 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
             }
             vr.left.unpin();
             vr.right.unpin();
-            let ls = vr.left.read::<false, _, _>(row.left, row.node_idx, p1.left.0, sum);
-            let rs = vr.right.read::<true, _, _>(row.right, row.node_idx, p1.right.0, sum);
+            let ls = vr.left.read::<false, _, _, _>(isa, row.left, row.node_idx, p1.left.0, sum);
+            let rs = vr.right.read::<true, _, _, _>(isa, row.right, row.node_idx, p1.right.0, sum);
             let (l, r) = (vr.left.row(ls), vr.right.row(rs));
             let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
             return by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
@@ -3639,7 +3642,8 @@ fn value_sum<const TRACK: bool, const CHECK: bool, S: RowSum>(
 /// pairs walked once for the block, row `i`'s cells appended and the
 /// others' sums held until the row loop reaches their rows.
 #[inline(always)]
-fn block_rows<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn block_rows<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
+    isa: I,
     sum: &mut S,
     (i, p1): (usize, ChildPair),
     (next, lay): (&[ChildPair], Lay),
@@ -3667,8 +3671,8 @@ fn block_rows<L: ChildLookup, R: ChildLookup, S: RowSum>(
         Lay::Right => (false, true),
         Lay::Both => (true, true),
     };
-    let (ls, lst) = lside.read_lanes::<false, _, _>(row.left, row.node_idx, &la[..m], lays, sum);
-    let (rs, rst) = rside.read_lanes::<true, _, _>(row.right, row.node_idx, &ra[..m], rays, sum);
+    let (ls, lst) = lside.read_lanes::<false, _, _, _>(isa, row.left, row.node_idx, &la[..m], lays, sum);
+    let (rs, rst) = rside.read_lanes::<true, _, _, _>(isa, row.right, row.node_idx, &ra[..m], rays, sum);
     let track = (0..m).any(|k| lst[k].2 || rst[k].2);
     let check = (0..m).any(|k| !spans_exact::<S>((lst[k].0, lst[k].1), (rst[k].0, rst[k].1)));
     let (sums, flags) = (&mut *ahead.sums, &mut *ahead.flags);
@@ -4050,8 +4054,8 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
         }
         lside.unpin();
         rside.unpin();
-        let ls = lside.read::<false, _, _>(left, node_idx, a, sum);
-        let rs = rside.read::<true, _, _>(right, node_idx, b, sum);
+        let ls = lside.read::<false, _, _, _>(isa, left, node_idx, a, sum);
+        let rs = rside.read::<true, _, _, _>(isa, right, node_idx, b, sum);
         let (l, r) = (lside.row(ls), rside.row(rs));
         let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
         isa.add_pairs::<1, S>((track, check), (sums, flags), ones, ([l], [r]));
@@ -4086,8 +4090,8 @@ fn add_read_block<const N: usize, I: Isa, L: ChildLookup, R: ChildLookup, S: Row
     rside.unpin();
     let (mut ls, mut rs) = ([0usize; N], [0usize; N]);
     for (x, p) in block.iter().enumerate() {
-        ls[x] = lside.read::<false, _, _>(left, node_idx, p.left.0, sum);
-        rs[x] = rside.read::<true, _, _>(right, node_idx, p.right.0, sum);
+        ls[x] = lside.read::<false, _, _, _>(isa, left, node_idx, p.left.0, sum);
+        rs[x] = rside.read::<true, _, _, _>(isa, right, node_idx, p.right.0, sum);
     }
     let (l, r) = (ls.map(|s| lside.row(s)), rs.map(|s| rside.row(s)));
     let track = l.iter().chain(&r).any(|x| x.any_dead);
