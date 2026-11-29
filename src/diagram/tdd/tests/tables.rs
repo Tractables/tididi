@@ -41,7 +41,7 @@ fn forced_tables_match_the_table_free_run() {
             let _force = super::force_tables();
             let merge = seed % 2 == 1;
             let _merge = merge.then(crate::reduce::force_function_merge);
-            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))).with_function_merge(merge));
+            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))).with_function_merge(merge));
             eng.marginalize(&mut tabled, summable).unwrap();
             eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
         }
@@ -134,7 +134,7 @@ fn forced_table_chains_match_the_table_free_run() {
                 let _force = super::force_tables();
                 let merge = seed % 2 == 1;
                 let _merge = merge.then(crate::reduce::force_function_merge);
-                let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))).with_function_merge(merge));
+                let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))).with_function_merge(merge));
                 tabled = step(&eng, &tabled, &c, op, &summable);
                 eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
                 if rng.coin() {
@@ -198,7 +198,7 @@ fn sweep_table_pass(eng: &Engine, f: &Tdd, pass: &dyn Fn(&mut Tdd) -> Result<(),
 /// leaving its slots for the next reduction.
 #[test]
 fn refused_table_work_is_skipped() {
-    let knob = TableRegions::new(8, 10);
+    let knob = TableRegions::new(8);
     let (mut tabulated, mut pruned) = (0, 0);
     for seed in 0..80 {
         let eng = Engine::new();
@@ -234,7 +234,7 @@ fn clause_table(eng: &Engine, n: u32) -> (Home, Tdd, Tdd) {
     let mut t = f;
     {
         let _force = super::force_tables();
-        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
         eng.marginalize(&mut t, |v| v.0 >= 4).unwrap();
         eng.reduce(&mut t, crate::reduce::ReductionPlan::default()).unwrap();
     }
@@ -248,7 +248,7 @@ fn clause_table(eng: &Engine, n: u32) -> (Home, Tdd, Tdd) {
 fn and_model_count_reads_tables() {
     let eng = Engine::new();
     let (home, plain, t) = clause_table(&eng, 34);
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     for (lit, sum) in [(3, 0), (1, 0), (-3, 2), (2, 2), (1, 1)] {
         let c = eng.clause(&home, [lit]).unwrap();
         let s = |v: VarId| v.0 == sum;
@@ -268,13 +268,42 @@ fn and_model_count_reads_tables() {
 fn and_clause_keeps_unread_tables() {
     let eng = Engine::new();
     let (_, plain, t) = clause_table(&eng, 34);
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     for (lits, kept) in [(vec![1], true), (vec![-1], true), (vec![-2, 3], false), (vec![1, -3], false)] {
         let want = eng.and_clause(plain.clone(), &lits).unwrap().model_count().unwrap();
         let got = eng.and_clause(t.clone(), &lits).unwrap();
         assert_eq!(got.model_count().unwrap(), want, "{lits:?}");
         if kept {
             assert!(got.has_tables(), "{lits:?}: the table is expanded");
+        }
+    }
+}
+
+/// `and_clause` on a diagram whose table was expanded and not made
+/// again, holding sums as coefficients: the counts of the table-free
+/// diagram where the words are under 2^31, and `WideCoefficient`, not a
+/// memory refusal, where one is not.
+#[test]
+fn and_clause_on_expanded_words_counts_or_names_the_coefficient() {
+    let eng = Engine::new();
+    for n in [22, 38] {
+        let (home, plain, t) = clause_table(&eng, n);
+        let x3 = eng.clause(&home, [3]).unwrap();
+        let mut touched = [eng.and(&t, &x3).unwrap(), eng.expand_tables(t.clone()).unwrap()];
+        for u in &mut touched {
+            eng.reduce(u, crate::reduce::ReductionPlan::default()).unwrap();
+            assert!(!u.has_tables() && u.has_pair_counts(), "{n}: a column and no table");
+        }
+        let [anded, expanded] = touched;
+        let anded_plain = eng.and(&plain, &x3).unwrap();
+        for (u, p) in [(&anded, &anded_plain), (&expanded, &plain)] {
+            for lits in [vec![-1, 2], vec![1], vec![-3]] {
+                let want = eng.and_clause(p.clone(), &lits).unwrap().model_count().unwrap();
+                match eng.and_clause(u.clone(), &lits) {
+                    Ok(got) => assert_eq!(got.model_count().unwrap(), want, "{n}: {lits:?}"),
+                    Err(e) => assert!(n > 31 && e == crate::OperationError::WideCoefficient, "{n}: {lits:?}: {e:?}"),
+                }
+            }
         }
     }
 }
@@ -301,7 +330,7 @@ fn restrict_to_care_reads_tables() {
     use crate::apply::RestrictionOutcome;
     let eng = Engine::new();
     let (home, plain, t) = clause_table(&eng, 12);
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     for lits in [[1, 2], [-1, -3], [3, 3]] {
         let care = eng.clause(&home, lits).unwrap();
         let want = eng.and(&plain, &care).unwrap().model_count().unwrap();
@@ -322,7 +351,7 @@ fn refused_expansion_or_fold_keeps_the_diagram() {
     let eng = Engine::new();
     let (_, _, t) = clause_table(&eng, 12);
     let want = t.model_count().unwrap();
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     let mut refused = 0;
     for sum in [&|v: VarId| v.0 == 2, &|v: VarId| v.0 == 3, &|v: VarId| v.0 == 2 || v.0 == 3] as [&dyn Fn(VarId) -> bool; 3] {
         for n in 0u32.. {
@@ -370,7 +399,7 @@ fn an_expanded_operand_is_placed() {
     };
     let (f, g) = (summed_side(&[1, 2, 4], 4), summed_side(&[-1, -2, 5], 5));
     let plain = eng.and(&f, &g).unwrap();
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     let mut t = eng.and(&f, &g).unwrap();
     {
         let _force = super::force_tables();
@@ -410,7 +439,7 @@ fn a_looser_gain_keeps_the_tables() {
             continue;
         }
         let a = super::live_counts(&s);
-        let four = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 4), &a, &[]);
+        let four = super::choose_roots(&s, TableRegions::new(8).with_cut(4, 4), &a, &[]);
         let one = super::choose_roots(&s, TableRegions::DEFAULT, &a, &[]);
         let covered = |t: crate::vtree::VtreeIdx| one.iter().any(|&u| u == t || super::is_under(&s.vtree, t, u));
         assert!(four.iter().all(|&t| covered(t)), "seed {seed}");
@@ -448,24 +477,70 @@ fn keyed_roots_stay_pairs() {
 }
 
 /// The counters: slots after interning at most the nodes before it; an
-/// operand expansion counted once by the route's conditions; a
-/// conjunction with a table operand counted.
+/// operand expansion counted once; a conjunction with a table operand
+/// counted.
 #[test]
 fn table_counters_add_up() {
     let eng = Engine::new();
     let (home, _, t) = clause_table(&eng, 12);
     let s0 = eng.limits().table_stats();
     assert!(s0.root_slots > 0 && s0.root_slots <= s0.root_nodes);
-    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
     let lit = eng.clause(&home, [2]).unwrap();
     eng.and(&t, &lit).unwrap();
     let s = eng.limits().table_stats();
-    let routed = |s: &crate::limits::TableStats| s.route_held_words + s.route_region_words + s.route_wide_words + s.route_out_words;
     assert_eq!(s.expanded_for_operand - s0.expanded_for_operand, 1);
-    assert_eq!(routed(&s) - routed(&s0), s.expanded_words - s0.expanded_words);
-    assert_eq!(s.route_held - s0.route_held, 1, "a literal over two live leaves");
     assert_eq!(s.table_conjunctions - s0.table_conjunctions, 1);
     assert!(s.reexpanded_pairs <= s.tabulated_pairs);
+}
+
+/// A table root, the vtree root's child joining balanced subtrees over
+/// two live and 68 summed variables, whose entries pass 2^64, tabled
+/// (its words take the wide lane) or keyed by the function merge: the
+/// count and the count at every assignment of the four live variables
+/// are the table-free run's.
+#[test]
+fn a_root_past_two_to_the_64_counts_as_the_plain_sum() {
+    let n = 72u32;
+    let over = |r: std::ops::RangeInclusive<u32>| Vtree::balanced_over(&r.map(VarId).collect::<Vec<_>>()).unwrap();
+    let inner = Vtree::join(&over(3..=4), &over(5..=n)).unwrap();
+    let home = Home::counted(Vtree::join(&over(1..=2), &inner).unwrap()).unwrap();
+    let eng = Engine::new();
+    let mut f = eng.clause(&home, (1..=n as i32).collect::<Vec<_>>()).unwrap();
+    for c in [vec![1, 2], vec![-1, 3, 9], vec![2, -3, 4], vec![-2, -4, 40], vec![-5, 6], vec![7, -8, 4], vec![-60, 61, -3]] {
+        f = eng.and(&f, eng.clause(&home, c).unwrap()).unwrap();
+    }
+    let tail = |v: VarId| v.0 > 4;
+    let mut plain = f.clone();
+    eng.marginalize(&mut plain, tail).unwrap();
+    for merge in [false, true] {
+        let mut tabled = f.clone();
+        let keyed = eng.limits().function_merge_stats().roots;
+        {
+            let _force = super::force_tables();
+            let _merge = merge.then(crate::reduce::force_function_merge);
+            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))).with_function_merge(merge));
+            eng.marginalize(&mut tabled, tail).unwrap();
+            eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
+        }
+        super::check_tables(&tabled).unwrap();
+        if merge {
+            assert!(eng.limits().function_merge_stats().roots > keyed, "the merge keyed the root");
+        } else {
+            let wide = tabled.table_roots().iter().any(|&t| tabled.levels[t.idx()].table().is_some_and(|tab| tab.wide.is_some()));
+            assert!(wide, "a table root with wide words");
+        }
+        assert_eq!(tabled.model_count().unwrap(), plain.model_count().unwrap(), "merge {merge}");
+        let expanded = eng.expand_tables(tabled).unwrap();
+        for y in 0..16i32 {
+            let mut cube = Tdd::one(&home);
+            for v in 1..=4i32 {
+                cube = eng.and(&cube, eng.clause(&home, [if y >> (v - 1) & 1 == 1 { v } else { -v }]).unwrap()).unwrap();
+            }
+            let x = eng.and(&expanded, &cube).unwrap().model_count().unwrap();
+            assert_eq!(x, eng.and(&plain, &cube).unwrap().model_count().unwrap(), "merge {merge}, assignment {y}");
+        }
+    }
 }
 
 /// An expanded table whose words reach 2^31 and more, as the narrower
@@ -484,7 +559,7 @@ fn wide_expanded_words_fold_when_summed() {
     let mut tabled = f;
     {
         let _force = super::force_tables();
-        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
         eng.marginalize(&mut tabled, tail).unwrap();
         eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
     }

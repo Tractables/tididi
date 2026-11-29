@@ -719,8 +719,10 @@ fn every_entry_point_on_a_counted_diagram_answers_as_its_expansion() {
 }
 
 /// The model count, and the count at each of four assignments to `t`'s
-/// support: the function `t` stands for, read on assignments.
+/// support: the function `t` stands for, read on assignments. The counter
+/// refuses table levels, so they are expanded first.
 fn answers(t: &Tdd) -> Result<Vec<BigUint>, OperationError> {
+    let t = &Engine::new().expand_tables(t.clone())?;
     let support = sorted(&t.support()?);
     let mut rng = Lcg::new(support.len() as u64);
     let mut out = vec![t.model_count()?];

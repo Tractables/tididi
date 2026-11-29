@@ -330,11 +330,11 @@ impl CountColumn {
     ///
     /// # Errors
     ///
-    /// `Err(OperationError::OverBudget)` for a wide word: that many copies
-    /// is past any arena.
+    /// `Err(OperationError::WideCoefficient)` for a wide word: that many
+    /// copies is past any arena.
     #[inline]
     pub(crate) fn copies(w: PairCount) -> Result<usize, OperationError> {
-        if w < WIDE { Ok(w as usize) } else { Err(OperationError::OverBudget) }
+        if w < WIDE { Ok(w as usize) } else { Err(OperationError::WideCoefficient) }
     }
 
     /// The coefficient of arena slot `slot`.
@@ -1297,9 +1297,9 @@ impl super::TddLevel {
     ///
     /// # Errors
     ///
-    /// `Err(OperationError::OverBudget)` when an allocation is refused or a
-    /// coefficient is at or above [`WIDE`] (2^31 copies); the level is then
-    /// unchanged.
+    /// `Err(OperationError::OverBudget)` when an allocation is refused, and
+    /// `Err(OperationError::WideCoefficient)` for a coefficient at or above
+    /// [`WIDE`] (2^31 copies); the level is then unchanged.
     pub(crate) fn expand_pair_counts(&mut self, lim: &Limits) -> Result<(), OperationError> {
         if self.pairs.counts().is_none() {
             return Ok(());
@@ -1313,8 +1313,9 @@ impl super::TddLevel {
     ///
     /// # Errors
     ///
-    /// `Err(OperationError::OverBudget)` when an allocation is refused or a
-    /// coefficient is at or above [`WIDE`] (2^31 copies).
+    /// `Err(OperationError::OverBudget)` when an allocation is refused, and
+    /// `Err(OperationError::WideCoefficient)` for a coefficient at or above
+    /// [`WIDE`] (2^31 copies).
     pub(crate) fn expanded(&self, lim: &Limits) -> Result<Self, OperationError> {
         #[cfg(test)]
         crate::reduce::tests::count_column::note_expanded();
@@ -1382,7 +1383,9 @@ impl crate::diagram::Tdd {
 
     /// The count levels, bottom up: the structural levels with a summed-out
     /// level under them and no summed-out child, where pair fusion keyed by
-    /// the structural side does not reach.
+    /// the structural side does not reach. A table level holds no pairs and
+    /// is never one, so absorption and the collection of repeated pairs
+    /// leave tables alone.
     pub(crate) fn count_levels(&self, lim: &Limits) -> Result<Vec<crate::vtree::VtreeIdx>, OperationError> {
         let n = self.vtree.num_nodes().min(self.levels.len());
         let mut below = Vec::new();
@@ -1393,7 +1396,7 @@ impl crate::diagram::Tdd {
             let marginal = |c: crate::vtree::VtreeIdx| self.levels[c.idx()].is_marginal();
             below[t.idx()] = marginal(t) || marginal(l) || marginal(r) || below[l.idx()] || below[r.idx()];
             let level = &self.levels[t.idx()];
-            if marginal(t) || marginal(l) || marginal(r) || level.any_value_ref_side() || !(below[l.idx()] || below[r.idx()]) {
+            if marginal(t) || marginal(l) || marginal(r) || level.is_table() || level.any_value_ref_side() || !(below[l.idx()] || below[r.idx()]) {
                 continue;
             }
             lim.try_push(&mut out, t)?;

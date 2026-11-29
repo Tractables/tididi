@@ -15,7 +15,7 @@ use std::hash::Hasher;
 
 use rustc_hash::FxHasher;
 
-use crate::diagram::{leaf_count, ChildDecoder, EncodedChildRef, LeafLabel, Tdd, ValueRef};
+use crate::diagram::{ChildDecoder, EncodedChildRef, LeafLabel, Tdd};
 use crate::execution::Engine;
 use crate::limits::{Limits, OperationError};
 use crate::value::CountRead;
@@ -163,19 +163,7 @@ fn choose_roots(tdd: &Tdd, a: &[u32]) -> Vec<VtreeIdx> {
 
 /// A count read off a value side, or `None` past `u128`.
 fn summed_count(tdd: &Tdd, c: VtreeIdx, side: EncodedChildRef) -> Option<u128> {
-    if side.is_reserved() {
-        return Some(0);
-    }
-    let level = &tdd.levels[c.idx()];
-    let col = level.count_column()?;
-    match ChildDecoder::marginal().value(side) {
-        ValueRef::Inline(v) => Some(u128::from(v)),
-        ValueRef::Slot(s) if tdd.vtree.node(c).is_var_leaf() => Some(leaf_count(LeafLabel::from_idx(s as usize))),
-        ValueRef::Slot(s) => match col.get(s as usize) {
-            CountRead::Fast(x) => Some(x),
-            CountRead::Big(_) => None,
-        },
-    }
+    crate::diagram::tdd::tables::Scalars::of(tdd, c).count(side)
 }
 
 /// The vectors of a root's nodes, slot-major, or why there are none.
@@ -637,26 +625,43 @@ pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<Vec<VtreeId
     let a = live_counts(tdd);
     let roots = choose_roots(tdd, &a);
     let mut merged: Vec<VtreeIdx> = Vec::new();
+    let mut failed = None;
     for &t in &roots {
         let order = subtree_levels(tdd, t);
         let pairs: u64 = order.iter().map(|u| tdd.levels[u.idx()].live_pairs() as u64).sum();
         let width = 1usize << a[t.idx()];
-        let (rep, count) = match key_at(tdd, lim, t, &order, &a)? {
-            Keyed::Narrow(v) => classes(lim, &v, width)?,
-            Keyed::Wide(v) => classes(lim, &v, width)?,
-            Keyed::Overflow => {
-                lim.record_function_merge(|s| {
-                    s.overflow_roots += 1;
-                    s.overflow_pairs += pairs;
-                });
+        let keyed_classes = key_at(tdd, lim, t, &order, &a).and_then(|k| {
+            Ok(match k {
+                Keyed::Narrow(v) => Some(classes(lim, &v, width)?),
+                Keyed::Wide(v) => Some(classes(lim, &v, width)?),
+                Keyed::Overflow => {
+                    lim.record_function_merge(|s| {
+                        s.overflow_roots += 1;
+                        s.overflow_pairs += pairs;
+                    });
+                    None
+                }
+                Keyed::Zero => {
+                    lim.record_function_merge(|s| {
+                        s.zero_roots += 1;
+                        s.zero_pairs += pairs;
+                    });
+                    None
+                }
+            })
+        });
+        // The merge is optional work: a refused reservation skips the root,
+        // and any other error still prunes what earlier roots merged.
+        let (rep, count) = match keyed_classes {
+            Ok(Some(rc)) => rc,
+            Ok(None) => continue,
+            Err(OperationError::OverBudget) => {
+                lim.record_function_merge(|s| s.refused_roots += 1);
                 continue;
             }
-            Keyed::Zero => {
-                lim.record_function_merge(|s| {
-                    s.zero_roots += 1;
-                    s.zero_pairs += pairs;
-                });
-                continue;
+            Err(e) => {
+                failed = Some(e);
+                break;
             }
         };
         keyed.push(t);
@@ -668,15 +673,32 @@ pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<Vec<VtreeId
             s.classes += count;
         });
         if count < n {
-            tdd.levels.forget_pair_total();
-            tdd.merge_level_nodes(lim, t, &rep)?;
-            merged.push(t);
+            match tdd.merge_level_nodes(lim, t, &rep) {
+                Ok(_) => {
+                    tdd.levels.forget_pair_total();
+                    merged.push(t);
+                }
+                Err(OperationError::OverBudget) => lim.record_function_merge(|s| s.refused_roots += 1),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
     }
+    if !merged.is_empty()
+        && let Err(e) = super::prune::prune_under(eng, tdd, &merged)
+    {
+        // The merged-away nodes stay as nodes no parent names.
+        tdd.dirty.set_loose(None);
+        return Err(e);
+    }
+    #[cfg(test)]
     if !merged.is_empty() {
-        super::prune::prune_under(eng, tdd, &merged)?;
-        #[cfg(test)]
         check::distinct_at(tdd, &merged);
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     let end = lim.merge_clock();
     lim.record_function_merge(|s| {

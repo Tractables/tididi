@@ -271,19 +271,17 @@ fn read_counts<'a, 'b>(
 }
 
 /// `f` and `g` with the tables each reads of the other expanded
-/// ([`crate::diagram::tdd::tables::expanded_against`]), for a conjunction
-/// summing what `summable` names.
+/// ([`crate::diagram::tdd::tables::expanded_against`]).
 fn tables_against<'f, 'g>(
     eng: &Engine,
     f: Cow<'f, Tdd>,
     g: Cow<'g, Tdd>,
-    summable: Option<&dyn Fn(VarId) -> bool>,
 ) -> Result<(Cow<'f, Tdd>, Cow<'g, Tdd>), OperationError> {
     if !f.has_tables() && !g.has_tables() {
         return Ok((f, g));
     }
-    let f = crate::diagram::tdd::tables::expanded_against(eng, f, &g, summable)?;
-    let g = crate::diagram::tdd::tables::expanded_against(eng, g, &f, summable)?;
+    let f = crate::diagram::tdd::tables::expanded_against(eng, f, &g)?;
+    let g = crate::diagram::tdd::tables::expanded_against(eng, g, &f)?;
     Ok((f, g))
 }
 
@@ -708,6 +706,7 @@ fn place_onto<'a>(
             Err(error) => Err((error, tdd)),
         };
     }
+    let tdd = crate::diagram::tdd::tables::expanded_for_placement(eng, tdd, into)?;
     if viewing && !tdd.is_zero() && tdd.require_structure().is_ok() {
         let plan = match Plan::build(eng, tdd.vtree(), into, |v| v, true, Free::Leave) {
             Ok(plan) => plan,
@@ -891,7 +890,7 @@ impl crate::Engine {
             return conjoin_either(self, f, g);
         }
         table_clocked(self, || {
-            let (f, g) = tables_against(self, f, g, None)?;
+            let (f, g) = tables_against(self, f, g)?;
             conjoin_either(self, f, g)
         })
     }
@@ -1005,7 +1004,7 @@ impl crate::Engine {
             return marginalizing_where(self, f, g, &summable);
         }
         table_clocked(self, || {
-            let (f, g) = tables_against(self, f, g, Some(&summable))?;
+            let (f, g) = tables_against(self, f, g)?;
             marginalizing_where(self, f, g, &summable)
         })
     }
@@ -1059,7 +1058,7 @@ impl crate::Engine {
         if f.has_tables() || g.has_tables() {
             // The counting sweep reads no table level.
             return table_clocked(self, || {
-                let (f, g) = tables_against(self, Cow::Owned(f), Cow::Owned(g), Some(&summable))?;
+                let (f, g) = tables_against(self, Cow::Owned(f), Cow::Owned(g))?;
                 self.model_count(&marginalizing_where(self, f, g, &summable)?)
             });
         }

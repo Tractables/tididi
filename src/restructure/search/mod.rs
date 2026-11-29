@@ -111,6 +111,11 @@ impl<'a> SearchTree<'a> {
         if let Some(region) = tdd.vtree.regions().next() {
             return Err(crate::OperationError::MarginalLevel(region));
         }
+        if tdd.has_tables()
+            && let Some(&t) = tdd.table_roots().first()
+        {
+            return Err(crate::OperationError::TableLevel(t));
+        }
         let original = (Arc::strong_count(&tdd.vtree) > 1 || Arc::weak_count(&tdd.vtree) > 0)
             .then(|| Arc::clone(&tdd.vtree));
         let was_home = tdd.vtree.is_home();

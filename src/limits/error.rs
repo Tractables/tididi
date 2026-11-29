@@ -69,6 +69,10 @@ pub enum OperationError {
     /// and a full reduction met a diagram with a summed-out level that is
     /// weighted or not on a counted home.
     FunctionMergeUnsupported,
+    /// An operation that reads no coefficients met one at or above 2^31 on
+    /// a counted diagram ([`Home::counted`](crate::vtree::Home::counted)),
+    /// which it would have to write as that many copies of its pair.
+    WideCoefficient,
     /// The sum ([`add`](crate::add)) of two diagrams with no summed-out level
     /// that share a model: the sum counts that model twice, and only a
     /// summed-out level holds a count above one.
@@ -185,6 +189,7 @@ impl std::fmt::Display for OperationError {
             OperationError::TableLevel(level) => write!(f, "operation reads nodes at table level {}; expand the tables first", level.idx()),
             OperationError::TablesUnsupported => write!(f, "table levels need an unweighted diagram on a counted home"),
             OperationError::FunctionMergeUnsupported => f.write_str("the function merge (LimitConfig::with_function_merge) needs an unweighted diagram on a counted home"),
+            OperationError::WideCoefficient => f.write_str("a coefficient of 2^31 or more meets an operation that writes coefficients as copies of their pairs"),
             OperationError::SharedModel => f.write_str("the operands share a model, whose count of two needs a summed-out level to hold it"),
             OperationError::OverBudget => f.write_str("memory allocation refused by the byte budget or the allocator"),
             OperationError::IndexOverflow => f.write_str("an intermediate structure outgrew the 32-bit index that addresses it"),

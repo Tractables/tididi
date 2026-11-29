@@ -195,6 +195,17 @@ What changes:
   nodes of a small subtree's root whose vectors of counts over the
   subtree's live variables are equal, which item 9 alone does not merge
   when their pairs differ.
+- With either setting on, a reduced diagram is not a unique form of its
+  function. The merge keeps the pairs of the lowest-index node of each
+  class, merges only at the roots its size rule picks and only once per
+  reduction, and leaves alone a root whose counts pass 2^128 or that has a
+  node of count zero; contraction and absorption run after it, so a second
+  reduction can merge more. Which subtrees become tables depends on the
+  pairs before tabulation, and an expanded table comes back as one pair per
+  nonzero count, not as the pairs it was made from. What holds at a table
+  root is that its slots are pairwise distinct, none all zero, each named
+  by the parent. Structurally equal diagrams still denote the same
+  function; diagrams of the same function need not be structurally equal.
 
 | # | Statement | Kept by | Decided by |
 |---|---|---|---|

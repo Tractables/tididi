@@ -603,7 +603,7 @@ fn wide_products(wide: &mut ([usize; 9], [usize; 6], usize, usize, usize)) {
                 }
                 let mut p = match eng.and(&h, &j) {
                     Ok(p) => p,
-                    Err(OperationError::OverBudget) if k >= 1 << 31 && conjunction_expands(&h, &j) => return (None, None),
+                    Err(OperationError::WideCoefficient) if k >= 1 << 31 && conjunction_expands(&h, &j) => return (None, None),
                     Err(e) => panic!("round {round} {name}, factor {k}: {e:?}"),
                 };
                 let count = p.model_count().unwrap();
@@ -951,7 +951,7 @@ fn scaled_summing_conjunctions(done: &mut (usize, usize, usize)) {
                 };
                 match got {
                     Ok(got) => assert_eq!(got, &one * BigUint::from(k).pow(power), "{}", ctx(k)),
-                    Err(OperationError::OverBudget) => done.1 += 1,
+                    Err(OperationError::WideCoefficient) => done.1 += 1,
                     Err(e) => panic!("{}: {e:?}", ctx(k)),
                 }
             }
@@ -1098,7 +1098,7 @@ fn leaf_levels_collect_pairs_built_with_coefficients() {
             };
             match got {
                 Ok(got) => assert_eq!(got.model_count().unwrap(), &counts[0] * BigUint::from(k).pow(power), "{}", ctx(k)),
-                Err(crate::limits::OperationError::OverBudget) if expands => {}
+                Err(crate::limits::OperationError::WideCoefficient) if expands => {}
                 Err(e) => panic!("{}: {e:?}", ctx(k)),
             }
         }
@@ -1180,7 +1180,7 @@ fn fold_summed_products(mode: u64, runs: &mut (usize, usize)) {
                 let (mut h, mut j) = (f.clone(), g.clone());
                 let o = if f.level(at).pair_counts_column().is_some() { &mut h } else { &mut j };
                 scale_pair_counts_at(o, eng.limits(), k, |t| t == at).unwrap();
-                let refused = |e: &OperationError| k >= 1 << 31 && *e == OperationError::OverBudget;
+                let refused = |e: &OperationError| k >= 1 << 31 && *e == OperationError::WideCoefficient;
                 let a = match eng.and_model_count(h.clone(), j.clone(), summing(&vtree, &targets)) {
                     Ok(a) => a,
                     Err(e) if refused(&e) => return None,

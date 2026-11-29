@@ -119,12 +119,14 @@ impl Default for SparseRoute {
 
 /// Table levels: a reduction stores a count subtree with at most `cap`
 /// live variables as one vector of counts per node, where that is smaller
-/// than its pairs; a conjunction keeps a table while its live variables
-/// stay at most `keep`. Only on unweighted diagrams on a counted home
-/// ([`Home::counted`](crate::vtree::Home::counted)); a reduction of any
-/// other diagram with a summed-out level refuses it
+/// than its pairs; a conjunction keeps a table exactly when the other
+/// operand has no variable under its root, and expands it otherwise. Only
+/// on unweighted diagrams on a counted home
+/// ([`Home::counted`](crate::vtree::Home::counted)); a reduction of any other
+/// diagram with a summed-out level refuses it
 /// ([`OperationError::TablesUnsupported`]). Changes the work and the
-/// representation, never a count.
+/// representation, never a count; the reduced form is then not unique, and
+/// the slots of a table root are pairwise distinct and none all zero.
 ///
 /// An engine starts without table levels. [`TableRegions::DEFAULT`] is the
 /// configuration measured fastest on unweighted model counting, together
@@ -134,8 +136,6 @@ impl Default for SparseRoute {
 pub struct TableRegions {
     /// The most live variables a subtree may have to become a table.
     pub cap: u32,
-    /// The most live variables a table keeps through a conjunction.
-    pub keep: u32,
     /// A subtree becomes a table only where the widest vectors a
     /// tabulation of it holds are at most `scratch` times the pairs and
     /// words it replaces.
@@ -146,24 +146,22 @@ pub struct TableRegions {
 }
 
 impl TableRegions {
-    /// Tables of at most 8 live variables, kept up to 10, with `scratch` 4
-    /// and `gain` 1.
-    pub const DEFAULT: TableRegions = TableRegions::new(8, 10);
+    /// Tables of at most 8 live variables, with `scratch` 4 and `gain` 1.
+    pub const DEFAULT: TableRegions = TableRegions::new(8);
 
-    /// Tables of at most `cap` live variables, kept up to `keep`, with
-    /// `scratch` 4 and `gain` 1.
+    /// Tables of at most `cap` live variables, with `scratch` 4 and `gain` 1.
     ///
     /// # Panics
     ///
-    /// Panics if `cap` is 0 or above 16, or `keep` is below `cap` or above 16.
+    /// Panics if `cap` is 0 or above 16.
     #[must_use]
-    pub const fn new(cap: u32, keep: u32) -> TableRegions {
-        assert!(cap >= 1 && cap <= 16 && keep >= cap && keep <= 16, "table caps out of range");
+    pub const fn new(cap: u32) -> TableRegions {
+        assert!(cap >= 1 && cap <= 16, "table cap out of range");
         // Measured on a model-counting benchmark with the function merge on:
         // scratch 1 missed subtrees whose lower levels hold about as many
         // words as the subtree has pairs, and gain 1 beat gain 4 once the
         // merge keeps the small subtrees as pairs.
-        TableRegions { cap, keep, scratch: 4, gain: 1 }
+        TableRegions { cap, scratch: 4, gain: 1 }
     }
 
     /// These table regions with the cut's factors `scratch` and `gain`.
@@ -213,21 +211,6 @@ pub struct TableStats {
     /// Of `tabulated_pairs`, pairs at or under a table root that the last
     /// operation expanding a table expanded.
     pub reexpanded_pairs: u64,
-    /// Of `expanded_for_operand`, tables where the table route's conditions
-    /// held: the other operand has no region and no table under the node
-    /// over its variables in the table, the table's and its variables number
-    /// at most 16, and those the conjunction does not sum at most `keep`.
-    pub route_held: u64,
-    /// Words of the tables counted in `route_held`.
-    pub route_held_words: u64,
-    /// Words of the tables where the route's conditions failed on a region
-    /// or a table of the other operand.
-    pub route_region_words: u64,
-    /// Words of the tables where they failed on more than 16 variables.
-    pub route_wide_words: u64,
-    /// Words of the tables where they failed on more than `keep` variables
-    /// left unsummed.
-    pub route_out_words: u64,
     /// Conjunctions with a table operand.
     pub table_conjunctions: u64,
     /// Ticks of the table clock ([`LimitConfig::with_table_clock`]) spent
@@ -265,11 +248,6 @@ impl TableStats {
         root_nodes: 0,
         root_slots: 0,
         reexpanded_pairs: 0,
-        route_held: 0,
-        route_held_words: 0,
-        route_region_words: 0,
-        route_wide_words: 0,
-        route_out_words: 0,
         table_conjunctions: 0,
         tabulation_ticks: 0,
         expansion_ticks: 0,
@@ -300,6 +278,9 @@ pub struct FunctionMergeStats {
     pub zero_roots: u64,
     /// Pairs at and under those roots.
     pub zero_pairs: u64,
+    /// Roots left alone because a reservation for their keys or their
+    /// merge was refused.
+    pub refused_roots: u64,
     /// Ticks of the merge clock ([`LimitConfig::with_merge_clock`]) spent in
     /// the pass, its prune included.
     pub ticks: u64,
@@ -506,7 +487,9 @@ impl LimitConfig {
     /// subtrees with at most 8 live variables and at most 2^20 pairs, each
     /// node's vector of counts over those variables, and merges the nodes
     /// of the subtree's root whose vectors are equal. Changes the work and
-    /// the representation, never a count. Only on unweighted diagrams on a
+    /// the representation, never a count; the reduced form is then not
+    /// unique (the invariants reference, on diagrams with a summed-out
+    /// level). Only on unweighted diagrams on a
     /// counted home ([`Home::counted`](crate::vtree::Home::counted)); a full
     /// reduction of any other diagram with a summed-out level refuses it
     /// ([`OperationError::FunctionMergeUnsupported`]).
@@ -739,6 +722,7 @@ impl Limits {
                 overflow_pairs: 0,
                 zero_roots: 0,
                 zero_pairs: 0,
+                refused_roots: 0,
                 ticks: 0,
             }),
             memory_hooks: RefCell::new(MemoryHooks::NONE),

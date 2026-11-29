@@ -14,7 +14,7 @@ use crate::diagram::{ChildDecoder, ChildPair, EncodedChildRef, LeafLabel, NodeId
 use crate::execution::Engine;
 use crate::limits::{Limits, OperationError, TableRegions};
 use crate::value::{Count, CountRead, CountRef};
-use crate::vtree::{VarId, Vtree, VtreeIdx, VtreeNode};
+use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 
 /// What one level contributes to a vector at its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,21 +171,21 @@ fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32], keyed: &[VtreeIdx]) ->
 }
 
 /// A summed child level as its parent's pairs read it: each side a count.
-struct Scalars<'a> {
+pub(crate) struct Scalars<'a> {
     col: Option<CountRef<'a>>,
     /// A summed variable leaf without stored counts: a slot is a leaf label.
     labels: bool,
 }
 
 impl<'a> Scalars<'a> {
-    fn of(tdd: &'a Tdd, c: VtreeIdx) -> Self {
+    pub(crate) fn of(tdd: &'a Tdd, c: VtreeIdx) -> Self {
         let col = tdd.levels[c.idx()].count_column();
         Scalars { col, labels: tdd.vtree.node(c).is_var_leaf() && col.is_some_and(|col| col.len() == 0) }
     }
 
     /// The count `side` names, or `None` past `u128`.
     #[inline(always)]
-    fn count(&self, side: EncodedChildRef) -> Option<u128> {
+    pub(crate) fn count(&self, side: EncodedChildRef) -> Option<u128> {
         if side.is_reserved() {
             return Some(0);
         }
@@ -1173,13 +1173,11 @@ pub(crate) fn touched_roots(f: &Tdd, g: &Tdd) -> Vec<VtreeIdx> {
 }
 
 /// `f` with the tables a conjunction with `g` reads expanded, cloned only
-/// where it has one, and the tables it leaves counted as carried. The
-/// conjunction sums the variables `summable` names, none where `None`.
+/// where it has one, and the tables it leaves counted as carried.
 pub(crate) fn expanded_against<'a>(
     eng: &Engine,
     f: std::borrow::Cow<'a, Tdd>,
     g: &Tdd,
-    summable: Option<&dyn Fn(VarId) -> bool>,
 ) -> Result<std::borrow::Cow<'a, Tdd>, OperationError> {
     let lim = eng.limits();
     if !f.has_tables() {
@@ -1192,88 +1190,68 @@ pub(crate) fn expanded_against<'a>(
         return Ok(f);
     }
     lim.note_tables(|s| s.expanded_for_operand += roots.len() as u64);
-    let keep = lim.table_regions().map_or(16, |k| k.keep);
-    for &t in &roots {
-        let words = f.levels[t.idx()].table().map_or(0, |tab| tab.words.len() as u64);
-        let test = route_test(&f, g, t, summable, keep);
-        lim.note_tables(|s| match test {
-            RouteTest::Held => {
-                s.route_held += 1;
-                s.route_held_words += words;
-            }
-            RouteTest::Region => s.route_region_words += words,
-            RouteTest::Wide => s.route_wide_words += words,
-            RouteTest::Out => s.route_out_words += words,
+    expand_and_trim(eng, f, &roots, &g.vtree)
+}
+
+/// `f` with each table root expanded whose image on `into`, a projection of
+/// `f`'s home holding its leaves, holds a leaf `f` lacks, so that a
+/// placement onto `into` moves only tables whose subtree it keeps as is.
+/// Refused, `f` comes back as it was given.
+#[expect(clippy::result_large_err, reason = "the refusal hands back what it was given")]
+pub(crate) fn expanded_for_placement<'a>(
+    eng: &Engine,
+    f: std::borrow::Cow<'a, Tdd>,
+    into: &Vtree,
+) -> Result<std::borrow::Cow<'a, Tdd>, (OperationError, std::borrow::Cow<'a, Tdd>)> {
+    if !f.has_tables() {
+        return Ok(f);
+    }
+    let mut roots = f.table_roots();
+    if let Some(home) = f.vtree.link_home() {
+        let starts: Vec<u32> =
+            into.bottomup().filter(|&l| into.node(l).is_leaf()).map(|l| home.rank_range(into.home_node(l)).start).collect();
+        let vtree = &f.vtree;
+        roots.retain(|&t| {
+            let r = home.rank_range(vtree.home_node(t));
+            let own = vtree.bottomup().filter(|&u| vtree.node(u).is_leaf() && is_under(vtree, u, t)).count();
+            starts.iter().filter(|&&s| r.contains(&s)).count() > own
         });
     }
+    if roots.is_empty() {
+        return Ok(f);
+    }
+    eng.limits().note_tables(|s| s.expanded_for_operand += roots.len() as u64);
+    match expand_and_trim(eng, std::borrow::Cow::Borrowed(&*f), &roots, into).map(std::borrow::Cow::into_owned) {
+        Ok(expanded) => Ok(std::borrow::Cow::Owned(expanded)),
+        Err(e) => Err((e, f)),
+    }
+}
+
+/// `f` with `roots` expanded, an own node left with only summed leaves under
+/// it trimmed to a region when `f` is to be placed onto `other`.
+fn expand_and_trim<'a>(
+    eng: &Engine,
+    f: std::borrow::Cow<'a, Tdd>,
+    roots: &[VtreeIdx],
+    other: &Vtree,
+) -> Result<std::borrow::Cow<'a, Tdd>, OperationError> {
+    let lim = eng.limits();
     let mut f = f.into_owned();
-    expand_roots(lim, &mut f, &roots)?;
+    expand_roots(lim, &mut f, roots)?;
     // An own node with only summed leaves under it comes back an internal
-    // summed level, which a placement onto `g`'s projection refuses: it
-    // becomes a region, as a sum-out leaves it.
+    // summed level, which a placement onto `other` refuses: it becomes a
+    // region, as a sum-out leaves it.
     let vtree = std::sync::Arc::clone(&f.vtree);
     let summed_inside = |u: VtreeIdx| {
         !vtree.node(u).is_leaf() && f.levels[u.idx()].is_marginal() && roots.iter().any(|&t| is_under(&vtree, u, t))
     };
-    if !std::sync::Arc::ptr_eq(&vtree, &g.vtree)
+    if !std::ptr::eq(&*vtree, other)
         && let Some(home) = vtree.home()
         && vtree.bottomup().any(summed_inside)
     {
         crate::reduce::trim_summed(eng, &mut f, &home)?;
     }
     Ok(std::borrow::Cow::Owned(f))
-}
-
-/// Design 2.2's conditions for the table route at table root `t` of `f`
-/// against `g`, the first that fails.
-enum RouteTest {
-    Held,
-    /// `g` has a region or a table under the node over its leaves in `t`.
-    Region,
-    /// More than 16 variables in all.
-    Wide,
-    /// More than `keep` of them not summed.
-    Out,
-}
-
-/// Which of design 2.2's conditions held for the table route at `t`
-/// ([`RouteTest`]), `g` having a leaf under `t`.
-fn route_test(f: &Tdd, g: &Tdd, t: VtreeIdx, summable: Option<&dyn Fn(VarId) -> bool>, keep: u32) -> RouteTest {
-    let (fv, gv) = (&f.vtree, &g.vtree);
-    let Some(home) = fv.link_home() else { return RouteTest::Region };
-    let r = home.rank_range(fv.home_node(t));
-    let leaves: Vec<VtreeIdx> = gv
-        .bottomup()
-        .filter(|&l| gv.node(l).is_leaf())
-        .filter(|&l| {
-            let q = home.rank_range(gv.home_node(l));
-            q.start < r.end && r.start < q.end
-        })
-        .collect();
-    let Some(&first) = leaves.first() else { return RouteTest::Held };
-    let tg = leaves.iter().fold(first, |a, &b| gv.lca(a, b));
-    let blocked = gv.bottomup().any(|u| {
-        (u == tg || is_under(gv, u, tg)) && (gv.node(u).is_region() || matches!(kind(g, u), Kind::Root | Kind::Under))
-    });
-    if blocked {
-        return RouteTest::Region;
-    }
-    let mut vars: Vec<VarId> = fv
-        .bottomup()
-        .filter(|&u| is_under(fv, u, t) && kind(f, u) == Kind::Live)
-        .map(|u| fv.leaf_var(u))
-        .chain(leaves.iter().filter(|&&l| kind(g, l) == Kind::Live).map(|&l| gv.leaf_var(l)))
-        .collect();
-    vars.sort_unstable();
-    vars.dedup();
-    if vars.len() > 16 {
-        return RouteTest::Wide;
-    }
-    let out = vars.iter().filter(|&&v| !summable.is_some_and(|s| s(v))).count();
-    if out > keep as usize {
-        return RouteTest::Out;
-    }
-    RouteTest::Held
 }
 
 /// Before a sum-out over `maximal` (as [`crate::marginal::sum_out`] takes

@@ -187,7 +187,8 @@ impl Tdd {
     /// # Errors
     ///
     /// [`OperationError::OverBudget`] from a rebuild that does not fit the
-    /// armed byte budget, with the diagram at its pre-probe state.
+    /// armed byte budget, with the diagram at its pre-probe state;
+    /// [`OperationError::TableLevel`] for a diagram with table levels.
     ///
     /// ```
     /// use tididi::vtree::Home;

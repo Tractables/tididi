@@ -587,6 +587,7 @@ pub(crate) fn place<'a>(
     map: impl Fn(VarId) -> VarId,
     free: Free,
 ) -> Result<(Tdd, Plan), (EmbedError, std::borrow::Cow<'a, Tdd>)> {
+    let tdd = crate::diagram::tdd::tables::expanded_for_placement(eng, tdd, into).map_err(|(e, tdd)| (e.into(), tdd))?;
     if let Err(e) = require_placeable(&tdd) {
         return Err((e.into(), tdd));
     }

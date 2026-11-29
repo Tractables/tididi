@@ -182,7 +182,7 @@ Added:
   `TddBuildError::CountedLevelOffHome` a level with coefficients
   given to `TddBuilder::replace_level` on a vtree that is not counted.
 - Table levels: `LimitConfig::with_table_regions` takes a
-  `TableRegions` (cap, keep, scratch, gain; `TableRegions::DEFAULT` is
+  `TableRegions` (cap, scratch, gain; `TableRegions::DEFAULT` is
   the measured configuration), under which a reduction of a diagram with a
   summed-out level on a counted home stores a count subtree over few live
   variables as one vector of counts per node where that is smaller than
