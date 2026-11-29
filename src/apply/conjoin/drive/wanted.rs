@@ -336,6 +336,12 @@ fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: Vtr
 }
 
 /// Spine child `c`'s wanted cells under spine level `t`'s `wanted`.
+///
+/// The child columns that an f pair `(pc, ps)` of a wanted row marks depend
+/// on the row only through its wanted columns, and on `ps` only through
+/// which cells of side row `ps` are live. They are built once per row class
+/// and side class ([`RowClasses`], [`SideClasses`]) and ORed into child row
+/// `pc`.
 fn mark(
     eng: &Engine,
     run: &ApplyRun,
@@ -377,56 +383,58 @@ fn mark(
         }
         starts.push(columns.len());
     }
+    let rows = RowClasses::of(lim, wanted, fw, words)?;
+    let mut sides = SideClasses::new(lim, side.as_ref(), slab)?;
+    let mut table = Table::new(lim, words_c)?;
     let mut poll = lim.gate_with(super::super::budget::dense_cell_poll_stride());
-    // Per pair of the row: its spine child row's first word, and its side
-    // row, none where every cell of it is live; a column past the side
-    // row's end is live.
-    let mut pairs: Vec<(usize, Option<&[u32]>)> = Vec::new();
-    // The columns a parent with every cell wanted walks: those with a pair.
-    let mut full: Vec<usize> = Vec::new();
-    if wanted.every {
-        lim.reserve(&mut full, gw)?;
-        full.extend((0..gw).filter(|&b| starts[b + 1] > starts[b]));
-    }
-    for a in 0..fw {
-        if !wanted.every && wanted.row(a, words).iter().all(|&w| w == 0) {
-            continue;
-        }
-        pairs.clear();
-        for p in f_t.pairs_read(a, &mut scratch) {
-            let (pc, ps) = match left {
-                true => (p.left.raw() as usize, p.right.raw() as usize),
-                false => (p.right.raw() as usize, p.left.raw() as usize),
-            };
-            if pc < fw_c {
-                let row = side.as_ref().and_then(|s| (ps < s.fw).then(|| slab.get(s.base + ps * s.gw..s.base + (ps + 1) * s.gw)).flatten());
-                lim.try_push(&mut pairs, (pc * words_c, row))?;
-            }
-        }
-        if pairs.is_empty() {
-            continue;
-        }
-        let mut walked = 0u64;
-        match wanted.every {
-            true => {
-                for &b in &full {
-                    walked += walk(&mut bits, &pairs, &columns[starts[b]..starts[b + 1]]);
-                }
-            }
-            false => {
-                for (w, &word) in wanted.row(a, words).iter().enumerate() {
+    let mut gathered: Vec<(u32, u32)> = Vec::new();
+    for k in 0..rows.count() {
+        let class_columns: &[(u32, u32)] = match rows.columns(k) {
+            None => &columns,
+            Some(mask) => {
+                gathered.clear();
+                for (w, &word) in mask.iter().enumerate() {
                     let mut m = word;
                     while m != 0 {
                         let b = w * 64 + m.trailing_zeros() as usize;
                         m &= m - 1;
-                        walked += walk(&mut bits, &pairs, &columns[starts[b]..starts[b + 1]]);
+                        let column = &columns[starts[b]..starts[b + 1]];
+                        lim.reserve(&mut gathered, column.len())?;
+                        gathered.extend_from_slice(column);
                     }
                 }
+                &gathered
             }
+        };
+        table.next_class();
+        for &a in rows.rows(k) {
+            let mut work = 0u64;
+            for p in f_t.pairs_read(a as usize, &mut scratch) {
+                let (pc, ps) = match left {
+                    true => (p.left.raw() as usize, p.right.raw() as usize),
+                    false => (p.right.raw() as usize, p.left.raw() as usize),
+                };
+                if pc < fw_c {
+                    let s = sides.class(lim, ps)?;
+                    let (first, marked) = table.get(lim, s, class_columns, &sides)?;
+                    let row = &mut bits[pc * words_c + first..][..marked.len()];
+                    for (x, &m) in row.iter_mut().zip(marked) {
+                        *x |= m;
+                    }
+                    work += 1 + marked.len() as u64;
+                }
+            }
+            poll.poll(work + std::mem::take(&mut table.built))?;
         }
-        poll.poll(walked * pairs.len() as u64)?;
     }
     poll.flush()?;
+    #[cfg(debug_assertions)]
+    assert!(
+        bits == walk_marked(wanted, (f_t, fw, words), (fw_c, words_c), left, side.as_ref().map(|s| (slab, s)), (&columns, &starts)),
+        "spine level {} marks other cells of level {} than the walk of every product",
+        t.idx(),
+        c.idx(),
+    );
     // The products of the cells marked, and of every cell.
     let (f_c, g_c) = (f.level(c.idx()), g.level(c.idx()));
     let mut g_len = Vec::new();
@@ -460,26 +468,293 @@ fn mark(
     Ok(Wanted { bits, products, all, every })
 }
 
-/// Marks the child cells of one wanted cell's products whose side cell is
-/// live: `pairs` its row's f pairs, `column` its column's g pairs. Returns
-/// the column's length.
-#[inline(always)]
-fn walk(bits: &mut [u64], pairs: &[(usize, Option<&[u32]>)], column: &[(u32, u32)]) -> u64 {
-    for &(at, row) in pairs {
-        match row {
-            None => {
-                for &(_, qc) in column {
-                    bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
-                }
+const NONE: u32 = u32::MAX;
+
+fn hash(words: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    for &w in words {
+        h.write_u64(w);
+    }
+    h.finish()
+}
+
+/// Classes of equal content, numbered from 0 in the order found: `head`
+/// holds the last class of each hash, `next` the class found before each of
+/// the same hash.
+#[derive(Default)]
+struct Dedup {
+    head: rustc_hash::FxHashMap<u64, u32>,
+    next: Vec<u32>,
+}
+
+impl Dedup {
+    /// The class of hash `h` that `equal` accepts, or a new one.
+    fn find(&mut self, lim: &crate::limits::Limits, h: u64, equal: impl Fn(usize) -> bool) -> Result<usize, OperationError> {
+        let mut at = self.head.get(&h).copied().unwrap_or(NONE);
+        while at != NONE {
+            if equal(at as usize) {
+                return Ok(at as usize);
             }
-            Some(cells) => {
-                for &(qs, qc) in column {
-                    if cells.get(qs as usize).is_none_or(|&n| n != NO_PRODUCT) {
-                        bits[at + qc as usize / 64] |= 1u64 << (qc % 64);
+            at = self.next[at as usize];
+        }
+        let new = self.next.len();
+        lim.reserve_map(&mut self.head, 1)?;
+        let before = self.head.insert(h, new as u32).unwrap_or(NONE);
+        lim.try_push(&mut self.next, before)?;
+        Ok(new)
+    }
+
+    fn len(&self) -> usize {
+        self.next.len()
+    }
+}
+
+/// A level's wanted rows by class, rows with equal wanted columns being one
+/// class: one class of every row where every cell is wanted.
+struct RowClasses<'w> {
+    wanted: &'w Wanted,
+    words: usize,
+    /// The rows, class by class.
+    rows: Vec<u32>,
+    /// Where each class's rows end in `rows`.
+    ends: Vec<usize>,
+    /// A row of each class.
+    reps: Vec<u32>,
+}
+
+impl<'w> RowClasses<'w> {
+    fn of(lim: &crate::limits::Limits, wanted: &'w Wanted, fw: usize, words: usize) -> Result<Self, OperationError> {
+        let mut rows = Vec::new();
+        let (mut ends, mut reps) = (Vec::new(), Vec::new());
+        if wanted.every {
+            lim.reserve(&mut rows, fw)?;
+            rows.extend(0..fw as u32);
+            lim.try_push(&mut ends, fw)?;
+            return Ok(Self { wanted, words, rows, ends, reps });
+        }
+        let mut class_of = Vec::new();
+        lim.try_resize(&mut class_of, fw, NONE)?;
+        let mut dedup = Dedup::default();
+        for (a, class) in class_of.iter_mut().enumerate() {
+            let row = wanted.row(a, words);
+            if row.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let k = dedup.find(lim, hash(row), |k| wanted.row(reps[k] as usize, words) == row)?;
+            if k == reps.len() {
+                lim.try_push(&mut reps, a as u32)?;
+            }
+            *class = k as u32;
+        }
+        lim.try_resize(&mut ends, dedup.len(), 0)?;
+        for &k in class_of.iter().filter(|&&k| k != NONE) {
+            ends[k as usize] += 1;
+        }
+        let mut sum = 0;
+        for e in &mut ends {
+            sum += *e;
+            *e = sum - *e;
+        }
+        lim.try_resize(&mut rows, sum, 0)?;
+        for (a, &k) in class_of.iter().enumerate().filter(|&(_, &k)| k != NONE) {
+            rows[ends[k as usize]] = a as u32;
+            ends[k as usize] += 1;
+        }
+        Ok(Self { wanted, words, rows, ends, reps })
+    }
+
+    fn count(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn rows(&self, k: usize) -> &[u32] {
+        let start = k.checked_sub(1).map_or(0, |j| self.ends[j]);
+        &self.rows[start..self.ends[k]]
+    }
+
+    /// Class `k`'s wanted columns, none where every cell is wanted.
+    fn columns(&self, k: usize) -> Option<&[u64]> {
+        (!self.wanted.every).then(|| self.wanted.row(self.reps[k] as usize, self.words))
+    }
+}
+
+/// The side's rows by class, rows whose live cells are the same being one
+/// class. Class 0 is every cell live: also a row past the side's grid and
+/// every row where there is no side.
+struct SideClasses<'s> {
+    side: Option<(&'s [u32], &'s Side)>,
+    /// Each side row's class, [`NONE`] until a pair names it.
+    of: Vec<u32>,
+    /// Class `k`'s live cells, a bit a cell, at `(k - 1) * words`.
+    live: Vec<u64>,
+    words: usize,
+    dedup: Dedup,
+}
+
+impl<'s> SideClasses<'s> {
+    fn new(lim: &crate::limits::Limits, side: Option<&'s Side>, slab: &'s [u32]) -> Result<Self, OperationError> {
+        let mut of = Vec::new();
+        lim.try_resize(&mut of, side.map_or(0, |s| s.fw), NONE)?;
+        let words = side.map_or(0, |s| s.gw.div_ceil(64));
+        Ok(Self { side: side.map(|s| (slab, s)), of, live: Vec::new(), words, dedup: Dedup::default() })
+    }
+
+    #[inline(always)]
+    fn class(&mut self, lim: &crate::limits::Limits, ps: usize) -> Result<u32, OperationError> {
+        match self.of.get(ps) {
+            Some(&k) if k != NONE => Ok(k),
+            Some(_) => self.classify(lim, ps),
+            None => Ok(0),
+        }
+    }
+
+    #[inline(never)]
+    fn classify(&mut self, lim: &crate::limits::Limits, ps: usize) -> Result<u32, OperationError> {
+        let Some((slab, s)) = self.side else {
+            return Ok(0);
+        };
+        let k = match slab.get(s.base + ps * s.gw..s.base + (ps + 1) * s.gw) {
+            Some(cells) if cells.contains(&NO_PRODUCT) => {
+                let (start, words) = (self.live.len(), self.words);
+                lim.try_resize(&mut self.live, start + words, 0)?;
+                for (q, &n) in cells.iter().enumerate() {
+                    if n != NO_PRODUCT {
+                        self.live[start + q / 64] |= 1 << (q % 64);
+                    }
+                }
+                let live = &self.live;
+                let k = self.dedup.find(lim, hash(&live[start..]), |k| live[k * words..(k + 1) * words] == live[start..])?;
+                if k * words != start {
+                    self.live.truncate(start);
+                }
+                k as u32 + 1
+            }
+            _ => 0,
+        };
+        self.of[ps] = k;
+        Ok(k)
+    }
+
+    fn is_live(&self, k: u32, qs: u32) -> bool {
+        let Some((_, s)) = self.side.filter(|_| k != 0) else {
+            return true;
+        };
+        let qs = qs as usize;
+        qs >= s.gw || self.live[(k as usize - 1) * self.words + qs / 64] >> (qs % 64) & 1 == 1
+    }
+}
+
+/// The words [`Table::get`] keeps before it starts over.
+const TABLE_WORDS: usize = 1 << 23;
+
+/// For the current row class, by side class: the spine child columns of the
+/// class's g pairs whose side cell is live, as the child row's words from
+/// its first non-zero word to its last.
+struct Table {
+    /// Per side class: the stamp it was built under, where its words start
+    /// in `words`, how many, and the child row word they start at.
+    at: Vec<(u32, u32, u32, u32)>,
+    words: Vec<u64>,
+    scratch: Vec<u64>,
+    stamp: u32,
+    /// The g pairs and words read in building, since last taken.
+    built: u64,
+}
+
+impl Table {
+    fn new(lim: &crate::limits::Limits, words_c: usize) -> Result<Self, OperationError> {
+        let mut scratch = Vec::new();
+        lim.try_resize(&mut scratch, words_c, 0)?;
+        Ok(Self { at: Vec::new(), words: Vec::new(), scratch, stamp: 0, built: 0 })
+    }
+
+    fn next_class(&mut self) {
+        self.stamp += 1;
+        self.words.clear();
+    }
+
+    /// Side class `s`'s child row word the words start at, and the words.
+    #[inline(always)]
+    fn get(
+        &mut self,
+        lim: &crate::limits::Limits,
+        s: u32,
+        columns: &[(u32, u32)],
+        sides: &SideClasses<'_>,
+    ) -> Result<(usize, &[u64]), OperationError> {
+        match self.at.get(s as usize) {
+            Some(&(stamp, at, len, first)) if stamp == self.stamp => {
+                Ok((first as usize, &self.words[at as usize..(at + len) as usize]))
+            }
+            _ => self.build(lim, s, columns, sides),
+        }
+    }
+
+    #[inline(never)]
+    fn build(
+        &mut self,
+        lim: &crate::limits::Limits,
+        s: u32,
+        columns: &[(u32, u32)],
+        sides: &SideClasses<'_>,
+    ) -> Result<(usize, &[u64]), OperationError> {
+        let i = s as usize;
+        if i >= self.at.len() {
+            lim.try_resize(&mut self.at, i + 1, (0, 0, 0, 0))?;
+        }
+        if self.words.len() > TABLE_WORDS {
+            self.next_class();
+        }
+        for &(qs, qc) in columns {
+            if sides.is_live(s, qs) {
+                self.scratch[qc as usize / 64] |= 1 << (qc % 64);
+            }
+        }
+        let first = self.scratch.iter().position(|&x| x != 0).unwrap_or(0);
+        let end = self.scratch.iter().rposition(|&x| x != 0).map_or(first, |w| w + 1);
+        let at = self.words.len();
+        lim.reserve(&mut self.words, end - first)?;
+        self.words.extend_from_slice(&self.scratch[first..end]);
+        self.scratch[first..end].fill(0);
+        self.built += (columns.len() + self.scratch.len()) as u64;
+        self.at[i] = (self.stamp, at as u32, (end - first) as u32, first as u32);
+        Ok((first, &self.words[at..]))
+    }
+}
+
+/// The child cells a walk of every product of every wanted cell marks, the
+/// sets [`mark`] builds by classes.
+#[cfg(debug_assertions)]
+fn walk_marked(
+    wanted: &Wanted,
+    (f_t, fw, words): (&TddLevel, usize, usize),
+    (fw_c, words_c): (usize, usize),
+    left: bool,
+    side: Option<(&[u32], &Side)>,
+    (columns, starts): (&[(u32, u32)], &[usize]),
+) -> Vec<u64> {
+    let mut bits = vec![0u64; fw_c * words_c];
+    let mut scratch = Vec::new();
+    let gw = starts.len() - 1;
+    for a in 0..fw {
+        for p in f_t.pairs_read(a, &mut scratch) {
+            let (pc, ps) = match left {
+                true => (p.left.raw() as usize, p.right.raw() as usize),
+                false => (p.right.raw() as usize, p.left.raw() as usize),
+            };
+            if pc >= fw_c {
+                continue;
+            }
+            let row = side.and_then(|(slab, s)| (ps < s.fw).then(|| slab.get(s.base + ps * s.gw..s.base + (ps + 1) * s.gw)).flatten());
+            for b in (0..gw).filter(|&b| wanted.every || wanted.row(a, words)[b / 64] >> (b % 64) & 1 == 1) {
+                for &(qs, qc) in &columns[starts[b]..starts[b + 1]] {
+                    if row.is_none_or(|cells| cells.get(qs as usize).is_none_or(|&n| n != NO_PRODUCT)) {
+                        bits[pc * words_c + qc as usize / 64] |= 1u64 << (qc % 64);
                     }
                 }
             }
         }
     }
-    column.len() as u64
+    bits
 }
