@@ -5,10 +5,11 @@ use super::super::marginal_plan::Carrier;
 use super::rows::{Emit, culls, run_level_rows};
 use super::word_cells::WordScratch;
 use super::*;
-use crate::diagram::{EncodedChildRef, ImplicitLevel};
+use crate::diagram::{EncodedChildRef, ImplicitLevel, StoredPairs};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::isa::Avx2;
 use crate::isa::avx2_fn;
+use crate::limits::Transient;
 use crate::value::{CheckedProducts, FloatCol, PlainProducts, StreamChild, plain_floats};
 use std::mem::MaybeUninit;
 
@@ -43,7 +44,7 @@ fn note_lanes() {}
 
 #[cfg(not(test))]
 #[inline(always)]
-fn note_described_sums() {}
+fn note_described_sums(_stored: bool) {}
 
 #[cfg(not(test))]
 #[inline(always)]
@@ -235,68 +236,150 @@ fn float_level<const WORDS: bool, I: Isa, L: ChildLookup, R: ChildLookup>(
     run_level_rows::<false, _, _, _>(eng, rows, scratch, left, right, &mut action)
 }
 
-/// Sum a streamed scaled-float level whose pairs are those `product`
-/// describes, off the description, without the row loop: node `n` of the
-/// description is the level's cell `n`, and its pairs are the row loop's
-/// for that cell, in its order ([`ImplicitLevel::product`]). Both child
-/// grids are complete, every cell holding the slot its index names, so a
-/// pair's sides are its slots and no pair dies. Each cell is the sum of
-/// its products in pair order, as [`PlainSink`] and [`CheckedSum`] sum the
-/// row loop's cells ([`described_rows`]), appended to `values` with the
-/// next slot, written at `grid_base + n` of the slab, which is extended
-/// over the level's grid as the row loop extends it: the same values, and
-/// the same grid. Returns `false`, having summed nothing, where the child
-/// columns do not read as floats that keep every product a float
-/// ([`described_products`]) or do not hold every slot a pair
-/// names, where the description does not count its nodes in order, and
-/// where a test sums the level as the row loop does.
+/// The pairs of a summed level that [`run_level_described_stream`] sums:
+/// the level's own description, or a stored `f` level's against `g`'s
+/// description ([`StoredProduct`]).
+pub(crate) enum Summed {
+    Described(ImplicitLevel),
+    Stored(StoredProduct),
+}
+
+/// The pairs of a summed level whose `f` operand level is stored and whose
+/// `g` operand level is described: node `(i, j)`, at index
+/// `i · g.nodes() + j`, holds every pair of `f`'s node `i` against every
+/// pair of `g`'s node `j`, `f`'s pairs outer, slots `a · stride + c` for
+/// slots `a` of `f` and `c` of `g`, as [`ImplicitLevel::product`] numbers
+/// them.
+pub(crate) struct StoredProduct {
+    pub(crate) g: ImplicitLevel,
+    pub(crate) stride: (i64, i64),
+    /// The least and the greatest slot on each side.
+    pub(crate) range: ((i64, i64), (i64, i64)),
+    /// The most pairs a node holds.
+    pub(crate) places: usize,
+}
+
+impl Summed {
+    fn nodes(&self, f: &TddLevel) -> usize {
+        match self {
+            Summed::Described(product) => product.nodes(),
+            Summed::Stored(plan) => f.nodes().len() * plan.g.nodes(),
+        }
+    }
+
+    fn places(&self) -> usize {
+        match self {
+            Summed::Described(product) => product.pairs_per_node(),
+            Summed::Stored(plan) => plan.places,
+        }
+    }
+
+    fn slot_range(&self) -> ((i64, i64), (i64, i64)) {
+        match self {
+            Summed::Described(product) => product.slot_range(),
+            Summed::Stored(plan) => plan.range,
+        }
+    }
+}
+
+/// Sum a streamed scaled-float level whose pairs are those `summed`
+/// describes, `f` its `f` operand level, without the row loop: node `n` of
+/// the description is the level's cell `n`, and its pairs are the row
+/// loop's for that cell, in its order ([`ImplicitLevel::product`]). Both
+/// child grids are complete, every cell holding the slot its index names,
+/// so a pair's sides are its slots and no pair dies. Each cell is the sum
+/// of its products in pair order, as [`PlainSink`] and [`CheckedSum`] sum
+/// the row loop's cells ([`described_rows`], [`stored_rows`]), appended to
+/// `values` with the next slot, written at `grid_base + n` of the slab,
+/// which is extended over the level's grid as the row loop extends it: the
+/// same values, and the same grid. Returns `false`, having summed nothing,
+/// where the child columns do not read as floats that keep every product a
+/// float ([`described_products`]) or do not hold every slot a pair names,
+/// where the description does not count its nodes in order, and where a
+/// test sums the level as the row loop does.
 pub(crate) fn run_level_described_stream(
     eng: &Engine,
-    product: &ImplicitLevel,
+    (summed, f): (&Summed, &TddLevel),
     children: Sides<&TddLevel>,
     slab: &mut Vec<u32>,
     grid_base: usize,
     values: &mut FloatCol,
     env: StreamEnv<'_>,
 ) -> Result<bool, OperationError> {
-    if cells_only() || eager() || product.pairs() == 0 || !product.counts_nodes() {
+    if cells_only() || eager() {
+        return Ok(false);
+    }
+    if let Summed::Described(product) = summed
+        && (product.pairs() == 0 || !product.counts_nodes())
+    {
         return Ok(false);
     }
     let st = attach_children::<FloatFold>(env, children, values);
     let pools = &eng.scratch.apply;
     let (mut lbuf, mut rbuf) = (pools.left_floats.checkout(eng), pools.right_floats.checkout(eng));
-    let Some(products) =
-        described_products(eng, (&st.left, &st.right), (&mut *lbuf, &mut *rbuf), product.pairs_per_node())?
+    let Some((products, checked)) =
+        described_products(eng, (&st.left, &st.right), (&mut *lbuf, &mut *rbuf), summed.places())?
     else {
         return Ok(false);
     };
     // A slot below 2^30 is the index of its float under either child view
     // (`ChildDecoder::index`), and a column holds fewer floats.
-    let (lo, hi) = product.slot_range();
+    let (lo, hi) = summed.slot_range();
     let (left, right) = products.floats();
     if lo.0 < 0 || lo.1 < 0 || hi.0 >= left.len() as i64 || hi.1 >= right.len() as i64 {
         return Ok(false);
     }
+    let settle = checked && st.counts.unscaled();
     let Some(out) = st.counts.narrow_under(products.scale) else {
         return Ok(false);
     };
     let lim = eng.limits();
-    let places = product.offsets(lim)?;
-    let nodes = product.nodes();
+    let nodes = summed.nodes(f);
     lim.next_slot(out.len() + nodes - 1)?;
     lim.reserve(out, nodes)?;
     extend_slab(slab, grid_base, grid_base + nodes);
     let grid = &mut slab[grid_base..grid_base + nodes];
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if let Some(avx2) = Avx2::detect() {
-        // Safety: an `Avx2` exists only where the processor has the
-        // features `avx2_described_rows` enables.
-        unsafe { avx2_described_rows(avx2, product, &places, &products, out, grid) };
-        note_described_sums();
-        return Ok(true);
+    let avx2 = Avx2::detect();
+    match summed {
+        Summed::Described(product) => {
+            let places = product.offsets(lim)?;
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if let Some(avx2) = avx2 {
+                // Safety: an `Avx2` exists only where the processor has the
+                // features `avx2_described_rows` enables.
+                unsafe { avx2_described_rows(avx2, product, &places, &products, out, grid) };
+            } else {
+                described_rows(product, &places, &products, out, grid);
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            described_rows(product, &places, &products, out, grid);
+        }
+        Summed::Stored(plan) => {
+            let offsets = plan.g.offsets(lim)?;
+            let mut places = Transient::new(lim, Vec::new());
+            lim.reserve_exact(&mut places, plan.places)?;
+            let stored = f.stored().expect("a stored product's f level is stored");
+            let rows = StoredRows { f: stored, plan, offsets: &offsets };
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if let Some(avx2) = avx2 {
+                // Safety: an `Avx2` exists only where the processor has the
+                // features `avx2_stored_rows` enables.
+                unsafe { avx2_stored_rows(avx2, rows, &mut places, &products, out, grid) };
+            } else {
+                stored_rows(rows, &mut places, &products, out, grid);
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            stored_rows(rows, &mut places, &products, out, grid);
+        }
     }
-    described_rows(product, &places, &products, out, grid);
-    note_described_sums();
+    // The row loop folds checked products into the column, which takes its
+    // first value's scale; a level that reads the column under another
+    // scale folds the cells whose products then leave the floats.
+    if settle {
+        st.counts.settle_scale();
+    }
+    note_described_sums(matches!(summed, Summed::Stored(_)));
     Ok(true)
 }
 
@@ -309,21 +392,22 @@ pub(crate) fn run_level_described_stream(
 /// are centred ([`PlainProducts::of_floats`]): the row loop reads a narrow
 /// column's floats as they are where it sums its products as [`CheckedSum`]
 /// does, and a column whose floats lie far from one leaves those products
-/// outside the normal floats, each cell then folded. `None` where a column
-/// has a negative value or the offsets do not fit.
+/// outside the normal floats, each cell then folded. With them whether the
+/// row loop sums them as [`CheckedSum`] does. `None` where a column has a
+/// negative value or the offsets do not fit.
 fn described_products<'b>(
     eng: &Engine,
     (left, right): (&'b StreamChild<'_, FloatFold>, &'b StreamChild<'_, FloatFold>),
     (lbuf, rbuf): (&'b mut Vec<f64>, &'b mut Vec<f64>),
     places: usize,
-) -> Result<Option<PlainProducts<'b>>, OperationError> {
+) -> Result<Option<(PlainProducts<'b>, bool)>, OperationError> {
     if let Some(products) = PlainProducts::of(left, right) {
-        return Ok(Some(products));
+        return Ok(Some((products, false)));
     }
     let (Some(l), Some(r)) = (plain_floats(eng, left, lbuf)?, plain_floats(eng, right, rbuf)?) else {
         return Ok(None);
     };
-    Ok(PlainProducts::of_floats(l, left.view, r, right.view, places))
+    Ok(PlainProducts::of_floats(l, left.view, r, right.view, places).map(|p| (p, true)))
 }
 
 /// The cells of a row [`described_rows`] sums at once, each in its own
@@ -360,13 +444,67 @@ fn described_rows(
     out: &mut Vec<f64>,
     grid: &mut [u32],
 ) {
-    let Some((&head, rest)) = places.split_first() else {
+    if places.is_empty() {
         return;
-    };
+    }
     let base = out.len() as u32;
     for (n, g) in grid.iter_mut().enumerate() {
         *g = base + n as u32;
     }
+    place_rows(product, places, products, out);
+}
+
+/// The pairs [`stored_rows`] sums: `f`'s stored pairs against the
+/// `offsets` of `plan`'s `g` description.
+#[derive(Clone, Copy)]
+struct StoredRows<'a> {
+    f: StoredPairs<'a>,
+    plan: &'a StoredProduct,
+    offsets: &'a [(i64, i64)],
+}
+
+avx2_fn! {
+    /// [`stored_rows`] compiled with [`avx2_fn`]'s features.
+    #[inline(never)]
+    fn avx2_stored_rows(_avx2: Avx2, rows: StoredRows<'_>, places: &mut Vec<(i64, i64)>, products: &PlainProducts<'_>, out: &mut Vec<f64>, grid: &mut [u32]) {
+        stored_rows(rows, places, products, out, grid);
+    }
+}
+
+/// Sum every cell of a [`StoredProduct`] as [`described_rows`] sums a
+/// description's, into `out` and `grid` as it does: the cells of `f`'s
+/// node `i` are a run of `g`'s rows, every one taking the places of node
+/// `i`'s pairs, gathered into `places`, which has room for a node's.
+#[inline(always)]
+fn stored_rows(
+    StoredRows { f, plan, offsets }: StoredRows<'_>,
+    places: &mut Vec<(i64, i64)>,
+    products: &PlainProducts<'_>,
+    out: &mut Vec<f64>,
+    grid: &mut [u32],
+) {
+    let base = out.len() as u32;
+    for (n, g) in grid.iter_mut().enumerate() {
+        *g = base + n as u32;
+    }
+    let (sl, sr) = plan.stride;
+    for i in 0..f.nodes().len() {
+        places.clear();
+        for p in f.of_idx(i) {
+            let at = (i64::from(p.left.0) * sl, i64::from(p.right.0) * sr);
+            places.extend(offsets.iter().map(|&(l, r)| (at.0 + l, at.1 + r)));
+        }
+        place_rows(&plan.g, places, products, out);
+    }
+}
+
+/// Sum the rows of `product` into `out`, cell `j` of a row taking the
+/// slots `first + j · step` plus each of `places`, in that order.
+#[inline(always)]
+fn place_rows(product: &ImplicitLevel, places: &[(i64, i64)], products: &PlainProducts<'_>, out: &mut Vec<f64>) {
+    let Some((&head, rest)) = places.split_first() else {
+        return;
+    };
     product.each_row(|first, step, len| {
         if len <= SHORT_ROW {
             short_row(first, step, len, (head, rest), products, out);

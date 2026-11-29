@@ -18,9 +18,10 @@
 //! A level of the marginal-child route takes the same description where each
 //! child side is complete or carried from one operand ([`plan_marginal`]),
 //! and a summed level whose operand levels are affine over such sides is
-//! summed off it ([`plan_sums`]).
+//! summed off it ([`plan_sums`]), as is one whose `f` level is stored and
+//! whose `g` level is affine.
 
-use crate::apply::conjoin::cell::GROUPED_MIN_PAIRS;
+use crate::apply::conjoin::cell::{GROUPED_MIN_PAIRS, StoredProduct, Summed};
 use crate::apply::conjoin::*;
 use crate::diagram::{ChildPair, ChildSide, EncodedNode, ImplicitLevel, floor};
 
@@ -119,6 +120,20 @@ pub(super) fn plan(
     compose_described(&df, &dg, (left.width(), right.width()), grouped)
 }
 
+/// Whether the operand levels `f` and `g` hold `shape`'s nodes, under
+/// unbounded memory, and may hold a product of the floor's pairs.
+fn shapes_fit(lim: &crate::limits::Limits, f: &TddLevel, g: &TddLevel, shape: LevelShape) -> bool {
+    // A level holds its arena's length in pairs or, at one pair a node, its
+    // nodes' count, so the product of the two bounds bounds the product's
+    // pairs: under the floor, the row loop writes the level, as it writes
+    // any product of fewer, and no operand is read.
+    let bound = |l: &TddLevel| l.pairs.len().max(l.nodes().len());
+    lim.memory_unbounded()
+        && f.nodes().len() == shape.f.here
+        && g.nodes().len() == shape.g.here
+        && bound(f).saturating_mul(bound(g)) >= floor()
+}
+
 /// The descriptions of `f` and `g` where the implicit route can build
 /// `shape`'s level from them, with what `first` gives, asked once their
 /// shapes allow it and before either is read for a fit.
@@ -129,17 +144,7 @@ fn fit_operands<B>(
     shape: LevelShape,
     first: impl FnOnce() -> Option<B>,
 ) -> Option<(ImplicitLevel, ImplicitLevel, B)> {
-    // A level that fits a description holds its arena's length in pairs or,
-    // at one pair a node, its nodes' count, so the product of the two bounds
-    // bounds the product's pairs: under the floor, the row loop writes the
-    // level, as it writes any product of fewer, and no operand is read for a
-    // fit.
-    let bound = |l: &TddLevel| l.pairs.len().max(l.nodes().len());
-    if !lim.memory_unbounded()
-        || f.nodes().len() != shape.f.here
-        || g.nodes().len() != shape.g.here
-        || bound(f).saturating_mul(bound(g)) < floor()
-    {
+    if !shapes_fit(lim, f, g, shape) {
         return None;
     }
     let b = first()?;
@@ -319,10 +324,31 @@ pub(super) fn plan_marginal(
     slab: &[u32],
     bases: Sides<Option<GridBase>>,
 ) -> Option<ImplicitLevel> {
-    use crate::apply::conjoin::marginal_plan::Carrier;
     let (df, dg, ()) = fit_operands(lim, f, g, shape, || Some(()))?;
-    let (fl, fh) = df.slot_range();
-    let (gl, gh) = dg.slot_range();
+    let stride = strides(
+        shape,
+        sides,
+        (complete, bases, slab),
+        (df.slot_range(), dg.slot_range()),
+    )?;
+    compose_described(&df, &dg, stride, grouped)
+}
+
+/// The least and the greatest slot of a level's pairs on each side.
+type SlotRange = ((i64, i64), (i64, i64));
+
+/// The stride of each side's slots in the product of operands whose slots
+/// lie in the two ranges, `f`'s then `g`'s: 1 where one operand's slots
+/// are carried and the other's are all 0, the other operand's width at the
+/// child where the child grid numbers its cells in order
+/// ([`plan_marginal`]).
+fn strides(
+    shape: LevelShape,
+    sides: Sides<SidePlan>,
+    (complete, bases, slab): (Sides<bool>, Sides<Option<GridBase>>, &[u32]),
+    ((fl, fh), (gl, gh)): (SlotRange, SlotRange),
+) -> Option<(usize, usize)> {
+    use crate::apply::conjoin::marginal_plan::Carrier;
     let in_cell_order = |complete: bool, base: Option<GridBase>, cells: usize| {
         complete
             || base.is_some_and(|b| {
@@ -332,9 +358,6 @@ pub(super) fn plan_marginal(
                     .all(|(c, &s)| s as usize == c)
             })
     };
-    // The stride of a side's slots in the product: 1 where one operand's
-    // slots are carried and the other's are all 0, the other operand's
-    // width at the child where the child grid numbers its cells in order.
     let stride = |carrier: Option<Carrier>,
                   zero: (bool, bool),
                   complete: bool,
@@ -359,17 +382,18 @@ pub(super) fn plan_marginal(
         bases.right,
         (fw.right, gw.right),
     )?;
-    compose_described(&df, &dg, (left, right), grouped)
+    Some((left, right))
 }
 
-/// The description of a summed level's pairs and the work the row loop
-/// charges for them, where the level can be summed off the description
-/// (`run_level_described_stream`): the description [`plan_marginal`] gives
-/// over its child sides, each carried or a complete child grid, and a level
-/// no stop can fire within. A summed level's grid is complete where every
-/// cell of it is live, its cells' slots taken in cell order. No pair dies
-/// on such a level, so the row loop would charge every cell all its pairs
-/// ([`work`]).
+/// How a summed level can be summed off a description of its pairs
+/// (`run_level_described_stream`), and the work the row loop charges for
+/// them: the description [`plan_marginal`] gives over its child sides,
+/// each carried or a complete child grid, or, where `f`'s level is stored
+/// and `g`'s affine over such sides, `f`'s pairs against `g`'s description
+/// ([`plan_stored`]); and a level no stop can fire within. A summed level's
+/// grid is complete where every cell of it is live, its cells' slots taken
+/// in cell order. No pair dies on such a level, so the row loop would
+/// charge every cell all its pairs ([`work`]).
 #[expect(clippy::too_many_arguments)]
 pub(super) fn plan_sums(
     lim: &crate::limits::Limits,
@@ -381,14 +405,74 @@ pub(super) fn plan_sums(
     grouped: bool,
     slab: &[u32],
     bases: Sides<GridBase>,
-) -> Option<(ImplicitLevel, u64)> {
+) -> Option<(Summed, u64)> {
     let bases = Sides {
         left: Some(bases.left),
         right: Some(bases.right),
     };
-    let product = plan_marginal(lim, f, g, shape, sides, complete, grouped, slab, bases)?;
-    let work = work((shape.f.here, shape.g.here), &product);
-    lim.cannot_stop_within(work, 0).then_some((product, work))
+    let (summed, work) =
+        match plan_marginal(lim, f, g, shape, sides, complete, grouped, slab, bases) {
+            Some(product) => {
+                let work = work((shape.f.here, shape.g.here), &product);
+                (Summed::Described(product), work)
+            }
+            None => plan_stored(lim, (f, g), shape, sides, (complete, bases, slab), grouped)?,
+        };
+    lim.cannot_stop_within(work, 0).then_some((summed, work))
+}
+
+/// [`plan_sums`] on a stored `f` level, every node of one pair or more,
+/// against an affine `g` level whose description counts its nodes: cell
+/// `(i, j)` sums every pair of `f`'s node `i` against every pair of `g`'s
+/// node `j`, `f`'s pairs outer, as the row loop sums a cell it does not
+/// group. A level whose cells the row loop may group is left to it.
+fn plan_stored(
+    lim: &crate::limits::Limits,
+    (f, g): (&TddLevel, &TddLevel),
+    shape: LevelShape,
+    sides: Sides<SidePlan>,
+    grids: (Sides<bool>, Sides<Option<GridBase>>, &[u32]),
+    grouped: bool,
+) -> Option<(Summed, u64)> {
+    if !shapes_fit(lim, f, g, shape) {
+        return None;
+    }
+    let stored = f.stored()?;
+    let dg = described(g).filter(ImplicitLevel::counts_nodes)?;
+    let per_g = dg.pairs_per_node();
+    let (mut lo, mut hi) = ((i64::MAX, i64::MAX), (i64::MIN, i64::MIN));
+    let (mut pairs, mut most) = (0usize, 0usize);
+    for i in 0..shape.f.here {
+        let node = stored.of_idx(i);
+        if node.is_empty() {
+            return None;
+        }
+        (pairs, most) = (pairs + node.len(), most.max(node.len()));
+        for p in node {
+            let (l, r) = (i64::from(p.left.0), i64::from(p.right.0));
+            (lo, hi) = ((lo.0.min(l), lo.1.min(r)), (hi.0.max(l), hi.1.max(r)));
+        }
+    }
+    if (grouped && most >= GROUPED_MIN_PAIRS && per_g >= GROUPED_MIN_PAIRS)
+        || pairs.saturating_mul(per_g).saturating_mul(dg.nodes()) < floor()
+    {
+        return None;
+    }
+    let (gl, gh) = dg.slot_range();
+    let (sl, sr) = strides(shape, sides, grids, ((lo, hi), (gl, gh)))?;
+    let (sl, sr) = (sl as i64, sr as i64);
+    let range = (
+        (lo.0 * sl + gl.0, lo.1 * sr + gl.1),
+        (hi.0 * sl + gh.0, hi.1 * sr + gh.1),
+    );
+    let work = dg.nodes() as u64 * (pairs as u64 * per_g as u64 + shape.f.here as u64);
+    let plan = StoredProduct {
+        g: dg,
+        stride: (sl, sr),
+        range,
+        places: most * per_g,
+    };
+    Some((Summed::Stored(plan), work))
 }
 
 /// The work the row loop charges a level of `product`'s shape on which no

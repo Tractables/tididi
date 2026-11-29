@@ -140,6 +140,30 @@ fn a_column_is_taken_under_its_own_scale_only() {
     assert!(wide.narrow_under(0).is_none());
 }
 
+/// Settling a column's scale keeps its values and moves the scale to the
+/// first nonzero value's exponent; a column one of whose floats would
+/// leave the normal floats keeps its scale.
+#[test]
+fn settling_a_scale_keeps_the_values() {
+    let eng = Engine::new();
+    let scale = |col: &FloatCol| match col.repr {
+        Repr::Narrow { scale, .. } => scale,
+        Repr::Wide(_) => None,
+    };
+    let mut col = FloatCol::zeros(&eng, 1).unwrap();
+    col.narrow_under(40).unwrap().extend([2f64.powi(-700), 3.0 * 2f64.powi(-600), 0.0, 5.0]);
+    let before: Vec<_> = col.iter().map(bits).collect();
+    col.settle_scale();
+    assert_eq!(col.iter().map(bits).collect::<Vec<_>>(), before);
+    assert_eq!(scale(&col), Some(40 - 699));
+    let mut far = FloatCol::zeros(&eng, 0).unwrap();
+    far.narrow_under(0).unwrap().extend([2f64.powi(-1000), 2f64.powi(1000)]);
+    let before: Vec<_> = far.iter().map(bits).collect();
+    far.settle_scale();
+    assert_eq!(far.iter().map(bits).collect::<Vec<_>>(), before);
+    assert_eq!(scale(&far), Some(0));
+}
+
 #[test]
 fn a_refused_widening_is_an_error() {
     let eng = Engine::new();

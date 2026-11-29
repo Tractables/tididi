@@ -207,6 +207,28 @@ pub(super) fn affine_function(
     j: u32,
     rng: &mut Lcg,
 ) -> Tdd {
+    table_function(eng, vtree, (m, j), rng, false)
+}
+
+/// [`affine_function`] with the nodes of each table written in a random
+/// order: the same function, its tables and the levels over them stored.
+pub(super) fn shuffled_function(
+    eng: &Engine,
+    vtree: &crate::vtree::Home,
+    m: u32,
+    j: u32,
+    rng: &mut Lcg,
+) -> Tdd {
+    table_function(eng, vtree, (m, j), rng, true)
+}
+
+fn table_function(
+    eng: &Engine,
+    vtree: &crate::vtree::Home,
+    (m, j): (u32, u32),
+    rng: &mut Lcg,
+    shuffled: bool,
+) -> Tdd {
     use crate::diagram::{NEG_LEAF_IDX, ONE_LEAF_IDX, POS_LEAF_IDX, TddBuilder, TddNodeId};
     let mut b: TddBuilder = Tdd::builder(eng, vtree).unwrap();
     let mut nodes: Vec<Vec<NodeIdx>> = vec![Vec::new(); vtree.num_nodes()];
@@ -251,16 +273,21 @@ pub(super) fn affine_function(
                 2
             };
             let (sa, sc) = (a / e, c / e);
-            (0..sc)
+            let tables: Vec<Vec<(usize, usize)>> = (0..sc)
                 .flat_map(|n1| (0..sa).map(move |n0| (n0, n1)))
-                .map(|(n0, n1)| {
-                    push(
-                        &(0..e)
-                            .map(|x| (n0 + sa * x, n1 + sc * x))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect()
+                .map(|(n0, n1)| (0..e).map(|x| (n0 + sa * x, n1 + sc * x)).collect())
+                .collect();
+            let mut order: Vec<usize> = (0..tables.len()).collect();
+            if shuffled {
+                for k in (1..order.len()).rev() {
+                    order.swap(k, rng.below(k as u64 + 1) as usize);
+                }
+            }
+            let mut ids = vec![NodeIdx(0); tables.len()];
+            for k in order {
+                ids[k] = push(&tables[k]);
+            }
+            ids
         } else {
             (0..c)
                 .flat_map(|y| (0..a).map(move |x| (x, y)))

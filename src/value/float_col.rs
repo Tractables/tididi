@@ -110,6 +110,37 @@ impl FloatCol {
         }
     }
 
+    /// Whether the column is narrow with its scale unset.
+    #[inline]
+    pub(crate) fn unscaled(&self) -> bool {
+        matches!(self.repr, Repr::Narrow { scale: None, .. })
+    }
+
+    /// Move a narrow column's scale to its first nonzero value's exponent,
+    /// the scale [`push`](Self::push) gives a column, where every value
+    /// stays a normal float under it; otherwise leave the column as it is.
+    /// The values stay the same.
+    pub(crate) fn settle_scale(&mut self) {
+        const EXPONENT: u64 = 0x7ff << 52;
+        let Repr::Narrow { vals, scale: Some(at) } = &mut self.repr else {
+            return;
+        };
+        let biased = |x: f64| ((x.to_bits() & EXPONENT) >> 52) as i64;
+        let Some(&first) = vals.iter().find(|&&x| x != 0.0) else {
+            return;
+        };
+        // A mantissa in [0.5, 1) has the biased exponent 1022.
+        let d = biased(first) - 1022;
+        let normal = |e: i64| (1..=2046).contains(&e);
+        if d == 0 || !vals.iter().all(|&x| x == 0.0 || normal(biased(x)) && normal(biased(x) - d)) {
+            return;
+        }
+        for x in vals.iter_mut().filter(|x| **x != 0.0) {
+            *x = f64::from_bits(x.to_bits().wrapping_sub((d as u64) << 52));
+        }
+        *at += d;
+    }
+
     /// The values in slot order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = ScaledFloat> + '_ {
         let s = self.slice();

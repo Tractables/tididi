@@ -916,7 +916,7 @@ pub(super) fn build_level_dense(
     // under either child view.
     if let Some(StreamLevelState::Float(values)) = &mut stream_state
         && !crate::diagram::stored_levels_forced()
-        && let Some((product, work)) = super::compose::plan_sums(
+        && let Some((summed, work)) = super::compose::plan_sums(
             lim,
             f_t,
             g_t,
@@ -947,7 +947,7 @@ pub(super) fn build_level_dense(
         let slab = run.products.arena.slab_vec();
         if run_level_described_stream(
             eng,
-            &product,
+            (&summed, f_t),
             children,
             slab,
             output_grid_base.idx(),

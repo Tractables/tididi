@@ -122,6 +122,8 @@ thread_local! {
     /// The streamed float levels this thread has summed off the
     /// description of their pairs ([`note_described_sums`]).
     pub(crate) static DESCRIBED_SUMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Those of them whose `f` operand level is stored.
+    pub(crate) static STORED_SUMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The child rows this thread has read as floats: as a run of their
     /// column ([`note_row_read`]), and a cell at a time.
     pub(crate) static ROW_READS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -148,9 +150,12 @@ pub(crate) fn note_lanes() {
 }
 
 /// Count a streamed float level summed off the description of its pairs
-/// on this thread.
-pub(crate) fn note_described_sums() {
+/// on this thread, its `f` operand level stored where `stored`.
+pub(crate) fn note_described_sums(stored: bool) {
     DESCRIBED_SUMS.with(|b| b.set(b.get() + 1));
+    if stored {
+        STORED_SUMS.with(|b| b.set(b.get() + 1));
+    }
 }
 
 /// Whether this thread sums streamed float levels a cell at a time.

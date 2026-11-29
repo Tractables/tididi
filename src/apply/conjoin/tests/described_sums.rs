@@ -6,9 +6,9 @@
 //! conditioned and contradictory ones leave child grids with dead cells,
 //! which the row loop sums.
 
-use super::implicit::affine_function;
+use super::implicit::{affine_function, shuffled_function};
 use super::*;
-use super::{DESCRIBED_SUMS, FLOAT_ROWS, FloatRows};
+use super::{DESCRIBED_SUMS, FLOAT_ROWS, FloatRows, STORED_SUMS};
 use crate::diagram::{Arithmetic, LiteralWeights, RationalWeights, Weights};
 use crate::limits::{LimitConfig, StopAt, StopRules};
 use crate::test_helpers::{Lcg, rat, with_floor};
@@ -203,6 +203,36 @@ fn assert_described_sums_advance(msg: &str, f: impl FnOnce()) {
     let before = DESCRIBED_SUMS.with(std::cell::Cell::get);
     f();
     assert!(DESCRIBED_SUMS.with(std::cell::Cell::get) > before, "{msg}");
+}
+
+/// An `f` operand whose tables are written in a random order, which leaves
+/// its levels stored, against a `g` of another class whose levels are
+/// described: the summed levels over them are summed off `f`'s pairs and
+/// `g`'s description, as the row loop sums them. The operands are taken in
+/// both orders.
+#[test]
+fn stored_levels_against_described_ones_match_the_cells() {
+    let run = |n: u32, seed: u64| {
+        let mut rng = Lcg::new(seed);
+        let weights = Weights::new(weights(&mut rng, n, false), Arithmetic::ScaledFloat);
+        let vtree = Arc::new(Vtree::balanced(n).with_weights(weights).unwrap());
+        let home = crate::vtree::Home::unchecked(&vtree);
+        let eng = Engine::new();
+        let f = shuffled_function(&eng, &home, 2, 0, &mut rng);
+        let g = affine_function(&eng, &home, 2, 1, &mut rng);
+        let depth = n.ilog2() as usize + 1;
+        for h in 1..=depth {
+            same_both_ways(&[f.clone(), g.clone()], &targets_up_to(&vtree, h));
+            same_both_ways(&[g.clone(), f.clone()], &targets_up_to(&vtree, h));
+        }
+    };
+    let before = STORED_SUMS.with(std::cell::Cell::get);
+    run(128, 0x5d_0042);
+    with_floor(2, || run(16, 0x5d_0043));
+    assert!(
+        STORED_SUMS.with(std::cell::Cell::get) > before,
+        "no level was summed off a stored f level"
+    );
 }
 
 /// Complete levels, their child grids every cell's slot in cell order: the
