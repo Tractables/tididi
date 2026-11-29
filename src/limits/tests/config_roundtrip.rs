@@ -31,7 +31,8 @@ fn distinctive() -> (LimitConfig, Arc<AtomicU32>) {
         .with_memory_hooks(MemoryHooks::new(|_| {}, || 17, || Some(1 << 40), || {}))
         .with_conjunction_progress(true)
         .with_sparse_route(SparseRoute { sparsity: 3, min_grid: 5 })
-        .with_table_regions(Some(crate::limits::TableRegions::new(5, 7)));
+        .with_table_regions(Some(crate::limits::TableRegions::new(5, 7)))
+        .with_table_clock(Some(|| 11));
     (config, calls)
 }
 
@@ -51,6 +52,7 @@ fn every_setting_survives_install_and_reads_back_through_armed() {
         conjunction_progress: _,
         sparse_route: _,
         table_regions: _,
+        table_clock: _,
     } = &config;
 
     let lim = Limits::new();
@@ -63,6 +65,7 @@ fn every_setting_survives_install_and_reads_back_through_armed() {
     assert_eq!(back.conjunction_progress_enabled(), config.conjunction_progress_enabled());
     assert_eq!(back.sparse_route(), config.sparse_route());
     assert_eq!(back.table_regions(), config.table_regions());
+    assert_eq!(back.table_clock().map(|clock| clock()), Some(11));
 
     // The callback and the hooks are closures, so they are compared by effect.
     back.stop_callback()

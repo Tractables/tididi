@@ -17,7 +17,7 @@ use crate::diagram::{ChildDecoder, ChildPair, EncodedChildRef, LeafLabel, NodeId
 use crate::execution::Engine;
 use crate::limits::{Limits, OperationError, TableRegions};
 use crate::value::{Count, CountRead};
-use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
+use crate::vtree::{VarId, Vtree, VtreeIdx, VtreeNode};
 
 /// What one level contributes to a vector at its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,9 +101,9 @@ fn forced() -> bool {
 }
 
 /// The table roots the cut chooses (design 2.1): bottom-up from level
-/// headers, the topmost own node whose table would be smaller than the
-/// pairs and words it replaces.
-fn choose_roots(tdd: &Tdd, cap: u32, a: &[u32]) -> Vec<VtreeIdx> {
+/// headers, the topmost own node that the cut's factors of `knob` allow.
+fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32]) -> Vec<VtreeIdx> {
+    let (cap, scratch_factor, gain) = (knob.cap, u64::from(knob.scratch), u64::from(knob.gain));
     let vtree = &tdd.vtree;
     let n = vtree.num_nodes();
     let force = forced();
@@ -138,7 +138,7 @@ fn choose_roots(tdd: &Tdd, cap: u32, a: &[u32]) -> Vec<VtreeIdx> {
                 ok[i] = (1..=cap).contains(&a[i])
                     && summed[i]
                     && level.slot_count() > 0
-                    && (force || (below <= stay && tab < stay));
+                    && (force || (below <= stay.saturating_mul(scratch_factor) && tab.saturating_mul(gain) < stay));
                 size[i] = stay;
                 scratch[i] = below.max(tab);
             }
@@ -180,106 +180,431 @@ fn summed_count(tdd: &Tdd, c: VtreeIdx, side: EncodedChildRef) -> Option<u128> {
     }
 }
 
-/// An entry of the vectors a tabulation computes: `u64` first, `u128` where
-/// an entry passes it.
-trait Word: Copy + Default + Into<u128> + TryFrom<u128> {
-    const ONE: Self;
-    fn checked_mul(self, o: Self) -> Option<Self>;
-    /// `acc + a * b`, and whether it overflowed.
-    fn mul_add(acc: Self, a: Self, b: Self) -> (Self, bool);
-}
-
-impl Word for u64 {
-    const ONE: Self = 1;
-    #[inline]
-    fn checked_mul(self, o: Self) -> Option<Self> {
-        u64::checked_mul(self, o)
-    }
-    #[inline]
-    fn mul_add(acc: Self, a: Self, b: Self) -> (Self, bool) {
-        let (p, o1) = a.overflowing_mul(b);
-        let (s, o2) = acc.overflowing_add(p);
-        (s, o1 | o2)
-    }
-}
-
-impl Word for u128 {
-    const ONE: Self = 1;
-    #[inline]
-    fn checked_mul(self, o: Self) -> Option<Self> {
-        u128::checked_mul(self, o)
-    }
-    #[inline]
-    fn mul_add(acc: Self, a: Self, b: Self) -> (Self, bool) {
-        match a.checked_mul(b).and_then(|p| acc.checked_add(p)) {
-            Some(s) => (s, false),
-            None => (acc, true),
-        }
-    }
-}
-
 /// The vectors of every structural level under and at `t`, bottom-up; the
-/// entry of `t` is returned. `None` where an entry passes `W`.
-fn tabulate_at<W: Word>(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option<Vec<W>>, OperationError> {
-    let vtree = &tdd.vtree;
-    let mut vecs: Vec<Option<Vec<W>>> = Vec::new();
-    lim.reserve_exact(&mut vecs, vtree.num_nodes())?;
-    vecs.resize_with(vtree.num_nodes(), || None);
-    let order: Vec<VtreeIdx> = vtree.bottomup().filter(|&u| u == t || is_under(vtree, u, t)).collect();
-    let mut buf_l = Vec::new();
-    let mut buf_r = Vec::new();
-    for u in order {
+/// entry of `t` is returned. `None` where an entry passes `u128` or a slot
+/// of `t` denotes zero.
+fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option<Vec<u128>>, OperationError> {
+    let order = subtree_levels(tdd, t);
+    match tabulate_in::<u64>(tdd, lim, &order, t, a)? {
+        Tabulation::Done(v) => {
+            let mut out: Vec<u128> = Vec::new();
+            lim.reserve_exact(&mut out, v.len())?;
+            out.extend(v.into_iter().map(u128::from));
+            Ok(Some(out))
+        }
+        Tabulation::Refused => Ok(None),
+        Tabulation::Wide => match tabulate_in::<u128>(tdd, lim, &order, t, a)? {
+            Tabulation::Done(v) => Ok(Some(v)),
+            Tabulation::Refused | Tabulation::Wide => Ok(None),
+        },
+    }
+}
+
+/// The structural levels at and under `t`, children before parents.
+fn subtree_levels(tdd: &Tdd, t: VtreeIdx) -> Vec<VtreeIdx> {
+    let mut order = Vec::new();
+    let mut stack = vec![t];
+    while let Some(u) = stack.pop() {
         if kind(tdd, u) != Kind::Structural {
             continue;
         }
+        order.push(u);
+        let (l, r) = tdd.vtree.children(u);
+        stack.push(l);
+        stack.push(r);
+    }
+    order.reverse();
+    order
+}
+
+enum Tabulation<E> {
+    Done(Vec<E>),
+    /// Some value needs more than the entry type.
+    Wide,
+    /// An input past `u128`, an entry certainly past it, or a slot of the
+    /// root that denotes zero.
+    Refused,
+}
+
+/// Bounds on a node's vector, rounded: trusted past [`MARGIN`]. They decide
+/// a row's arithmetic before it runs and refuse a tabulation at the first
+/// row certainly past `u128`, so a refusal does not pay for the rest.
+#[derive(Clone, Copy)]
+struct Bound {
+    /// The sum of the entries.
+    sum: f64,
+    /// At least the largest entry.
+    hi: f64,
+    /// At most the largest entry.
+    lo: f64,
+}
+
+impl Bound {
+    fn exact(v: &[u128]) -> Bound {
+        let sum = v.iter().map(|&x| to_f64(x)).sum();
+        let hi = to_f64(v.iter().copied().max().unwrap_or(0));
+        Bound { sum, hi, lo: hi }
+    }
+}
+
+#[inline(always)]
+fn to_f64(x: u128) -> f64 {
+    match i64::try_from(x) {
+        Ok(x) => x as f64,
+        Err(_) => wide_to_f64(x),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wide_to_f64(x: u128) -> f64 {
+    x as f64
+}
+
+/// The larger of two bounds, neither NaN.
+#[inline(always)]
+fn larger(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// The relative error a rounded bound is trusted past: each rounding errs
+/// by at most `2^-53`, and a subtree under `2^31` pairs compounds fewer than
+/// `2^32` of them along any chain of sums and products.
+const MARGIN: f64 = 1.0 / (1u64 << 20) as f64;
+
+fn leaf_vector(label: LeafLabel) -> [u128; 2] {
+    match label {
+        LeafLabel::One => [1, 1],
+        LeafLabel::Pos => [0, 1],
+        LeafLabel::Neg => [1, 0],
+        LeafLabel::Zero => [0, 0],
+    }
+}
+
+/// An entry of a vector under tabulation: `u64` first, `u128` where an
+/// entry passes 64 bits.
+trait Entry: Copy + Default + PartialEq {
+    /// `2^bits`, past every entry.
+    const END: f64;
+    const ONE: Self;
+    fn of(x: u128) -> Option<Self>;
+    /// `slot + a * b`, or `None` on overflow.
+    fn mul_add(slot: Self, a: Self, b: Self) -> Option<Self>;
+    fn mul(a: Self, b: Self) -> Option<Self>;
+    /// Arithmetic a row bound has shown cannot overflow.
+    fn wmul(self, b: Self) -> Self;
+    fn wadd(self, b: Self) -> Self;
+    /// `self * b` for factors under `2^32`: one 32-bit multiply, which
+    /// vectorizes where a 64-bit one does not.
+    fn nmul(self, b: Self) -> Self;
+}
+
+impl Entry for u64 {
+    const END: f64 = 18446744073709551616.0;
+    const ONE: u64 = 1;
+    #[inline(always)]
+    fn nmul(self, b: u64) -> u64 {
+        u64::from(self as u32) * u64::from(b as u32)
+    }
+    fn of(x: u128) -> Option<u64> {
+        u64::try_from(x).ok()
+    }
+    #[inline(always)]
+    fn mul_add(slot: u64, a: u64, b: u64) -> Option<u64> {
+        a.checked_mul(b).and_then(|p| slot.checked_add(p))
+    }
+    fn mul(a: u64, b: u64) -> Option<u64> {
+        a.checked_mul(b)
+    }
+    #[inline(always)]
+    fn wmul(self, b: u64) -> u64 {
+        self.wrapping_mul(b)
+    }
+    #[inline(always)]
+    fn wadd(self, b: u64) -> u64 {
+        self.wrapping_add(b)
+    }
+}
+
+impl Entry for u128 {
+    const END: f64 = 340282366920938463463374607431768211456.0;
+    const ONE: u128 = 1;
+    #[inline(always)]
+    fn nmul(self, b: u128) -> u128 {
+        self.wrapping_mul(b)
+    }
+    fn of(x: u128) -> Option<u128> {
+        Some(x)
+    }
+    #[inline(always)]
+    fn mul_add(slot: u128, a: u128, b: u128) -> Option<u128> {
+        a.checked_mul(b).and_then(|p| slot.checked_add(p))
+    }
+    fn mul(a: u128, b: u128) -> Option<u128> {
+        a.checked_mul(b)
+    }
+    #[inline(always)]
+    fn wmul(self, b: u128) -> u128 {
+        self.wrapping_mul(b)
+    }
+    #[inline(always)]
+    fn wadd(self, b: u128) -> u128 {
+        self.wrapping_add(b)
+    }
+}
+
+/// A side of a pair under tabulation: a leaf's vector, a summed count, or a
+/// node of a structural level or table root.
+#[derive(Clone, Copy)]
+enum Side<E> {
+    Leaf(usize),
+    Scalar(E),
+    Node(usize),
+}
+
+/// The vectors of one child level while its parent is tabulated.
+struct Child<'a, E> {
+    c: VtreeIdx,
+    kind: Kind,
+    a: u32,
+    vecs: Option<&'a [E]>,
+    bounds: Option<&'a [Bound]>,
+}
+
+impl<'a, E: Entry> Child<'a, E> {
+    /// The side `side` names, `None` past the entry type, and its bound;
+    /// `None` past `u128`.
+    #[inline(always)]
+    fn side(&self, tdd: &Tdd, leaves: &[Bound; 3], side: EncodedChildRef) -> Option<(Option<Side<E>>, Bound)> {
+        match self.kind {
+            Kind::Live => {
+                let i = ChildDecoder::structural().node(side).idx();
+                Some((Some(Side::Leaf(i)), leaves[i]))
+            }
+            Kind::Summed => {
+                let x = summed_count(tdd, self.c, side)?;
+                let f = to_f64(x);
+                Some((E::of(x).map(Side::Scalar), Bound { sum: f, hi: f, lo: f }))
+            }
+            _ => {
+                let n = ChildDecoder::structural().node(side).idx();
+                let b = self.bounds.expect("a child's bounds come first")[n];
+                (!b.sum.is_nan()).then_some((Some(Side::Node(n)), b))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn vector<'s>(&'s self, leaves: &'s [[E; 2]; 3], side: &'s Side<E>) -> &'s [E] {
+        match side {
+            Side::Leaf(i) => &leaves[*i],
+            Side::Scalar(x) => std::slice::from_ref(x),
+            Side::Node(n) => &self.vecs.expect("a child's vectors come first")[n << self.a..(n + 1) << self.a],
+        }
+    }
+}
+
+/// One pass over the pairs at and under `t`, bottom-up: each row's bound
+/// first, from its pairs' sides, then its outer products, unchecked where
+/// the bound rules out overflow. Once a value needs more than `E`, the pass
+/// goes on with the bounds alone and ends `Wide`, unless they refuse: an
+/// entry past `u128` is often certain only near the root, and the bounds
+/// find it at a fraction of a tabulation's cost.
+fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeIdx, a: &[u32]) -> Result<Tabulation<E>, OperationError> {
+    let mut products = true;
+    let vtree = &tdd.vtree;
+    let n = vtree.num_nodes();
+    let mut vecs: Vec<Option<Vec<E>>> = Vec::new();
+    lim.reserve_exact(&mut vecs, n)?;
+    vecs.resize_with(n, || None);
+    let mut bounds: Vec<Option<Vec<Bound>>> = Vec::new();
+    lim.reserve_exact(&mut bounds, n)?;
+    bounds.resize_with(n, || None);
+    let pairs: u64 = order.iter().map(|u| tdd.levels[u.idx()].live_pairs() as u64).sum();
+    let trusted = pairs < 1 << 31;
+    let zero = E::default();
+    let leaves: [[E; 2]; 3] = std::array::from_fn(|i| leaf_vector(LeafLabel::from_idx(i)).map(|x| E::of(x).expect("0 and 1 fit")));
+    let leaf_bounds: [Bound; 3] = std::array::from_fn(|i| Bound::exact(&leaf_vector(LeafLabel::from_idx(i))));
+    let mut terms: Vec<(E, Side<E>, Side<E>)> = Vec::new();
+    for &u in order {
         let (l, r) = vtree.children(u);
-        let (al, ar) = (a[l.idx()], a[r.idx()]);
+        for c in [l, r] {
+            if kind(tdd, c) == Kind::Root && vecs[c.idx()].is_none() {
+                let Some((v, b)) = read_table::<E>(tdd, lim, c, a[c.idx()])? else { return Ok(Tabulation::Wide) };
+                vecs[c.idx()] = Some(v);
+                bounds[c.idx()] = Some(b);
+            }
+        }
         let au = a[u.idx()];
         let level = &tdd.levels[u.idx()];
         let width = level.slot_count();
-        let mut out: Vec<W> = Vec::new();
-        lim.try_resize(&mut out, width << au, W::default())?;
+        let mut out: Vec<E> = Vec::new();
+        if products {
+            lim.try_resize(&mut out, width << au, zero)?;
+        }
+        let mut node_bounds: Vec<Bound> = Vec::new();
+        lim.reserve_exact(&mut node_bounds, width)?;
         let column = level.pair_counts_column();
+        let spread = f64::from(au).exp2();
+        let child = |c: VtreeIdx| Child { c, kind: kind(tdd, c), a: a[c.idx()], vecs: vecs[c.idx()].as_deref(), bounds: bounds[c.idx()].as_deref() };
+        let (cl, cr) = (child(l), child(r));
         for i in 0..width {
-            let base = i << au;
+            let (mut sum, mut hi, mut factor, mut lo) = (0f64, 0f64, 0f64, 0f64);
+            terms.clear();
             for (pair, w) in level.counted_pairs_of_idx(i) {
                 let c = match column.map(|col| col.value(w)) {
-                    None => W::ONE,
-                    Some(CountRead::Fast(x)) => match W::try_from(x) {
-                        Ok(c) => c,
-                        Err(_) => return Ok(None),
-                    },
-                    Some(CountRead::Big(_)) => return Ok(None),
+                    None => 1u128,
+                    Some(CountRead::Fast(x)) => x,
+                    Some(CountRead::Big(_)) => return Ok(Tabulation::Refused),
                 };
-                if !child_vector(tdd, &vecs, l, al, pair.left, &mut buf_l)
-                    || !child_vector(tdd, &vecs, r, ar, pair.right, &mut buf_r)
-                {
-                    return Ok(None);
-                }
-                let mut over = false;
-                for (yl, &x) in buf_l.iter().enumerate() {
-                    if x.into() == 0 {
-                        continue;
+                let (Some(x), Some(z)) = (cl.side(tdd, &leaf_bounds, pair.left), cr.side(tdd, &leaf_bounds, pair.right)) else {
+                    return Ok(Tabulation::Refused);
+                };
+                let ((sx, x), (sz, z)) = (x, z);
+                let cf = to_f64(c);
+                sum += cf * x.sum * z.sum;
+                hi += cf * x.hi * z.hi;
+                factor = larger(factor, cf * larger(x.hi, z.hi));
+                lo = larger(lo, cf * x.lo * z.lo);
+                if products {
+                    match (E::of(c), sx, sz) {
+                        (Some(ce), Some(sx), Some(sz)) => lim.try_push(&mut terms, (ce, sx, sz))?,
+                        _ => products = false,
                     }
-                    let Some(cx) = c.checked_mul(x) else { return Ok(None) };
-                    let at = base | (yl << ar);
-                    for (o, &z) in out[at..at + buf_r.len()].iter_mut().zip(&buf_r) {
-                        let (v, f) = W::mul_add(*o, cx, z);
-                        *o = v;
-                        over |= f;
-                    }
-                }
-                if over {
-                    return Ok(None);
                 }
             }
+            let hi = hi.min(sum);
+            let lo = larger(lo, sum / spread) * (1.0 - MARGIN);
+            if trusted && lo >= E::END {
+                if lo >= u128::END {
+                    return Ok(Tabulation::Refused);
+                }
+                products = false;
+            }
+            // Counts are integers, so a sum of products is 0 exactly when
+            // every entry is.
+            if u == t && sum == 0.0 {
+                return Ok(Tabulation::Refused);
+            }
+            let row = if products { &mut out[i << au..(i + 1) << au] } else { &mut [] };
+            let narrow = factor * (1.0 + MARGIN) < 4294967296.0;
+            if trusted && larger(factor, hi) * (1.0 + MARGIN) < E::END {
+                if narrow {
+                    for (c, sx, sz) in &terms {
+                        outer::<E, true>(row, cl.vector(&leaves, sx), cr.vector(&leaves, sz), *c);
+                    }
+                } else {
+                    for (c, sx, sz) in &terms {
+                        outer::<E, false>(row, cl.vector(&leaves, sx), cr.vector(&leaves, sz), *c);
+                    }
+                }
+            } else {
+                for (c, sx, sz) in &terms {
+                    if !outer_checked(row, cl.vector(&leaves, sx), cr.vector(&leaves, sz), *c) {
+                        products = false;
+                        break;
+                    }
+                }
+            }
+            node_bounds.push(Bound { sum, hi, lo });
         }
         // The children's vectors are read by this level alone.
-        vecs[l.idx()] = None;
-        vecs[r.idx()] = None;
+        for c in [l, r] {
+            vecs[c.idx()] = None;
+            bounds[c.idx()] = None;
+        }
         vecs[u.idx()] = Some(out);
+        bounds[u.idx()] = Some(node_bounds);
     }
-    Ok(vecs[t.idx()].take())
+    if !products {
+        return Ok(Tabulation::Wide);
+    }
+    Ok(Tabulation::Done(vecs[t.idx()].take().expect("the root is tabulated")))
+}
+
+/// The vectors and bounds of table root `c`'s slots; `None` where a value
+/// fits `u128` but not the entry type. A slot holding a value past `u128`
+/// gets a NaN bound, so reading it refuses.
+#[allow(clippy::type_complexity)]
+fn read_table<E: Entry>(tdd: &Tdd, lim: &Limits, c: VtreeIdx, ac: u32) -> Result<Option<(Vec<E>, Vec<Bound>)>, OperationError> {
+    let tab = tdd.levels[c.idx()].table().expect("a table root");
+    let width = 1usize << ac;
+    let mut v: Vec<E> = Vec::new();
+    lim.reserve_exact(&mut v, tab.words.len())?;
+    let mut b: Vec<Bound> = Vec::new();
+    lim.reserve_exact(&mut b, tab.slots as usize)?;
+    let mut slot = vec![0u128; width];
+    for words in tab.words.chunks_exact(width) {
+        let mut big = false;
+        for (x, &w) in slot.iter_mut().zip(words) {
+            *x = match table_value(w, tab.wide.as_ref()) {
+                Count::Fast(y) => y,
+                Count::Big(_) => {
+                    big = true;
+                    0
+                }
+            };
+            let Some(e) = E::of(*x) else { return Ok(None) };
+            v.push(e);
+        }
+        b.push(if big { Bound { sum: f64::NAN, hi: f64::NAN, lo: f64::NAN } } else { Bound::exact(&slot) });
+    }
+    Ok(Some((v, b)))
+}
+
+/// `row += c * (l outer r)`, where the row's bound rules out overflow;
+/// with `NARROW`, every factor is also under `2^32`.
+#[inline(always)]
+fn outer<E: Entry, const NARROW: bool>(row: &mut [E], l: &[E], r: &[E], c: E) {
+    let mul = |a: E, b: E| if NARROW { a.nmul(b) } else { a.wmul(b) };
+    match (l.len(), r.len()) {
+        (_, 1) => axpy::<E, NARROW>(row, l, mul(c, r[0])),
+        (1, _) => axpy::<E, NARROW>(row, r, mul(c, l[0])),
+        (_, 2) => {
+            let (r0, r1) = (r[0], r[1]);
+            for (o, &x) in row.chunks_exact_mut(2).zip(l) {
+                let s = mul(c, x);
+                o[0] = o[0].wadd(mul(s, r0));
+                o[1] = o[1].wadd(mul(s, r1));
+            }
+        }
+        (_, w) => {
+            for (o, &x) in row.chunks_exact_mut(w).zip(l) {
+                axpy::<E, NARROW>(o, r, mul(c, x));
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn axpy<E: Entry, const NARROW: bool>(row: &mut [E], v: &[E], s: E) {
+    if s == E::default() {
+        return;
+    }
+    if s == E::ONE {
+        for (o, &x) in row.iter_mut().zip(v) {
+            *o = o.wadd(x);
+        }
+        return;
+    }
+    for (o, &x) in row.iter_mut().zip(v) {
+        *o = o.wadd(if NARROW { s.nmul(x) } else { s.wmul(x) });
+    }
+}
+
+/// `row += c * (l outer r)` with every step checked; false on overflow.
+fn outer_checked<E: Entry>(row: &mut [E], l: &[E], r: &[E], c: E) -> bool {
+    for (o, &x) in row.chunks_exact_mut(r.len()).zip(l) {
+        if x == E::default() {
+            continue;
+        }
+        let Some(cx) = E::mul(c, x) else { return false };
+        for (slot, &z) in o.iter_mut().zip(r) {
+            let Some(v) = E::mul_add(*slot, cx, z) else { return false };
+            *slot = v;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_under(vtree: &Vtree, mut u: VtreeIdx, t: VtreeIdx) -> bool {
@@ -290,48 +615,6 @@ pub(crate) fn is_under(vtree: &Vtree, mut u: VtreeIdx, t: VtreeIdx) -> bool {
         u = p;
     }
     false
-}
-
-/// Fill `out` with the vector `side` names in child level `c`; false where
-/// a value passes `W`.
-fn child_vector<W: Word>(tdd: &Tdd, vecs: &[Option<Vec<W>>], c: VtreeIdx, ac: u32, side: EncodedChildRef, out: &mut Vec<W>) -> bool {
-    out.clear();
-    let word = |x: u128| W::try_from(x).ok();
-    match kind(tdd, c) {
-        Kind::Live => {
-            let v: [u128; 2] = match LeafLabel::from_idx(ChildDecoder::structural().node(side).idx()) {
-                LeafLabel::One => [1, 1],
-                LeafLabel::Pos => [0, 1],
-                LeafLabel::Neg => [1, 0],
-                LeafLabel::Zero => [0, 0],
-            };
-            out.extend(v.map(|x| word(x).expect("0 and 1 are words")));
-        }
-        Kind::Summed => match summed_count(tdd, c, side).and_then(word) {
-            Some(x) => out.push(x),
-            None => return false,
-        },
-        Kind::Structural => {
-            let n = ChildDecoder::structural().node(side).idx();
-            let v = vecs[c.idx()].as_ref().expect("a child's vectors come first");
-            out.extend_from_slice(&v[n << ac..(n + 1) << ac]);
-        }
-        Kind::Root => {
-            let tab = tdd.levels[c.idx()].table().expect("a table root");
-            let n = ChildDecoder::structural().node(side).idx();
-            for &w in &tab.words[n << ac..(n + 1) << ac] {
-                match table_value(w, tab.wide.as_ref()) {
-                    Count::Fast(x) => match word(x) {
-                        Some(x) => out.push(x),
-                        None => return false,
-                    },
-                    Count::Big(_) => return false,
-                }
-            }
-        }
-        Kind::Under => unreachable!("an own node under a table root is read through its root"),
-    }
-    true
 }
 
 fn hash_words(words: &[u64]) -> u64 {
@@ -359,12 +642,11 @@ impl Interner {
 
     /// The slot of `v`, its words appended where new; `None` for the zero
     /// vector.
-    pub(crate) fn intern<W: Into<u128> + Copy>(&mut self, lim: &Limits, v: &[W]) -> Result<Option<u32>, OperationError> {
+    pub(crate) fn intern(&mut self, lim: &Limits, v: &[u128]) -> Result<Option<u32>, OperationError> {
         let start = self.words.len();
         lim.reserve(&mut self.words, v.len())?;
         let mut zero = true;
         for &x in v {
-            let x: u128 = x.into();
             zero &= x == 0;
             let w = table_word(lim, &mut self.wide, Count::from_u128(x))?;
             self.words.push(w);
@@ -435,39 +717,30 @@ impl Tdd {
     }
 }
 
-/// A tabulation's vectors, in the narrowest entry that held them.
-enum Wide {
-    Narrow(Vec<u64>),
-    Wide(Vec<u128>),
-}
-
 /// What one tabulation pass did.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Tabulated {
-    pub(crate) roots: usize,
+    pub(crate) roots: u64,
     pub(crate) pairs: u64,
     pub(crate) words: u64,
+    /// Nodes at the roots before interning, and slots after it.
+    pub(crate) nodes: u64,
+    pub(crate) slots: u64,
+    /// Of `pairs`, those [`Limits::in_expanded_range`] holds.
+    pub(crate) reexpanded: u64,
 }
 
 /// The tabulation pass of the reduction driver: convert the subtrees the
 /// cut chooses. A subtree whose entries pass `u128` or that holds a node
 /// denoting zero is left as it is.
 pub(crate) fn tabulate(eng: &Engine, tdd: &mut Tdd, knob: TableRegions) -> Result<Tabulated, OperationError> {
-    let i0 = crate::limits::instructions::now();
-    let done = tabulate_counted(eng, tdd, knob);
-    let di = crate::limits::instructions::now().wrapping_sub(i0);
-    eng.limits().note_tables(|s| s.tabulate_instructions += di);
-    done
-}
-
-fn tabulate_counted(eng: &Engine, tdd: &mut Tdd, knob: TableRegions) -> Result<Tabulated, OperationError> {
     let mut done = Tabulated::default();
     if !tdd.has_marginal_level() || tdd.is_zero() || tdd.is_one() {
         return Ok(done);
     }
     let lim = eng.limits();
     let a = live_counts(tdd);
-    for t in choose_roots(tdd, knob.cap, &a) {
+    for t in choose_roots(tdd, knob, &a) {
         // A table is optional: a refused reservation skips it, and every
         // fallible step comes before the root's first write.
         match tabulate_root(tdd, lim, t, &a, &mut done) {
@@ -479,48 +752,56 @@ fn tabulate_counted(eng: &Engine, tdd: &mut Tdd, knob: TableRegions) -> Result<T
 }
 
 fn tabulate_root(tdd: &mut Tdd, lim: &Limits, t: VtreeIdx, a: &[u32], done: &mut Tabulated) -> Result<(), OperationError> {
-    let got = match tabulate_at::<u64>(tdd, lim, t, a)? {
-        Some(v) => Some(Wide::Narrow(v)),
-        None => tabulate_at::<u128>(tdd, lim, t, a)?.map(Wide::Wide),
-    };
-    let Some(v) = got else { return Ok(()) };
+    let Some(v) = tabulate_at(tdd, lim, t, a)? else { return Ok(()) };
     let width = 1usize << a[t.idx()];
     let n = tdd.levels[t.idx()].slot_count();
     let mut interner = Interner::new(width);
     let mut remap: Vec<u32> = Vec::new();
     lim.reserve_exact(&mut remap, n)?;
     for i in 0..n {
-        let slot = match &v {
-            Wide::Narrow(v) => interner.intern(lim, &v[i * width..(i + 1) * width])?,
-            Wide::Wide(v) => interner.intern(lim, &v[i * width..(i + 1) * width])?,
-        };
-        match slot {
+        match interner.intern(lim, &v[i * width..(i + 1) * width])? {
             Some(s) => remap.push(s),
             None => return Ok(()),
         }
     }
     #[cfg(debug_assertions)]
     let before = tdd.model_count();
-    let replaced = replaced_pairs(tdd, t);
+    let (replaced, reexpanded) = replaced_pairs(tdd, lim, t);
     tdd.levels.forget_pair_total();
     tdd.merge_level_nodes(lim, t, &remap)?;
     clear_under(tdd, t);
     done.roots += 1;
     done.pairs += replaced;
+    done.reexpanded += reexpanded;
     done.words += interner.words.len() as u64;
+    done.nodes += n as u64;
+    done.slots += (interner.words.len() / width) as u64;
     tdd.levels[t.idx()].become_table(interner.into_state());
     #[cfg(debug_assertions)]
     assert_eq!(before, tdd.model_count(), "tabulation at {} changed the count", t.idx());
     Ok(())
 }
 
-/// The pairs at structural levels at and under `t`.
-fn replaced_pairs(tdd: &Tdd, t: VtreeIdx) -> u64 {
-    tdd.vtree
-        .bottomup()
-        .filter(|&u| (u == t || is_under(&tdd.vtree, u, t)) && kind(tdd, u) == Kind::Structural)
-        .map(|u| tdd.levels[u.idx()].live_pairs() as u64)
-        .sum()
+/// The pairs at structural levels at and under `t`, and of them those at
+/// levels [`Limits::in_expanded_range`] holds.
+fn replaced_pairs(tdd: &Tdd, lim: &Limits, t: VtreeIdx) -> (u64, u64) {
+    let home = tdd.vtree.link_home();
+    let (mut all, mut again) = (0, 0);
+    for u in subtree_levels(tdd, t) {
+        let pairs = tdd.levels[u.idx()].live_pairs() as u64;
+        all += pairs;
+        if let Some(home) = home
+            && lim.in_expanded_range(home_address(home), &home.rank_range(tdd.vtree.home_node(u)))
+        {
+            again += pairs;
+        }
+    }
+    (all, again)
+}
+
+/// Equal for every vtree on one home.
+fn home_address(home: &crate::vtree::Home) -> usize {
+    std::ptr::from_ref::<Vtree>(home) as usize
 }
 
 /// Drop the slots of each table root its parent no longer references,
@@ -649,11 +930,13 @@ pub(crate) fn touched_roots(f: &Tdd, g: &Tdd) -> Vec<VtreeIdx> {
 }
 
 /// `f` with the tables a conjunction with `g` reads expanded, cloned only
-/// where it has one, and the tables it leaves counted as carried.
+/// where it has one, and the tables it leaves counted as carried. The
+/// conjunction sums the variables `summable` names, none where `None`.
 pub(crate) fn expanded_against<'a>(
     lim: &Limits,
     f: std::borrow::Cow<'a, Tdd>,
     g: &Tdd,
+    summable: Option<&dyn Fn(VarId) -> bool>,
 ) -> Result<std::borrow::Cow<'a, Tdd>, OperationError> {
     if !f.has_tables() {
         return Ok(f);
@@ -665,9 +948,75 @@ pub(crate) fn expanded_against<'a>(
         return Ok(f);
     }
     lim.note_tables(|s| s.expanded_for_operand += roots.len() as u64);
+    let keep = lim.table_regions().map_or(16, |k| k.keep);
+    for &t in &roots {
+        let words = f.levels[t.idx()].table().map_or(0, |tab| tab.words.len() as u64);
+        let test = route_test(&f, g, t, summable, keep);
+        lim.note_tables(|s| match test {
+            RouteTest::Held => {
+                s.route_held += 1;
+                s.route_held_words += words;
+            }
+            RouteTest::Region => s.route_region_words += words,
+            RouteTest::Wide => s.route_wide_words += words,
+            RouteTest::Out => s.route_out_words += words,
+        });
+    }
     let mut f = f.into_owned();
     expand_roots(lim, &mut f, &roots)?;
     Ok(std::borrow::Cow::Owned(f))
+}
+
+/// Design 2.2's conditions for the table route at table root `t` of `f`
+/// against `g`, the first that fails.
+enum RouteTest {
+    Held,
+    /// `g` has a region or a table under the node over its leaves in `t`.
+    Region,
+    /// More than 16 variables in all.
+    Wide,
+    /// More than `keep` of them not summed.
+    Out,
+}
+
+/// Which of design 2.2's conditions held for the table route at `t`
+/// ([`RouteTest`]), `g` having a leaf under `t`.
+fn route_test(f: &Tdd, g: &Tdd, t: VtreeIdx, summable: Option<&dyn Fn(VarId) -> bool>, keep: u32) -> RouteTest {
+    let (fv, gv) = (&f.vtree, &g.vtree);
+    let Some(home) = fv.link_home() else { return RouteTest::Region };
+    let r = home.rank_range(fv.home_node(t));
+    let leaves: Vec<VtreeIdx> = gv
+        .bottomup()
+        .filter(|&l| gv.node(l).is_leaf())
+        .filter(|&l| {
+            let q = home.rank_range(gv.home_node(l));
+            q.start < r.end && r.start < q.end
+        })
+        .collect();
+    let Some(&first) = leaves.first() else { return RouteTest::Held };
+    let tg = leaves.iter().fold(first, |a, &b| gv.lca(a, b));
+    let blocked = gv.bottomup().any(|u| {
+        (u == tg || is_under(gv, u, tg)) && (gv.node(u).is_region() || matches!(kind(g, u), Kind::Root | Kind::Under))
+    });
+    if blocked {
+        return RouteTest::Region;
+    }
+    let mut vars: Vec<VarId> = fv
+        .bottomup()
+        .filter(|&u| is_under(fv, u, t) && kind(f, u) == Kind::Live)
+        .map(|u| fv.leaf_var(u))
+        .chain(leaves.iter().filter(|&&l| kind(g, l) == Kind::Live).map(|&l| gv.leaf_var(l)))
+        .collect();
+    vars.sort_unstable();
+    vars.dedup();
+    if vars.len() > 16 {
+        return RouteTest::Wide;
+    }
+    let out = vars.iter().filter(|&&v| !summable.is_some_and(|s| s(v))).count();
+    if out > keep as usize {
+        return RouteTest::Out;
+    }
+    RouteTest::Held
 }
 
 /// Before a sum-out over `maximal` (as [`crate::marginal::sum_out`] takes
@@ -751,10 +1100,12 @@ pub(crate) fn expand_roots(lim: &Limits, tdd: &mut Tdd, roots: &[VtreeIdx]) -> R
     if roots.is_empty() {
         return Ok(0);
     }
-    let i0 = crate::limits::instructions::now();
+    let start = lim.table_clock();
+    if let Some(home) = tdd.vtree.link_home() {
+        lim.note_expanded_ranges(home_address(home), roots.iter().map(|&t| home.rank_range(tdd.vtree.home_node(t))));
+    }
     let done = expand_roots_counted(lim, tdd, roots);
-    let di = crate::limits::instructions::now().wrapping_sub(i0);
-    lim.note_tables(|s| s.expand_instructions += di);
+    lim.record_table_ticks(start, crate::limits::TableWork::Expansion);
     done
 }
 

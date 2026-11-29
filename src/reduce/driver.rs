@@ -174,7 +174,9 @@ impl<'a> Reduction<'a> {
         #[cfg(debug_assertions)]
         check(self.tdd, "prune_slots");
         if self.eng.limits().table_regions().is_some() || self.tdd.has_tables() {
+            let start = self.eng.limits().table_clock();
             crate::diagram::tdd::tables::prune_table_slots(self.eng.limits(), self.tdd)?;
+            self.eng.limits().record_table_ticks(start, crate::limits::TableWork::Tabulation);
         }
         let structural = !self.marginal();
         for level in &mut self.tdd.levels {
@@ -289,8 +291,17 @@ impl<'a> Reduction<'a> {
         if !crate::diagram::tdd::tables::tables_allowed(self.tdd) {
             return Err(OperationError::TablesUnsupported);
         }
+        let start = self.eng.limits().table_clock();
         let done = crate::diagram::tdd::tables::tabulate(self.eng, self.tdd, knob)?;
-        self.eng.limits().record_tabulated(done.roots as u64, done.pairs, done.words);
+        self.eng.limits().record_table_ticks(start, crate::limits::TableWork::Tabulation);
+        self.eng.limits().note_tables(|s| {
+            s.roots += done.roots;
+            s.tabulated_pairs += done.pairs;
+            s.tabulated_words += done.words;
+            s.root_nodes += done.nodes;
+            s.root_slots += done.slots;
+            s.reexpanded_pairs += done.reexpanded;
+        });
         Ok(())
     }
 

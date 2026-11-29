@@ -271,14 +271,30 @@ fn read_counts<'a, 'b>(
 }
 
 /// `f` and `g` with the tables each reads of the other expanded
-/// ([`crate::diagram::tdd::tables::expanded_against`]).
-fn tables_against<'f, 'g>(eng: &Engine, f: Cow<'f, Tdd>, g: Cow<'g, Tdd>) -> Result<(Cow<'f, Tdd>, Cow<'g, Tdd>), OperationError> {
+/// ([`crate::diagram::tdd::tables::expanded_against`]), for a conjunction
+/// summing what `summable` names.
+fn tables_against<'f, 'g>(
+    eng: &Engine,
+    f: Cow<'f, Tdd>,
+    g: Cow<'g, Tdd>,
+    summable: Option<&dyn Fn(VarId) -> bool>,
+) -> Result<(Cow<'f, Tdd>, Cow<'g, Tdd>), OperationError> {
     if !f.has_tables() && !g.has_tables() {
         return Ok((f, g));
     }
-    let f = crate::diagram::tdd::tables::expanded_against(eng.limits(), f, &g)?;
-    let g = crate::diagram::tdd::tables::expanded_against(eng.limits(), g, &f)?;
+    let f = crate::diagram::tdd::tables::expanded_against(eng.limits(), f, &g, summable)?;
+    let g = crate::diagram::tdd::tables::expanded_against(eng.limits(), g, &f, summable)?;
     Ok((f, g))
+}
+
+/// Run `conj`, a conjunction with a table operand, on the table clock.
+fn table_clocked<T>(eng: &Engine, conj: impl FnOnce() -> Result<T, OperationError>) -> Result<T, OperationError> {
+    let lim = eng.limits();
+    let start = lim.table_clock();
+    let done = conj();
+    lim.note_tables(|s| s.table_conjunctions += 1);
+    lim.record_table_ticks(start, crate::limits::TableWork::Conjunction);
+    done
 }
 
 /// [`Engine::and`] after its entry, for operands each owned or borrowed
@@ -870,8 +886,14 @@ impl crate::Engine {
     /// [`OperationError::OutputCap`] when an installed limit refuses the work.
     pub fn and<'f, 'g>(&self, f: impl Into<Cow<'f, Tdd>>, g: impl Into<Cow<'g, Tdd>>) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        let (f, g) = tables_against(self, f.into(), g.into())?;
-        conjoin_either(self, f, g)
+        let (f, g) = (f.into(), g.into());
+        if !f.has_tables() && !g.has_tables() {
+            return conjoin_either(self, f, g);
+        }
+        table_clocked(self, || {
+            let (f, g) = tables_against(self, f, g, None)?;
+            conjoin_either(self, f, g)
+        })
     }
 
     /// Run [`Engine::and`], giving both operands back unchanged when it is
@@ -978,8 +1000,14 @@ impl crate::Engine {
         summable: impl Fn(VarId) -> bool,
     ) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        let (f, g) = tables_against(self, f.into(), g.into())?;
-        marginalizing_where(self, f, g, &summable)
+        let (f, g) = (f.into(), g.into());
+        if !f.has_tables() && !g.has_tables() {
+            return marginalizing_where(self, f, g, &summable);
+        }
+        table_clocked(self, || {
+            let (f, g) = tables_against(self, f, g, Some(&summable))?;
+            marginalizing_where(self, f, g, &summable)
+        })
     }
 
     /// Count the models of `f ∧ g` without keeping the conjunction.
@@ -1030,8 +1058,10 @@ impl crate::Engine {
         }
         if f.has_tables() || g.has_tables() {
             // The counting sweep reads no table level.
-            let (f, g) = tables_against(self, Cow::Owned(f), Cow::Owned(g))?;
-            return self.model_count(&marginalizing_where(self, f, g, &summable)?);
+            return table_clocked(self, || {
+                let (f, g) = tables_against(self, Cow::Owned(f), Cow::Owned(g), Some(&summable))?;
+                self.model_count(&marginalizing_where(self, f, g, &summable)?)
+            });
         }
         let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
         let vtree = Arc::clone(f.vtree());

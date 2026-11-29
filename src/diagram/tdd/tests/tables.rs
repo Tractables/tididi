@@ -319,6 +319,61 @@ fn refused_expansion_or_fold_keeps_the_diagram() {
     assert!(refused > 0);
 }
 
+/// An entry that needs every level's nodes refuses a table diagram
+/// naming a table root.
+#[test]
+fn structure_entries_name_a_table() {
+    let eng = Engine::new();
+    let (_, _, t) = clause_table(&eng, 12);
+    let root = t.table_roots()[0];
+    assert_eq!(eng.negate(&t).unwrap_err(), crate::OperationError::TableLevel(root));
+    assert_eq!(eng.or(t.clone(), t).unwrap_err(), crate::OperationError::TableLevel(root));
+}
+
+/// The cut's factors: gain 1 allows every root gain 4 does.
+#[test]
+fn a_looser_gain_keeps_the_tables() {
+    let (mut strict, mut loose) = (0, 0);
+    for seed in 0..40 {
+        let eng = Engine::new();
+        let (_, f, summed, _) = case(&eng, seed);
+        let mut s = f.clone();
+        eng.marginalize(&mut s, |v| summed.contains(&v)).unwrap();
+        if !super::tables_allowed(&s) || !s.has_marginal_level() {
+            continue;
+        }
+        let a = super::live_counts(&s);
+        let four = super::choose_roots(&s, TableRegions::new(8, 10), &a);
+        let one = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 1), &a);
+        let covered = |t: crate::vtree::VtreeIdx| one.iter().any(|&u| u == t || super::is_under(&s.vtree, t, u));
+        assert!(four.iter().all(|&t| covered(t)), "seed {seed}");
+        strict += four.len();
+        loose += one.len();
+    }
+    assert!(loose >= strict, "{loose} roots at gain 1, {strict} at gain 4");
+}
+
+/// The counters: slots after interning at most the nodes before it; an
+/// operand expansion counted once by the route's conditions; a
+/// conjunction with a table operand counted.
+#[test]
+fn table_counters_add_up() {
+    let eng = Engine::new();
+    let (home, _, t) = clause_table(&eng, 12);
+    let s0 = eng.limits().table_stats();
+    assert!(s0.root_slots > 0 && s0.root_slots <= s0.root_nodes);
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let lit = eng.clause(&home, [2]).unwrap();
+    eng.and(&t, &lit).unwrap();
+    let s = eng.limits().table_stats();
+    let routed = |s: &crate::limits::TableStats| s.route_held_words + s.route_region_words + s.route_wide_words + s.route_out_words;
+    assert_eq!(s.expanded_for_operand - s0.expanded_for_operand, 1);
+    assert_eq!(routed(&s) - routed(&s0), s.expanded_words - s0.expanded_words);
+    assert_eq!(s.route_held - s0.route_held, 1, "a literal over two live leaves");
+    assert_eq!(s.table_conjunctions - s0.table_conjunctions, 1);
+    assert!(s.reexpanded_pairs <= s.tabulated_pairs);
+}
+
 /// An expanded table whose words reach 2^31 and more, as the narrower
 /// operand of a conjunction that sums its root: the counts of the
 /// table-free run, in both operand orders.

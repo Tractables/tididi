@@ -144,7 +144,7 @@ impl Tdd {
     /// Require pair structure or an implicit leaf label at a valid level index.
     pub(crate) fn require_structure_at(&self, level: VtreeIdx) -> Result<(), crate::OperationError> {
         if self.levels[level.idx()].is_marginal() {
-            return Err(crate::OperationError::MarginalLevel(level));
+            return Err(self.structure_refusal(level));
         }
         Ok(())
     }
@@ -152,8 +152,18 @@ impl Tdd {
     /// Require every level's structure before an operation complements the diagram.
     pub(crate) fn require_structure(&self) -> Result<(), crate::OperationError> {
         match self.levels.first_marginal() {
-            Some(level) => Err(crate::OperationError::MarginalLevel(level)),
+            Some(level) => Err(self.structure_refusal(level)),
             None => Ok(()),
+        }
+    }
+
+    /// The refusal of an entry that needs structure at summed-out `level`:
+    /// a table diagram's names a table root, as every table has a summed
+    /// level under it.
+    fn structure_refusal(&self, level: VtreeIdx) -> crate::OperationError {
+        match self.table_roots().first() {
+            Some(&t) => crate::OperationError::TableLevel(t),
+            None => crate::OperationError::MarginalLevel(level),
         }
     }
 

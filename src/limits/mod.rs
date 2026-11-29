@@ -12,7 +12,6 @@
 
 mod error;
 pub(crate) mod growth;
-pub(crate) mod instructions;
 mod memory;
 mod meters;
 mod poll;
@@ -133,10 +132,18 @@ pub struct TableRegions {
     pub cap: u32,
     /// The most live variables a table keeps through a conjunction.
     pub keep: u32,
+    /// A subtree becomes a table only where the widest vectors a
+    /// tabulation of it holds are at most `scratch` times the pairs and
+    /// words it replaces.
+    pub scratch: u32,
+    /// A subtree becomes a table only where `gain` times its words are
+    /// under the pairs and words it replaces.
+    pub gain: u32,
 }
 
 impl TableRegions {
-    /// Tables of at most `cap` live variables, kept up to `keep`.
+    /// Tables of at most `cap` live variables, kept up to `keep`, with
+    /// `scratch` and `gain` 4.
     ///
     /// # Panics
     ///
@@ -144,7 +151,21 @@ impl TableRegions {
     #[must_use]
     pub const fn new(cap: u32, keep: u32) -> TableRegions {
         assert!(cap >= 1 && cap <= 16 && keep >= cap && keep <= 16, "table caps out of range");
-        TableRegions { cap, keep }
+        // Gain 2 made tables that cost more to make than they saved on a
+        // model-counting benchmark; scratch 1 missed subtrees whose lower
+        // levels hold about as many words as the subtree has pairs.
+        TableRegions { cap, keep, scratch: 4, gain: 4 }
+    }
+
+    /// These table regions with the cut's factors `scratch` and `gain`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either is 0.
+    #[must_use]
+    pub const fn with_cut(self, scratch: u32, gain: u32) -> TableRegions {
+        assert!(scratch >= 1 && gain >= 1, "table cut factors out of range");
+        TableRegions { scratch, gain, ..self }
     }
 }
 
@@ -176,13 +197,47 @@ pub struct TableStats {
     pub folded: u64,
     /// Tables a sum-out folded in part, staying tables.
     pub folded_inside: u64,
-    /// User instructions in tabulation (zero unless the `testing` feature
-    /// reads a counter).
-    pub tabulate_instructions: u64,
-    /// User instructions in the table route.
-    pub route_instructions: u64,
-    /// User instructions in expansion.
-    pub expand_instructions: u64,
+    /// Nodes at the roots of `roots`, before equal vectors were merged.
+    pub root_nodes: u64,
+    /// Slots of those roots after equal vectors were merged.
+    pub root_slots: u64,
+    /// Of `tabulated_pairs`, pairs at or under a table root that the last
+    /// operation expanding a table expanded.
+    pub reexpanded_pairs: u64,
+    /// Of `expanded_for_operand`, tables where the table route's conditions
+    /// held: the other operand has no region and no table under the node
+    /// over its variables in the table, the table's and its variables number
+    /// at most 16, and those the conjunction does not sum at most `keep`.
+    pub route_held: u64,
+    /// Words of the tables counted in `route_held`.
+    pub route_held_words: u64,
+    /// Words of the tables where the route's conditions failed on a region
+    /// or a table of the other operand.
+    pub route_region_words: u64,
+    /// Words of the tables where they failed on more than 16 variables.
+    pub route_wide_words: u64,
+    /// Words of the tables where they failed on more than `keep` variables
+    /// left unsummed.
+    pub route_out_words: u64,
+    /// Conjunctions with a table operand.
+    pub table_conjunctions: u64,
+    /// Ticks of the table clock ([`LimitConfig::with_table_clock`]) spent
+    /// choosing, making and compacting tables.
+    pub tabulation_ticks: u64,
+    /// Ticks of the table clock spent expanding tables.
+    pub expansion_ticks: u64,
+    /// Ticks of the table clock spent in conjunctions with a table operand,
+    /// their expansions and tabulations included.
+    pub conjunction_ticks: u64,
+}
+
+/// Which work a span of the table clock is booked to
+/// ([`Limits::record_table_ticks`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TableWork {
+    Tabulation,
+    Expansion,
+    Conjunction,
 }
 
 impl TableStats {
@@ -198,9 +253,18 @@ impl TableStats {
         routed: 0,
         folded: 0,
         folded_inside: 0,
-        tabulate_instructions: 0,
-        route_instructions: 0,
-        expand_instructions: 0,
+        root_nodes: 0,
+        root_slots: 0,
+        reexpanded_pairs: 0,
+        route_held: 0,
+        route_held_words: 0,
+        route_region_words: 0,
+        route_wide_words: 0,
+        route_out_words: 0,
+        table_conjunctions: 0,
+        tabulation_ticks: 0,
+        expansion_ticks: 0,
+        conjunction_ticks: 0,
     };
 }
 
@@ -237,6 +301,7 @@ pub struct LimitConfig {
     conjunction_progress: bool,
     sparse_route: SparseRoute,
     table_regions: Option<TableRegions>,
+    table_clock: Option<fn() -> u64>,
 }
 
 impl LimitConfig {
@@ -381,6 +446,15 @@ impl LimitConfig {
         self
     }
 
+    /// Set or clear the clock read around table work, whose differences
+    /// [`TableStats`] sums; none by default. Any monotone counter serves,
+    /// an instruction counter included.
+    #[must_use]
+    pub fn with_table_clock(mut self, clock: Option<fn() -> u64>) -> LimitConfig {
+        self.table_clock = clock;
+        self
+    }
+
     /// Set when conjunction levels take the sparse route.
     #[must_use]
     pub fn with_sparse_route(mut self, route: SparseRoute) -> LimitConfig {
@@ -454,6 +528,13 @@ impl LimitConfig {
     pub fn table_regions(&self) -> Option<TableRegions> {
         self.table_regions
     }
+
+    /// The table clock set, if any ([`Self::with_table_clock`]).
+    #[must_use]
+    #[inline]
+    pub fn table_clock(&self) -> Option<fn() -> u64> {
+        self.table_clock
+    }
 }
 
 /// Active resource limits and work measurements for one engine.
@@ -485,7 +566,14 @@ pub struct Limits {
     conjunction: Cell<Option<ConjunctionProgress>>,
     sparse_route: Cell<SparseRoute>,
     table_regions: Cell<Option<TableRegions>>,
+    table_clock: Cell<Option<fn() -> u64>>,
     table_stats: Cell<TableStats>,
+    /// The operation serial, advanced at each outermost operation.
+    op_serial: Cell<u64>,
+    /// The home rank ranges of the table roots the last operation that
+    /// expanded tables expanded: that operation's serial, its home's
+    /// address, the ranges.
+    expanded_ranges: RefCell<(u64, usize, Vec<std::ops::Range<u32>>)>,
     memory_hooks: RefCell<MemoryHooks>,
     /// Whether `memory_hooks` holds hooks, set with it: a reservation with
     /// none reads this flag and leaves the `RefCell` alone.
@@ -555,7 +643,10 @@ impl Limits {
             conjunction: Cell::new(None),
             sparse_route: Cell::new(SparseRoute::DEFAULT),
             table_regions: Cell::new(None),
+            table_clock: Cell::new(None),
             table_stats: Cell::new(TableStats::ZERO),
+            op_serial: Cell::new(0),
+            expanded_ranges: RefCell::new((0, 0, Vec::new())),
             memory_hooks: RefCell::new(MemoryHooks::NONE),
             hooked: Cell::new(false),
             vas_limit: Cell::new(None),
@@ -595,19 +686,45 @@ impl Limits {
         self.table_stats.get()
     }
 
-    pub(crate) fn record_tabulated(&self, roots: u64, pairs: u64, words: u64) {
-        let mut s = self.table_stats.get();
-        s.roots += roots;
-        s.tabulated_pairs += pairs;
-        s.tabulated_words += words;
-        self.table_stats.set(s);
-    }
-
     /// Change the table statistics.
     pub(crate) fn note_tables(&self, edit: impl FnOnce(&mut TableStats)) {
         let mut s = self.table_stats.get();
         edit(&mut s);
         self.table_stats.set(s);
+    }
+
+    /// The table clock now, if one is set.
+    pub(crate) fn table_clock(&self) -> Option<u64> {
+        self.table_clock.get().map(|clock| clock())
+    }
+
+    /// Book the table clock since `start` ([`Self::table_clock`]) to `work`.
+    pub(crate) fn record_table_ticks(&self, start: Option<u64>, work: TableWork) {
+        let (Some(start), Some(now)) = (start, self.table_clock()) else { return };
+        let d = now.saturating_sub(start);
+        self.note_tables(|s| match work {
+            TableWork::Tabulation => s.tabulation_ticks += d,
+            TableWork::Expansion => s.expansion_ticks += d,
+            TableWork::Conjunction => s.conjunction_ticks += d,
+        });
+    }
+
+    /// Record `ranges`, home rank ranges on the home at address `home`, as
+    /// expanded by this operation; ranges a previous operation recorded go.
+    pub(crate) fn note_expanded_ranges(&self, home: usize, ranges: impl Iterator<Item = std::ops::Range<u32>>) {
+        let mut rec = self.expanded_ranges.borrow_mut();
+        let serial = self.op_serial.get();
+        if rec.0 != serial || rec.1 != home {
+            *rec = (serial, home, Vec::new());
+        }
+        rec.2.extend(ranges);
+    }
+
+    /// Whether home rank range `r` on the home at address `home` lies in a
+    /// range [`Self::note_expanded_ranges`] holds.
+    pub(crate) fn in_expanded_range(&self, home: usize, r: &std::ops::Range<u32>) -> bool {
+        let rec = self.expanded_ranges.borrow();
+        rec.1 == home && rec.2.iter().any(|q| q.start <= r.start && r.end <= q.end)
     }
 
     pub(crate) fn record_expanded(&self, roots: u64, words: u64) {
@@ -629,6 +746,7 @@ impl Limits {
             conjunction_progress: self.conjunction_progress.get(),
             sparse_route: self.sparse_route.get(),
             table_regions: self.table_regions.get(),
+            table_clock: self.table_clock.get(),
         }
     }
 
@@ -675,6 +793,7 @@ impl Limits {
         self.conjunction_progress.set(set.conjunction_progress);
         self.sparse_route.set(set.sparse_route);
         self.table_regions.set(set.table_regions);
+        self.table_clock.set(set.table_clock);
         self.hooked.set(!set.memory_hooks.is_none());
         self.memory_hooks.replace(set.memory_hooks);
         self.vas_limit.set(None);
@@ -773,6 +892,7 @@ impl Limits {
     pub(crate) fn begin_operation(&self) -> OperationScope<'_> {
         if self.op_depth.get() == 0 {
             self.zero_operation_meters();
+            self.op_serial.set(self.op_serial.get() + 1);
         }
         self.op_depth.set(self.op_depth.get() + 1);
         OperationScope { lim: self }
