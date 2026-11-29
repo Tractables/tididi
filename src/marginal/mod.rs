@@ -137,6 +137,14 @@ pub(crate) fn finished(
 /// not summed out yet, restore the marginal invariants at all of them and, on
 /// a projection, make every one that is summed out a region.
 pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result<(), OperationError> {
+    let kept;
+    let maximal = match f.has_tables() {
+        true => {
+            kept = crate::diagram::tdd::tables::sum_out_tables(eng, f, maximal)?;
+            &kept[..]
+        }
+        false => maximal,
+    };
     let vtree = std::sync::Arc::clone(&f.vtree);
     // The weighted fold reads no coefficient.
     if vtree.weights().is_some() && f.has_pair_counts() {
@@ -177,8 +185,6 @@ pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result
 /// summed-out level that is not a region is refused.
 pub(crate) fn marginalize(eng: &Engine, f: &mut Tdd, summable: &dyn Fn(VarId) -> bool) -> Result<(), OperationError> {
     let _op = eng.limits().enter()?;
-    // Until the fold reads tables, a summing pass meets none.
-    crate::diagram::tdd::tables::expand_tables_in(eng.limits(), f)?;
     if let Some(home) = f.vtree.home() {
         if !f.has_marginal_level() {
             trim(eng, f, &home, None, &[])?;

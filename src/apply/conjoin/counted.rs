@@ -80,7 +80,8 @@ pub(crate) fn unread_at(f: &Tdd, g: &Tdd, targets: VtreeMask<'_>, t: VtreeIdx) -
 /// unweighted and `g`'s level has none: the sweep folds them into the
 /// level's values where it streams the level as the row operand, and
 /// writes them as copies at the level's build where it does not, which
-/// needs the operand owned.
+/// needs the operand owned. A borrowed `f` with a coefficient of 2^31 or
+/// more there is cloned to keep it, as copies cannot write it.
 ///
 /// # Errors
 ///
@@ -91,8 +92,20 @@ pub(super) fn expand_unread<'a>(
     g: &Tdd,
     targets: VtreeMask<'_>,
 ) -> Result<Cow<'a, Tdd>, OperationError> {
-    let owned = matches!(f, Cow::Owned(_));
     let unweighted = f.weight_table().is_none() && g.weight_table().is_none();
+    let vtree = Arc::clone(f.vtree());
+    let internal = vtree.internal_bottomup_slice();
+    let wide = unweighted
+        && internal.iter().any(|&t| {
+            targets.contains(t.idx())
+                && f.levels[t.idx()].pair_counts_column().is_some_and(|c| c.has_wide())
+                && g.levels[t.idx()].pair_counts_column().is_none()
+        });
+    let f = match f {
+        Cow::Borrowed(b) if wide => Cow::Owned(b.clone()),
+        f => f,
+    };
+    let owned = matches!(f, Cow::Owned(_));
     let unread = |f: &Tdd, t: VtreeIdx| {
         f.levels[t.idx()].pair_counts_column().is_some()
             && match unread_at(f, g, targets, t) {
@@ -101,8 +114,6 @@ pub(super) fn expand_unread<'a>(
                 Some(_) => true,
             }
     };
-    let vtree = Arc::clone(f.vtree());
-    let internal = vtree.internal_bottomup_slice();
     if !internal.iter().any(|&t| unread(&f, t)) {
         return Ok(f);
     }

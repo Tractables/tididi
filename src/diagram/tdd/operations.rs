@@ -720,7 +720,8 @@ impl Tdd {
     /// # Errors
     ///
     /// Returns [`OperationError::IncompatibleWeights`] for weighted marginal
-    /// levels, [`OperationError::OverBudget`] when a column's allocation is
+    /// levels, [`OperationError::TableLevel`] for a diagram with tables,
+    /// [`OperationError::OverBudget`] when a column's allocation is
     /// refused, and [`OperationError::Stopped`] on cancellation. On error the
     /// diagram keeps whatever counts it kept before. Runs on this diagram's
     /// execution context; use
@@ -798,8 +799,9 @@ impl Tdd {
     /// # Errors
     ///
     /// Returns [`OperationError::IncompatibleWeights`] for weighted marginal
-    /// levels, [`OperationError::OverBudget`] if an allocation is refused,
-    /// or [`OperationError::Stopped`] on cancellation.
+    /// levels, [`OperationError::TableLevel`] for a diagram with tables,
+    /// [`OperationError::OverBudget`] if an allocation is refused, or
+    /// [`OperationError::Stopped`] on cancellation.
     pub fn node_counts_u128(&self) -> Result<Vec<Vec<u128>>, OperationError> {
         self.context_arc().run(|eng| eng.node_counts_u128(self))
     }

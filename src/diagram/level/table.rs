@@ -66,6 +66,12 @@ impl TableLane {
     pub(crate) fn len(&self) -> usize {
         self.values.len()
     }
+
+    /// The bytes a copy holds: each value twice, in the list and as a key
+    /// of the index, and its word. A big value's digits are not counted.
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        (self.values.len() * (2 * std::mem::size_of::<Count>() + std::mem::size_of::<u64>())) as u64
+    }
 }
 
 /// The value of a table word.

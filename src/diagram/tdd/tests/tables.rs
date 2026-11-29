@@ -24,10 +24,11 @@ fn case(eng: &Engine, seed: u64) -> (Home, Tdd, Vec<VarId>, u32) {
 
 /// Forced tables over random sums on counted homes: the same counts,
 /// the invariants, and after expansion the same count at every pinned
-/// assignment.
+/// assignment and the fusion records of the levels outside the tables.
 #[test]
 fn forced_tables_match_the_table_free_run() {
     let mut with_tables = 0;
+    let mut kept_records = 0;
     for seed in 0..400 {
         let eng = Engine::new();
         let (home, f, summed, n) = case(&eng, seed);
@@ -49,6 +50,13 @@ fn forced_tables_match_the_table_free_run() {
         with_tables += 1;
         let expanded = eng.expand_tables(tabled.clone()).unwrap();
         assert!(!expanded.has_tables());
+        let roots = tabled.table_roots();
+        for t in tabled.vtree.bottomup() {
+            if roots.iter().all(|&r| r != t && !super::is_under(&tabled.vtree, t, r)) {
+                assert_eq!(expanded.dirty.is_fused(t.0), tabled.dirty.is_fused(t.0), "seed {seed}: record of level {}", t.0);
+                kept_records += usize::from(tabled.dirty.is_fused(t.0));
+            }
+        }
         assert_eq!(expanded.model_count().unwrap(), plain.model_count().unwrap(), "seed {seed}: expanded count");
         let mut rng = Lcg::new(seed);
         for _ in 0..4 {
@@ -63,4 +71,284 @@ fn forced_tables_match_the_table_free_run() {
         }
     }
     assert!(with_tables > 20, "only {with_tables} cases made a table");
+    assert!(kept_records > 0, "no fusion record outside a table");
+}
+
+/// One step of a chain: the conjunction of `f` with clause `c` by `op`,
+/// summing what `summable` names.
+fn step(eng: &Engine, f: &Tdd, c: &Tdd, op: u64, summable: &dyn Fn(VarId) -> bool) -> Tdd {
+    match op {
+        0 | 1 => eng.and_marginalizing_where(f, c, summable).unwrap(),
+        2 => eng.and_marginalizing_where(c, f, summable).unwrap(),
+        3 => {
+            let mut out = eng.and(f, c).unwrap();
+            eng.marginalize(&mut out, summable).unwrap();
+            out
+        }
+        _ => eng.and(c, f).unwrap(),
+    }
+}
+
+/// Forced tables through random chains of summing conjunctions,
+/// conjunctions, sum-outs, reductions and trims: after every step the same
+/// count as the table-free run, and at the end the same count at
+/// pinned assignments of the live variables.
+#[test]
+fn forced_table_chains_match_the_table_free_run() {
+    let mut kept = 0;
+    let (mut carried, mut folded, mut routed) = (0, 0, 0);
+    for seed in 0..300 {
+        let eng = Engine::new();
+        let mut rng = Lcg::new(seed ^ 0x7ab1_e5c4);
+        let n = 4 + rng.below(11) as u32;
+        let home = Home::counted(Vtree::random(n, seed)).unwrap();
+        let clauses: Vec<Vec<i32>> = (0..2 + rng.below(u64::from(n) * 2))
+            .map(|_| {
+                (0..1 + rng.below(3))
+                    .map(|_| {
+                        let v = 1 + rng.below(u64::from(n)) as i32;
+                        if rng.coin() { v } else { -v }
+                    })
+                    .collect()
+            })
+            .collect();
+        let chosen: Vec<bool> = (0..=n).map(|_| rng.below(3) != 0).collect();
+        let mut last = vec![0usize; n as usize + 1];
+        for (k, c) in clauses.iter().enumerate() {
+            for &l in c {
+                last[l.unsigned_abs() as usize] = k;
+            }
+        }
+        let mut plain = Tdd::one(&home);
+        let mut tabled = Tdd::one(&home);
+        for (k, lits) in clauses.iter().enumerate() {
+            let c = eng.clause(&home, lits.clone()).unwrap();
+            let summable = |v: VarId| chosen[v.0 as usize] && last[v.0 as usize] <= k;
+            let op = rng.below(6);
+            plain = step(&eng, &plain, &c, op, &summable);
+            {
+                let _force = super::force_tables();
+                let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+                tabled = step(&eng, &tabled, &c, op, &summable);
+                eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
+                if rng.coin() {
+                    eng.trim(&mut tabled, &home).unwrap();
+                }
+            }
+            super::check_tables(&tabled).unwrap_or_else(|e| panic!("seed {seed} step {k}: {e}"));
+            assert_eq!(tabled.model_count().unwrap(), plain.model_count().unwrap(), "seed {seed} step {k}: model count");
+            assert_eq!(eng.is_sat(&tabled).unwrap(), eng.is_sat(&plain).unwrap(), "seed {seed} step {k}: satisfiable");
+        }
+        kept += usize::from(tabled.has_tables());
+        let s = eng.limits().table_stats();
+        (carried, folded, routed) = (carried + s.carried, folded + s.folded + s.folded_inside, routed + s.routed);
+        let summed = |v: u32| chosen[v as usize];
+        let mut rng = Lcg::new(seed);
+        for _ in 0..4 {
+            let mut cube = Tdd::one(&home);
+            for v in (1..=n).filter(|&v| !summed(v)) {
+                let lit = if rng.coin() { v as i32 } else { -(v as i32) };
+                cube = eng.and(&cube, eng.clause(&home, [lit]).unwrap()).unwrap();
+            }
+            let x = eng.and(&tabled, &cube).unwrap().model_count().unwrap();
+            let y = eng.and(&plain, &cube).unwrap().model_count().unwrap();
+            assert_eq!(x, y, "seed {seed}: pinned count");
+        }
+    }
+    eprintln!("chains: {kept} kept, {carried} carried, {folded} folded, {routed} routed");
+    assert!(kept > 10, "only {kept} chains ended with a table");
+    assert!(carried > 100 && folded > 5, "{carried} carried, {folded} folded");
+}
+
+/// Run `pass` on copies of `f` with its first reserve refused, then its
+/// second, and on, until one is granted with the refusal pending. Every
+/// attempt must succeed with the invariants (unnamed slots allowed: `f`
+/// is not reduced) and the count of `f`.
+/// Answers the attempts that changed less than the unrefused run did.
+fn sweep_table_pass(eng: &Engine, f: &Tdd, pass: &dyn Fn(&mut Tdd) -> Result<(), crate::OperationError>) -> u32 {
+    let want = f.model_count().unwrap();
+    let mut full = f.clone();
+    pass(&mut full).unwrap();
+    let mut skipped = 0;
+    for n in 0u32.. {
+        let mut s = f.clone();
+        eng.refuse_nth_reserve(n);
+        let got = pass(&mut s);
+        let pending = eng.limits().refusal_pending();
+        eng.limits().grant_every_reserve();
+        got.unwrap_or_else(|e| panic!("reserve {n}: {e:?}"));
+        super::check_tables_with(&s, false).unwrap_or_else(|e| panic!("reserve {n}: {e}"));
+        assert_eq!(s.model_count().unwrap(), want, "reserve {n}: model count");
+        if pending {
+            break;
+        }
+        skipped += u32::from(s.table_words() != full.table_words());
+    }
+    skipped
+}
+
+/// A refused reservation in tabulation or in the slot prune skips that
+/// table: the pass goes through with the same count, a skipped prune
+/// leaving its slots for the next reduction.
+#[test]
+fn refused_table_work_is_skipped() {
+    let knob = TableRegions::new(8, 10);
+    let (mut tabulated, mut pruned) = (0, 0);
+    for seed in 0..80 {
+        let eng = Engine::new();
+        let (home, f, summed, n) = case(&eng, seed);
+        let _force = super::force_tables();
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(knob)));
+        let mut s = f.clone();
+        eng.marginalize(&mut s, |v| summed.contains(&v)).unwrap();
+        if !super::tables_allowed(&s) {
+            continue;
+        }
+        tabulated += sweep_table_pass(&eng, &s, &|t| super::tabulate(&eng, t, knob).map(|_| ()));
+        eng.reduce(&mut s, crate::reduce::ReductionPlan::default()).unwrap();
+        if !s.has_tables() {
+            continue;
+        }
+        let Some(v) = (1..=n).find(|&v| !summed.contains(&VarId(v))) else { continue };
+        let lit = eng.clause(&home, [v as i32]).unwrap();
+        let g = eng.and(&s, &lit).unwrap();
+        pruned += sweep_table_pass(&eng, &g, &|t| super::prune_table_slots(eng.limits(), t));
+    }
+    assert!(tabulated > 10 && pruned > 0, "{tabulated} tabulations and {pruned} prunes skipped");
+}
+
+/// The clause over `n` variables on a linear counted home with variables
+/// 4 to `n` summed: without tables, and with them forced (a table over
+/// two live leaves).
+fn clause_table(eng: &Engine, n: u32) -> (Home, Tdd, Tdd) {
+    let home = Home::counted(Vtree::linear(n)).unwrap();
+    let f = eng.clause(&home, (1..=n as i32).collect::<Vec<i32>>()).unwrap();
+    let mut plain = f.clone();
+    eng.marginalize(&mut plain, |v| v.0 >= 4).unwrap();
+    let mut t = f;
+    {
+        let _force = super::force_tables();
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+        eng.marginalize(&mut t, |v| v.0 >= 4).unwrap();
+        eng.reduce(&mut t, crate::reduce::ReductionPlan::default()).unwrap();
+    }
+    assert!(t.has_tables());
+    (home, plain, t)
+}
+
+/// `and_model_count` with a table operand counts the conjunction, the
+/// other operand touching the table or not, in both orders.
+#[test]
+fn and_model_count_reads_tables() {
+    let eng = Engine::new();
+    let (home, plain, t) = clause_table(&eng, 34);
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    for (lit, sum) in [(3, 0), (1, 0), (-3, 2), (2, 2), (1, 1)] {
+        let c = eng.clause(&home, [lit]).unwrap();
+        let s = |v: VarId| v.0 == sum;
+        let want = eng.and(&plain, &c).map(|mut p| {
+            eng.marginalize(&mut p, s).unwrap();
+            p.model_count().unwrap()
+        });
+        let want = want.unwrap();
+        assert_eq!(eng.and_model_count(t.clone(), c.clone(), s).unwrap(), want, "{lit} summing {sum}");
+        assert_eq!(eng.and_model_count(c, t.clone(), s).unwrap(), want, "{lit} summing {sum}, swapped");
+    }
+}
+
+/// The readers that keep a column per level refuse a table diagram
+/// instead of reading a table level's nodes.
+#[test]
+fn column_readers_refuse_tables() {
+    use crate::query::{PinSemantics, Retention};
+    let eng = Engine::new();
+    let (_, _, t) = clause_table(&eng, 34);
+    let table = |e: crate::OperationError| matches!(e, crate::OperationError::TableLevel(_));
+    assert!(eng.counter_with(&t, Retention::Frontier, PinSemantics::Evidence).is_err_and(table));
+    assert!(eng.node_counts_u128(&t).is_err_and(table));
+    let mut s = t.clone();
+    assert!(eng.attach_level_counts(&mut s).is_err_and(table));
+    assert_eq!(s.model_count().unwrap(), t.model_count().unwrap());
+}
+
+/// `restrict_to_care` reads a table diagram as its expansion. Twelve
+/// variables keep every word below the copies an expansion can write.
+#[test]
+fn restrict_to_care_reads_tables() {
+    use crate::apply::RestrictionOutcome;
+    let eng = Engine::new();
+    let (home, plain, t) = clause_table(&eng, 12);
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    for lits in [[1, 2], [-1, -3], [3, 3]] {
+        let care = eng.clause(&home, lits).unwrap();
+        let want = eng.and(&plain, &care).unwrap().model_count().unwrap();
+        let got = match eng.restrict_to_care(t.clone(), &care) {
+            Ok(RestrictionOutcome::Unchanged(g) | RestrictionOutcome::Shrunk(g)) => eng.and(&g, &care).unwrap().model_count().unwrap(),
+            Ok(RestrictionOutcome::Unsatisfiable(_)) => 0u32.into(),
+            Err(e) => panic!("{lits:?}: {e:?}"),
+        };
+        assert_eq!(got, want, "care {lits:?}");
+    }
+}
+
+/// A sum-out refused while it expands or folds a table leaves a diagram
+/// that holds the invariants and counts as before: summing out keeps a
+/// counted diagram's model count.
+#[test]
+fn refused_expansion_or_fold_keeps_the_diagram() {
+    let eng = Engine::new();
+    let (_, _, t) = clause_table(&eng, 12);
+    let want = t.model_count().unwrap();
+    let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+    let mut refused = 0;
+    for sum in [&|v: VarId| v.0 == 2, &|v: VarId| v.0 == 3, &|v: VarId| v.0 == 2 || v.0 == 3] as [&dyn Fn(VarId) -> bool; 3] {
+        for n in 0u32.. {
+            let mut s = t.clone();
+            eng.refuse_nth_reserve(n);
+            let got = eng.marginalize(&mut s, sum);
+            let pending = eng.limits().refusal_pending();
+            eng.limits().grant_every_reserve();
+            refused += u32::from(got.is_err());
+            super::check_tables_with(&s, false).unwrap_or_else(|e| panic!("reserve {n}: {e}"));
+            assert_eq!(s.model_count().unwrap(), want, "reserve {n}: model count");
+            if pending {
+                break;
+            }
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// An expanded table whose words reach 2^31 and more, as the narrower
+/// operand of a conjunction that sums its root: the counts of the
+/// table-free run, in both operand orders.
+#[test]
+fn wide_expanded_words_fold_when_summed() {
+    let eng = Engine::new();
+    let n = 38u32;
+    let home = Home::counted(Vtree::linear(n)).unwrap();
+    let all: Vec<i32> = (1..=n as i32).collect();
+    let f = eng.clause(&home, all).unwrap();
+    let tail = |v: VarId| v.0 > 3;
+    let mut plain = f.clone();
+    eng.marginalize(&mut plain, tail).unwrap();
+    let mut tabled = f;
+    {
+        let _force = super::force_tables();
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8, 10))));
+        eng.marginalize(&mut tabled, tail).unwrap();
+        eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
+    }
+    assert!(tabled.has_tables());
+    let expanded = eng.expand_tables(tabled).unwrap();
+    let mut wider = Tdd::one(&home);
+    for c in [[1, 2], [-1, 3], [2, -3], [-2, 3]] {
+        wider = eng.and(&wider, eng.clause(&home, c).unwrap()).unwrap();
+    }
+    let everything = |_: VarId| true;
+    for (a, b) in [(&wider, &expanded), (&expanded, &wider)] {
+        let x = eng.and_marginalizing_where(a, b, everything).unwrap().model_count().unwrap();
+        let y = eng.and_marginalizing_where(&wider, &plain, everything).unwrap().model_count().unwrap();
+        assert_eq!(x, y);
+    }
 }

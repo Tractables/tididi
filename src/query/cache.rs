@@ -225,6 +225,9 @@ impl<Q: CachedQuery> QueryCache<Q> {
         let lim = eng.limits();
         let _op = lim.enter()?;
         Q::admit(tdd)?;
+        if tdd.has_tables() && let Some(&t) = tdd.table_roots().first() {
+            return Err(OperationError::TableLevel(t));
+        }
         let mut cols = Vec::new();
         lim.reserve_exact(&mut cols, tdd.vtree.num_nodes())?;
         cols.resize_with(tdd.vtree.num_nodes(), Q::Col::default);

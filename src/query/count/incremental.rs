@@ -270,8 +270,9 @@ impl Tdd {
     ///
     /// # Errors
     ///
-    /// Returns [`OperationError::IncompatibleWeights`] for weighted marginal levels
-    /// or [`OperationError::OverBudget`] if counter storage cannot be reserved.
+    /// Returns [`OperationError::IncompatibleWeights`] for weighted marginal levels,
+    /// [`OperationError::TableLevel`] for a diagram with tables, or
+    /// [`OperationError::OverBudget`] if counter storage cannot be reserved.
     pub fn counter(&self) -> Result<ModelCounter<'_>, OperationError> {
         self.counter_with(Retention::All, PinSemantics::Evidence)
     }

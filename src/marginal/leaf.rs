@@ -11,8 +11,8 @@ use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 /// directly into the parent's leaf-side refs.
 ///
 /// A leaf's marginal count is fixed by its label (One→2, Pos/Neg→1, Zero→0), so
-/// it always fits `ValueRef::Inline` and the leaf's store stays empty;
-/// `become_marginal(vec![], None)` only flips the `is_marginal()` signal.
+/// it fits `ValueRef::Inline`; the leaf's store holds only the products of a
+/// counted parent's coefficients and a count that do not fit inline.
 /// Rewriting Pos and Neg to the same `Inline(1)` makes the parent's `(·,x)` and
 /// `(·,¬x)` branches structurally equal, so the contraction and pair-fusion
 /// passes merge the now-twin parent nodes.
@@ -37,8 +37,9 @@ pub(crate) fn marginalize_leaf_inline(
     }
     // The inline range must hold the largest leaf count (One→2).
     const _: () = assert!(crate::diagram::MARGINAL_INLINE_MAX >= 2);
+    let mut store = Vec::new();
     if let Some((parent, side)) = structural_parent(&tdd.levels, vtree, leaf) {
-        let scaled = scaled_leaf_counts(lim, &tdd.levels[parent.idx()], side)?;
+        let scaled = scaled_leaf_counts(lim, &tdd.levels[parent.idx()], side, &mut store)?;
         tdd.rewrite_level(parent, |plevel| {
             inline_leaf_refs_at_parent(lim, plevel, side)?;
             if plevel.pair_counts_column().is_some() {
@@ -48,32 +49,49 @@ pub(crate) fn marginalize_leaf_inline(
             Ok::<(), OperationError>(())
         })?;
     }
-    // Flip the reader/apply signal; the store stays empty (all counts are inline
-    // at the parent).
-    tdd.levels[leaf.idx()].become_marginal(Vec::new(), None);
+    tdd.levels[leaf.idx()].become_marginal(store, None);
     Ok(())
 }
 
 /// The arena slot of each pair of `plevel` with a coefficient above 1, with
-/// the inline reference to its leaf's count times that coefficient, the
-/// value the pair names once the leaf is summed out.
+/// the reference to its leaf's count times that coefficient, the value the
+/// pair names once the leaf is summed out: inline, or a slot of `store`, the
+/// summed leaf's counts, where the product does not fit inline.
 ///
 /// # Errors
 ///
-/// `Err(OperationError::OverBudget)` where some product does not fit
-/// inline: the leaf's store stays empty, and writing that pair as copies
-/// takes at least 2^29 of them.
-fn scaled_leaf_counts(lim: &Limits, plevel: &TddLevel, side: ChildSide) -> Result<Vec<(usize, u32)>, OperationError> {
+/// `Err(OperationError::OverBudget)` when a product does not fit a fast
+/// count, or `lim` refuses the lists.
+fn scaled_leaf_counts(
+    lim: &Limits,
+    plevel: &TddLevel,
+    side: ChildSide,
+    store: &mut Vec<u128>,
+) -> Result<Vec<(usize, u32)>, OperationError> {
     let mut scaled = Vec::new();
     if plevel.pair_counts_column().is_none() {
         return Ok(scaled);
     }
+    let mut slots = rustc_hash::FxHashMap::default();
     for (slot, pair, c) in plevel.counted_slots() {
         let label = side.pick(pair.left, pair.right).0;
         debug_assert!(label <= 2, "a pair names a leaf label");
         let crate::value::CountRead::Fast(c) = c else { return Err(OperationError::OverBudget) };
-        let Some(raw) = leaf_count(LeafLabel::from_idx(label as usize)).checked_mul(c).and_then(ValueRef::inline_raw) else {
-            return Err(OperationError::OverBudget);
+        let v = leaf_count(LeafLabel::from_idx(label as usize))
+            .checked_mul(c)
+            .filter(|&v| v != crate::value::COUNT_OVERFLOW)
+            .ok_or(OperationError::OverBudget)?;
+        let raw = match ValueRef::inline_raw(v) {
+            Some(raw) => raw,
+            None => match slots.get(&v) {
+                Some(&at) => ValueRef::slot_raw(at),
+                None => {
+                    let at = lim.next_slot(store.len())?;
+                    lim.try_push(store, v)?;
+                    slots.insert(v, at);
+                    ValueRef::slot_raw(at)
+                }
+            },
         };
         lim.try_push(&mut scaled, (slot, raw))?;
     }

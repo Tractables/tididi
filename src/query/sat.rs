@@ -16,10 +16,11 @@ impl Engine {
         if f.is_one() { return Ok(true); }
         let out_vtree = f.output.vtree;
         let out_level = &f.levels[out_vtree.idx()];
-        if f.vtree.node(out_vtree).is_leaf() || out_level.is_marginal() { return Ok(true); }
-        // With every marginal value read as satisfiable, no stored node is
-        // unsatisfiable, so the output node decides. Conditioning asks before
-        // its reduction, when a node it emptied may still be stored.
+        if f.vtree.node(out_vtree).is_leaf() || out_level.is_marginal() || out_level.is_table() { return Ok(true); }
+        // A table holds no zero vector. With every marginal value read as
+        // satisfiable, no stored node is unsatisfiable, so the output node
+        // decides. Conditioning asks before its reduction, when a node it
+        // emptied may still be stored.
         let out_i = f.output.local.idx();
         Ok(out_level.counted_pairs_of_idx(out_i).next().is_some())
     }

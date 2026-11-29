@@ -12,6 +12,7 @@
 
 mod error;
 pub(crate) mod growth;
+pub(crate) mod instructions;
 mod memory;
 mod meters;
 mod poll;
@@ -162,6 +163,45 @@ pub struct TableStats {
     pub expansions: u64,
     /// Words those tables held.
     pub expanded_words: u64,
+    /// Of `expansions`, tables a conjunction's other operand had a leaf
+    /// under, where the table route did not run.
+    pub expanded_for_operand: u64,
+    /// Of `expansions`, tables a sum-out folded only part of.
+    pub expanded_for_sum: u64,
+    /// Tables a conjunction carried to its result unread.
+    pub carried: u64,
+    /// Tables a conjunction's table route built.
+    pub routed: u64,
+    /// Tables a sum-out folded to a count column.
+    pub folded: u64,
+    /// Tables a sum-out folded in part, staying tables.
+    pub folded_inside: u64,
+    /// User instructions in tabulation (zero unless the `testing` feature
+    /// reads a counter).
+    pub tabulate_instructions: u64,
+    /// User instructions in the table route.
+    pub route_instructions: u64,
+    /// User instructions in expansion.
+    pub expand_instructions: u64,
+}
+
+impl TableStats {
+    const ZERO: TableStats = TableStats {
+        roots: 0,
+        tabulated_pairs: 0,
+        tabulated_words: 0,
+        expansions: 0,
+        expanded_words: 0,
+        expanded_for_operand: 0,
+        expanded_for_sum: 0,
+        carried: 0,
+        routed: 0,
+        folded: 0,
+        folded_inside: 0,
+        tabulate_instructions: 0,
+        route_instructions: 0,
+        expand_instructions: 0,
+    };
 }
 
 /// Resource limits and callbacks to install together on an engine.
@@ -515,7 +555,7 @@ impl Limits {
             conjunction: Cell::new(None),
             sparse_route: Cell::new(SparseRoute::DEFAULT),
             table_regions: Cell::new(None),
-            table_stats: Cell::new(TableStats { roots: 0, tabulated_pairs: 0, tabulated_words: 0, expansions: 0, expanded_words: 0 }),
+            table_stats: Cell::new(TableStats::ZERO),
             memory_hooks: RefCell::new(MemoryHooks::NONE),
             hooked: Cell::new(false),
             vas_limit: Cell::new(None),
@@ -560,6 +600,13 @@ impl Limits {
         s.roots += roots;
         s.tabulated_pairs += pairs;
         s.tabulated_words += words;
+        self.table_stats.set(s);
+    }
+
+    /// Change the table statistics.
+    pub(crate) fn note_tables(&self, edit: impl FnOnce(&mut TableStats)) {
+        let mut s = self.table_stats.get();
+        edit(&mut s);
         self.table_stats.set(s);
     }
 

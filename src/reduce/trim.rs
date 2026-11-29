@@ -741,7 +741,11 @@ pub(crate) fn trim(eng: &Engine, f: &mut Tdd, home: &Home, dropped: Option<&[Vtr
                 Kind::Region if vtree.node(t).is_region() => lim.try_push(&mut regions, vtree.region_at(t))?,
                 Kind::Region if vtree.node(t).is_leaf() => lim.try_push(&mut regions, vtree.folded_region(t))?,
                 Kind::Region => {
-                    collapse.binary_search(&t).map_err(|_| OperationError::MarginalLevel(t))?;
+                    // Under a table root the level's values are in the table.
+                    let in_table = vtree.node(t).parent().is_some_and(|p| f.levels[p.idx()].is_table());
+                    if !in_table {
+                        collapse.binary_search(&t).map_err(|_| OperationError::MarginalLevel(t))?;
+                    }
                     lim.try_push(&mut regions, vtree.folded_region(t))?;
                 }
                 Kind::LeafChain(side) | Kind::LevelChain(side) => lim.try_push(&mut stack, child(&vtree, t, side))?,
@@ -769,6 +773,12 @@ pub(crate) fn trim(eng: &Engine, f: &mut Tdd, home: &Home, dropped: Option<&[Vtr
         lim.try_push(&mut walk, (root, own.root()))?;
         while let Some((top, u)) = walk.pop() {
             let end = shape.end(&vtree, top);
+            // A chain ending at a table root would rebuild the table level
+            // from pairs it does not hold, or put it at the output.
+            if top != end && f.levels[end.idx()].is_table() {
+                crate::diagram::tdd::tables::expand_roots(lim, f, &[end])?;
+                continue 'read;
+            }
             // A dropped level above a leaf owes its work to the level whose
             // references it became.
             let above = match shape.kind[end.idx()] {

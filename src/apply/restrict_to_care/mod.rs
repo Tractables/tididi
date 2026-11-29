@@ -123,7 +123,7 @@ impl RestrictionOutcome {
 
 /// Restrict a non-false `f` to `care`.
 fn restrict_prepared(eng: &Engine, f: Tdd, care: &Tdd) -> Result<RestrictionOutcome, OperationError> {
-    if !f.has_pair_counts() && !care.has_pair_counts() {
+    if !f.has_pair_counts() && !care.has_pair_counts() && !f.has_tables() && !care.has_tables() {
         return restrict_uncounted(eng, f, care);
     }
     let care = Tdd::uncounted(eng.limits(), Cow::Borrowed(care))?;

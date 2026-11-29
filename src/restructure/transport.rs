@@ -116,7 +116,8 @@ impl Engine {
             Err(e) => return Err(TransportRefused { error: e.into(), tdd: f }),
         };
         let lim = self.limits();
-        let f = match f.has_pair_counts() {
+        // Relocation carries a table level; the rotations read nodes.
+        let f = match f.has_pair_counts() || (bound > 0 && f.has_tables()) {
             false => f,
             true => {
                 let mut expanded = Tdd::clone(&f);

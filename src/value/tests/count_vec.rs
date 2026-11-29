@@ -179,7 +179,7 @@ fn int_fold_stays_fast_within_u128() {
 fn int_fold_overflow_repass_is_exact_and_mixed_magnitude() {
     let eng = Engine::new();
     // Slot 0: huge fast values whose product overflows u128 (pass-2
-    // Fast×Fast checked_mul-fails sub-case). Slot 1: a Big child × a small
+    // Fast×Fast `checked_mul`-fails sub-case). Slot 1: a Big child × a small
     // fast child (mixed sub-case). Slot 2: tiny (both-fast sub-case).
     let huge = u64::MAX as u128 + 7; // > u64, still fast-representable
     let big_child = BigUint::from(u128::MAX) * BigUint::from(3u32);

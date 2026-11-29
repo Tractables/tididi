@@ -109,6 +109,12 @@ fn identity_over<L: Levels + ?Sized>(
             continue;
         }
         let level = &tdd.level_at(t.idx());
+        // A table level reads every live leaf under it.
+        if level.is_table() {
+            buf[left.idx()] &= !left_leaf;
+            buf[right.idx()] &= !right_leaf;
+            continue;
+        }
         // Marginal levels have no structural pairs to scan — they're handled by
         // the `has_any_marginal` block below using per-node counts (integer) or
         // the marginal-forest walk. For integer-marginal levels `nodes` is also
@@ -449,8 +455,9 @@ pub(super) fn take_level_fast_path(
         && g_identity[left_idx]
         && g_identity[right_idx]
         && (!g_t.is_marginal() || both_marginal_w1)
-        && !(!f_t.is_marginal()
-            && (levels[left_idx].is_marginal() || levels[right_idx].is_marginal()))
+        && (f_t.is_marginal()
+            || f_t.is_table()
+            || !(levels[left_idx].is_marginal() || levels[right_idx].is_marginal()))
     {
         // FP1: f is the carrier, g is the identity operand. A free level
         // carried is built first: the level it stands for.
@@ -469,8 +476,9 @@ pub(super) fn take_level_fast_path(
         && f_identity[left_idx]
         && f_identity[right_idx]
         && !f_t.is_marginal()
-        && !(!g_t.is_marginal()
-            && (levels[left_idx].is_marginal() || levels[right_idx].is_marginal()))
+        && (g_t.is_marginal()
+            || g_t.is_table()
+            || !(levels[left_idx].is_marginal() || levels[right_idx].is_marginal()))
     {
         // FP2: g is the carrier, f is the identity operand.
         if cone.free_in_g(t_idx) {

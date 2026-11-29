@@ -270,6 +270,17 @@ fn read_counts<'a, 'b>(
     Ok((f, g, left.then(StructuralReads::begin)))
 }
 
+/// `f` and `g` with the tables each reads of the other expanded
+/// ([`crate::diagram::tdd::tables::expanded_against`]).
+fn tables_against<'f, 'g>(eng: &Engine, f: Cow<'f, Tdd>, g: Cow<'g, Tdd>) -> Result<(Cow<'f, Tdd>, Cow<'g, Tdd>), OperationError> {
+    if !f.has_tables() && !g.has_tables() {
+        return Ok((f, g));
+    }
+    let f = crate::diagram::tdd::tables::expanded_against(eng.limits(), f, &g)?;
+    let g = crate::diagram::tdd::tables::expanded_against(eng.limits(), g, &f)?;
+    Ok((f, g))
+}
+
 /// [`Engine::and`] after its entry, for operands each owned or borrowed
 /// ([`conjoin_cow`]).
 pub(crate) fn conjoin_either(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>) -> Result<Tdd, OperationError> {
@@ -281,7 +292,7 @@ pub(crate) fn conjoin_either(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>) -> 
     // The routes for two vtrees read pairs without coefficients; placed on
     // one, the operands keep theirs.
     let place = (f.vtree().counted() || g.vtree().counted())
-        && (f.has_pair_counts() || g.has_pair_counts())
+        && (f.has_pair_counts() || g.has_pair_counts() || f.has_tables() || g.has_tables())
         && extend::needed([&*f, &*g]);
     let [f, g] = if place {
         if f.has_marginal_level() || g.has_marginal_level() {
@@ -333,6 +344,24 @@ fn narrower_right<T: Borrow<Tdd>>(
     swap
 }
 
+/// Swap `f` and `g` where only `g` has a coefficient of 2^31 or more (an
+/// expanded table's word) at a level summed in `targets` that `f` has no
+/// coefficients at: only f's coefficients fold into a summed level's values,
+/// and g's are written there as copies, which so large a one cannot be.
+fn wide_targets_left<T: Borrow<Tdd>>(f: &mut T, g: &mut T, targets: VtreeMask<'_>) {
+    let wide_only = |a: &Tdd, b: &Tdd| {
+        a.vtree.internal_bottomup().any(|(t, _, _)| {
+            targets.contains(t.idx())
+                && a.levels[t.idx()].pair_counts_column().is_some_and(|c| c.has_wide())
+                && b.levels[t.idx()].pair_counts_column().is_none()
+        })
+    };
+    let (fd, gd) = ((*f).borrow(), (*g).borrow());
+    if !targets.is_empty() && wide_only(gd, fd) && !wide_only(fd, gd) {
+        std::mem::swap(f, g);
+    }
+}
+
 /// Conjoin validated, weight-aligned operands, summing out the levels in
 /// `targets`.
 pub(crate) fn conjoin_checked(
@@ -343,6 +372,7 @@ pub(crate) fn conjoin_checked(
 ) -> Result<Tdd, OperationError> {
     let widths = Operands { f: f.max_width(), g: g.max_width() };
     narrower_right(&mut f, &mut g, &mut Operands::default(), widths, None);
+    wide_targets_left(&mut f, &mut g, targets);
     // Self-conjunction: f ∧ f = f. The test is structural equality of every
     // explicit level, not pointer identity, and it declines on any marginal
     // level — see `is_self_conjunction`, where the soundness of both choices
@@ -370,6 +400,7 @@ fn conjoin_cow<'a>(
     };
     let widths = Operands { f: f.max_width(), g: g.max_width() };
     narrower_right(&mut f, &mut g, &mut Operands::default(), widths, None);
+    wide_targets_left(&mut f, &mut g, targets);
     if is_self_conjunction(&f, &g) {
         // f ∧ f = f, as two owned operands return it: f itself where owned,
         // a copy of it where borrowed.
@@ -839,8 +870,7 @@ impl crate::Engine {
     /// [`OperationError::OutputCap`] when an installed limit refuses the work.
     pub fn and<'f, 'g>(&self, f: impl Into<Cow<'f, Tdd>>, g: impl Into<Cow<'g, Tdd>>) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        let f = crate::diagram::tdd::tables::expanded(self.limits(), f.into())?;
-        let g = crate::diagram::tdd::tables::expanded(self.limits(), g.into())?;
+        let (f, g) = tables_against(self, f.into(), g.into())?;
         conjoin_either(self, f, g)
     }
 
@@ -948,8 +978,7 @@ impl crate::Engine {
         summable: impl Fn(VarId) -> bool,
     ) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        let f = crate::diagram::tdd::tables::expanded(self.limits(), f.into())?;
-        let g = crate::diagram::tdd::tables::expanded(self.limits(), g.into())?;
+        let (f, g) = tables_against(self, f.into(), g.into())?;
         marginalizing_where(self, f, g, &summable)
     }
 
@@ -998,6 +1027,11 @@ impl crate::Engine {
             // A level summed with weights attached holds weighted sums, which
             // the integer count cannot read.
             return self.model_count(&self.and(f, g)?);
+        }
+        if f.has_tables() || g.has_tables() {
+            // The counting sweep reads no table level.
+            let (f, g) = tables_against(self, Cow::Owned(f), Cow::Owned(g))?;
+            return self.model_count(&marginalizing_where(self, f, g, &summable)?);
         }
         let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
         let vtree = Arc::clone(f.vtree());
@@ -1066,6 +1100,18 @@ fn marginalizing_where(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>, summable:
     let unweighted = f.weight_table().is_none() && g.weight_table().is_none();
     if unweighted {
         collapse_target_subtrees(eng, &vtree, &f, &g, &mut mask)?;
+    }
+    // The sweep sums no table, nor a level a table is under or in: the
+    // sum-out after it folds them.
+    for t in f.table_roots().into_iter().chain(g.table_roots()) {
+        let mut u = Some(t);
+        while let Some(at) = u {
+            mask[at.idx()] = false;
+            u = vtree.node(at).parent();
+        }
+        for u in vtree.bottomup().filter(|&u| crate::diagram::tdd::tables::is_under(&vtree, u, t)) {
+            mask[u.idx()] = false;
+        }
     }
     let summed = match mask.contains(&true) {
         true => VtreeMask::new(Some(&mask)),

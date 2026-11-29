@@ -114,12 +114,12 @@ fn read_level_count<'a>(
         }
         return match ChildDecoder::marginal().value(side) {
             ValueRef::Inline(v) => CountRead::Fast(v as u128),
-            // A marginal leaf keeps an empty store under the inline path (all
-            // counts live inline at the parent), so a bare slot ref here is a
-            // leaf-label index with a fixed count — decode it directly rather
-            // than indexing the (empty) store. Reached by paths that leave a
-            // leaf-side ref bare (e.g. projection) instead of inlining it.
-            ValueRef::Slot(s) if vtree.node(VtreeIdx(level_idx as u32)).is_var_leaf() => {
+            // A marginal leaf with an empty store (all counts inline at the
+            // parent) reads a bare slot ref as a leaf-label index with a
+            // fixed count. Reached by paths that leave a leaf-side ref bare
+            // (e.g. projection) instead of inlining it. A leaf whose store
+            // holds scaled counts names its slots.
+            ValueRef::Slot(s) if vtree.node(VtreeIdx(level_idx as u32)).is_var_leaf() && col.len() == 0 => {
                 CountRead::Fast(leaf_count(LeafLabel::from_idx(s as usize)))
             }
             ValueRef::Slot(s) => col.get(s as usize),

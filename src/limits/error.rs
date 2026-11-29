@@ -53,9 +53,11 @@ pub enum OperationError {
     /// The operation needs structure at a level that has already been summed out.
     MarginalLevel(crate::vtree::VtreeIdx),
     /// The operation reads nodes at a table level
-    /// ([`TableRegions`](crate::limits::TableRegions)) of a borrowed
-    /// operand; [`Engine::expand_tables`](crate::Engine::expand_tables)
-    /// gives a diagram it takes.
+    /// ([`TableRegions`](crate::limits::TableRegions)): of a borrowed
+    /// operand, or in a fold that keeps a column per level (the incremental
+    /// counter, the level count readers, the evaluator);
+    /// [`Engine::expand_tables`](crate::Engine::expand_tables) gives a
+    /// diagram it takes.
     TableLevel(crate::vtree::VtreeIdx),
     /// Table levels are set on the engine
     /// ([`LimitConfig::with_table_regions`](crate::limits::LimitConfig::with_table_regions))

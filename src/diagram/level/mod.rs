@@ -846,7 +846,13 @@ impl TddLevel {
             LevelState::Tables(t) => LevelState::Tables(table::TableBox::new(table::TableState {
                 words: copy_reserved(lim, &t.words, 0)?,
                 slots: t.slots,
-                wide: t.wide.clone(),
+                wide: match &t.wide {
+                    Some(lane) => {
+                        lim.charge_bytes(lane.charged_bytes())?;
+                        Some(lane.clone())
+                    }
+                    None => None,
+                },
                 retired: t.retired,
             })),
             other => other.clone(),

@@ -191,6 +191,7 @@ impl Engine {
     ///
     /// As [`Tdd::attach_level_counts`](crate::Tdd::attach_level_counts):
     /// [`OperationError::IncompatibleWeights`] for weighted marginal levels,
+    /// [`OperationError::TableLevel`] for a diagram with tables,
     /// [`OperationError::OverBudget`] when a column's allocation is refused,
     /// and [`OperationError::Stopped`] on cancellation. On error the diagram
     /// keeps whatever counts it kept before.
