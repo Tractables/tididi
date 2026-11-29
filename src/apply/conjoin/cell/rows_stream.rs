@@ -2290,12 +2290,12 @@ impl<'a, 'data, const W: bool> RowSum for CheckedSum<'a, 'data, W> {
 
     #[inline(always)]
     fn left_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
-        Some((self.products.left_run(first, n)?, 1.0))
+        self.products.left_run(first, n)
     }
 
     #[inline(always)]
     fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
-        Some((self.products.right_run(first, n)?, 1.0))
+        self.products.right_run(first, n)
     }
 
     #[inline(always)]

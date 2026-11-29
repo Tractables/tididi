@@ -3,8 +3,8 @@
 //! the sum is the scaled-float fold's, bit for bit.
 
 use super::{
-    FloatColumn, Offsets, PLAIN_HI, PLAIN_LO, Plain, PlainProducts, plain_fold, plain_fold_centred,
-    pow2,
+    CheckedProducts, FloatColumn, Offsets, PLAIN_HI, PLAIN_LO, Plain, PlainProducts, plain_fold,
+    plain_fold_centred, pow2,
 };
 use crate::diagram::{ChildDecoder, ChildPair, EncodedChildRef, ScaledFloat};
 use crate::test_helpers::Lcg;
@@ -223,6 +223,53 @@ fn plain_products_sum_to_the_scaled_fold_bit_for_bit() {
     );
     let (l, r) = ([0.75, -0.5], [0.5]);
     assert!(PlainProducts::of(&child(Plain::new(&l, 0)), &child(Plain::new(&r, 0))).is_none());
+}
+
+/// A column read under two scales, one leaving its floats near one and one
+/// far from it, against a column of wide offsets: checked products keep
+/// every product a normal float under either scale, where the floats far
+/// from one as they are would leave the normal floats, and each cell sums
+/// to the scaled fold's value, bit for bit, the same under both scales.
+#[test]
+fn checked_products_read_a_column_alike_under_either_scale() {
+    let mut rng = Lcg::new(0xce47);
+    let view = ChildDecoder::structural();
+    let abs = |v: Vec<f64>| v.into_iter().map(f64::abs).collect::<Vec<f64>>();
+    let mut uncentred = 0;
+    for round in 0..400 {
+        let shift = [-900i64, -600, 600, 900][round % 4];
+        let near = abs(column(&mut rng, 40, -60, 60));
+        let far: Vec<f64> = near
+            .iter()
+            .map(|&x| if x == 0.0 { 0.0 } else { f64::from_bits(x.to_bits().wrapping_add((shift as u64) << 52)) })
+            .collect();
+        let r = abs(column(&mut rng, 40, -300, 300));
+        let (ls, rs) = (rng.below(4000) as i64 - 2000, rng.below(200) as i64 - 100);
+        let cells: Vec<Vec<ChildPair>> = (0..8)
+            .map(|_| (0..1 + rng.below(30)).map(|_| pair(rng.below(40) as u32, rng.below(40) as u32)).collect())
+            .collect();
+        // `far` under `ls - shift` holds the values `near` holds under `ls`.
+        let mut sums = Vec::new();
+        for (l, s) in [(&near, ls), (&far, ls - shift)] {
+            let products = CheckedProducts::new(Plain::new(l, s), view, Plain::new(&r, rs), view);
+            for (i, cell) in cells.iter().enumerate() {
+                let (sum, exact) = cell.iter().fold((0.0, true), |(sum, exact), p| {
+                    let (x, ok) = products.product(p.left.0, p.right.0);
+                    (sum + x, exact && ok)
+                });
+                uncentred += cell
+                    .iter()
+                    .any(|p| !CheckedProducts::times(l[view.index(p.left)], r[view.index(p.right)]).1)
+                    as usize;
+                assert!(exact && sum.is_finite(), "round {round}, cell {i}, shift {shift}");
+                let v = ScaledFloat::at_offset(sum, products.scale());
+                assert_eq!(bits(v), bits(scaled_fold(cell, l, s, &r, rs)), "round {round}, cell {i}");
+                sums.push(bits(v));
+            }
+        }
+        assert_eq!(sums[..cells.len()], sums[cells.len()..], "round {round}");
+    }
+    assert!(uncentred > 1000, "{uncentred} cells leave the floats uncentred");
 }
 
 /// A left float read through `run_left` times a sum of right floats as the

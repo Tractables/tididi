@@ -72,7 +72,11 @@ impl<'a> Plain<'a> {
     /// span less than it; it is 0 otherwise. A power of two that keeps each
     /// float normal changes no fraction.
     fn new(vals: &'a [f64], scale: i64) -> Plain<'a> {
-        let at = Offsets::of(vals, scale);
+        Plain::with(vals, Offsets::of(vals, scale))
+    }
+
+    /// [`new`](Self::new) of floats whose offsets are `at`.
+    fn with(vals: &'a [f64], at: Offsets) -> Plain<'a> {
         let (lo, hi) = (PLAIN_LO / 2, PLAIN_HI / 2);
         let k = (lo + hi) / 2 - (at.lo + at.hi).div_euclid(2);
         let centre = match (at.lo >= lo && at.hi <= hi) || !(-1022..=1023).contains(&k) || at.lo + k < lo || at.hi + k > hi {
@@ -299,20 +303,20 @@ impl<'a> PlainProducts<'a> {
         Self::of_plain((left.col.plain()?, left.view), (right.col.plain()?, right.view)).map(|(p, _)| p)
     }
 
-    /// The products of the floats `left.0` under the scale `left.1`, read
-    /// through `lview`, and `right.0` under `right.1`, read through
-    /// `rview`, each a child column's [`plain_floats`], where their offsets
-    /// fit the plain range as they are or centred, as [`of`](Self::of)
-    /// takes a narrow column's, for cells of `places` products each, whose
-    /// sums are centred ([`centre_sums`](Self::centre_sums)).
+    /// The products of the floats `left`, read through `lview`, and
+    /// `right`, read through `rview`, each a child column's
+    /// [`plain_floats`], where their offsets fit the plain range as they are
+    /// or centred, as [`of`](Self::of) takes a narrow column's, for cells of
+    /// `places` products each, whose sums are centred
+    /// ([`centre_sums`](Self::centre_sums)).
     pub(crate) fn of_floats(
-        left: (&'a [f64], i64),
+        left: Plain<'a>,
         lview: ChildDecoder,
-        right: (&'a [f64], i64),
+        right: Plain<'a>,
         rview: ChildDecoder,
         places: usize,
     ) -> Option<Self> {
-        let (mut products, at) = Self::of_plain((Plain::new(left.0, left.1), lview), (Plain::new(right.0, right.1), rview))?;
+        let (mut products, at) = Self::of_plain((left, lview), (right, rview))?;
         products.centre_sums(at, places);
         Some(products)
     }
@@ -489,73 +493,98 @@ fn floats_at(vals: &[f64], view: ChildDecoder, first: u32, n: usize) -> Option<&
     vals.get(view.run(first, n)?)
 }
 
-/// The products of two narrow child columns with no float negative, each
-/// float times the other as the columns hold them, standing under the sum
-/// of the columns' scales: where every product of a cell is a normal float
-/// or a product with a zero factor, and the cell's sum stays finite, the
-/// float sum in pair order is [`FloatFold::fold`]'s value bit for bit, as
-/// [`plain_fold`] argues for a level whose offsets keep every product so.
+/// The products of two child columns' floats with no float negative, each
+/// side's floats read times a power of two of its own, standing under the
+/// sum of the columns' scales less those powers: where every product of a
+/// cell is a normal float or a product with a zero factor, and the cell's
+/// sum stays finite, the float sum in pair order is [`FloatFold::fold`]'s
+/// value bit for bit, as [`plain_fold`] argues for a level whose offsets
+/// keep every product so.
 pub(crate) struct CheckedProducts<'a> {
     left: &'a [f64],
     lview: ChildDecoder,
     right: &'a [f64],
     rview: ChildDecoder,
+    by: (f64, f64),
     scale: i64,
 }
 
 impl<'a> CheckedProducts<'a> {
-    /// The products of the floats `left.0` under the scale `left.1`, read
-    /// through `lview`, and the floats `right.0` under `right.1`, read
-    /// through `rview`: each a child column's [`plain_floats`].
-    pub(crate) fn new(left: (&'a [f64], i64), lview: ChildDecoder, right: (&'a [f64], i64), rview: ChildDecoder) -> Self {
-        CheckedProducts { left: left.0, lview, right: right.0, rview, scale: left.1 + right.1 }
+    /// The products of the floats `left`, read through `lview`, and the
+    /// floats `right`, read through `rview`: each a child column's
+    /// [`plain_floats`]. Where a product of the floats as they are may
+    /// leave the plain range, each side is read times the power of two that
+    /// moves the middle of its offsets to zero, where its floats stay normal
+    /// under it: the cells whose products then stay normal floats are the
+    /// most a power of two per side can give, whatever the columns' scales.
+    pub(crate) fn new(left: Plain<'a>, lview: ChildDecoder, right: Plain<'a>, rview: ChildDecoder) -> Self {
+        let (l, r) = (left.at, right.at);
+        let centre = |at: Offsets| {
+            let k = -(at.lo + at.hi).div_euclid(2);
+            match (-1022..=1023).contains(&k) && at.lo + k >= -1021 && at.hi + k <= 1024 {
+                true => k,
+                false => 0,
+            }
+        };
+        let (kl, kr) = match l.lo + r.lo >= PLAIN_LO && l.hi + r.hi <= PLAIN_HI {
+            true => (0, 0),
+            false => (centre(l), centre(r)),
+        };
+        CheckedProducts {
+            left: left.vals,
+            lview,
+            right: right.vals,
+            rview,
+            by: (pow2(kl), pow2(kr)),
+            scale: l.scale - kl + r.scale - kr,
+        }
     }
 
     /// The product of the left value `lc` names and the right value `rc`
-    /// names, and whether the float is the product: a normal float above
-    /// the least one (a product rounded up to it from below may not be),
-    /// or a zero factor's.
+    /// names, each read times its side's power of two, and whether the
+    /// float is the product, as [`times`](Self::times) forms it.
     #[inline(always)]
     pub(crate) fn product(&self, lc: u32, rc: u32) -> (f64, bool) {
-        let a = self.left[self.lview.index(EncodedChildRef::from_raw(lc))];
-        let b = self.right[self.rview.index(EncodedChildRef::from_raw(rc))];
+        let a = self.left[self.lview.index(EncodedChildRef::from_raw(lc))] * self.by.0;
+        let b = self.right[self.rview.index(EncodedChildRef::from_raw(rc))] * self.by.1;
         Self::times(a, b)
     }
 
     /// The product of the floats `a` and `b`, and whether it is their
-    /// product, as [`product`](Self::product) forms it.
+    /// product: a normal float above the least one (a product rounded up to
+    /// it from below may not be), or a zero factor's.
     #[inline(always)]
     pub(crate) fn times(a: f64, b: f64) -> (f64, bool) {
         let p = a * b;
         (p, (p > f64::MIN_POSITIVE && p < f64::INFINITY) || a == 0.0 || b == 0.0)
     }
 
-    /// The left float of [`product`](Self::product) for the value `lc`
+    /// The left factor of [`product`](Self::product) for the value `lc`
     /// names, `None` where it names no value of the column.
     #[inline(always)]
     pub(crate) fn left_factor(&self, lc: u32) -> Option<f64> {
-        factor_at(self.left, self.lview, lc)
+        factor_at(self.left, self.lview, lc).map(|l| l * self.by.0)
     }
 
-    /// The right float of [`product`](Self::product), as
+    /// The right factor of [`product`](Self::product), as
     /// [`left_factor`](Self::left_factor).
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
-        factor_at(self.right, self.rview, rc)
+        factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
     }
 
     /// The floats the left values `first`, `first + 1`, ... name, `n` of
-    /// them, as [`left_factor`](Self::left_factor) reads each, where each
-    /// names a value of the column.
+    /// them, and the power of two [`left_factor`](Self::left_factor) reads
+    /// each times, where each names a value of the column.
     #[inline(always)]
-    pub(crate) fn left_run(&self, first: u32, n: usize) -> Option<&'a [f64]> {
-        floats_at(self.left, self.lview, first, n)
+    pub(crate) fn left_run(&self, first: u32, n: usize) -> Option<(&'a [f64], f64)> {
+        Some((floats_at(self.left, self.lview, first, n)?, self.by.0))
     }
 
     /// [`left_run`](Self::left_run) on the right column.
     #[inline(always)]
-    pub(crate) fn right_run(&self, first: u32, n: usize) -> Option<&'a [f64]> {
-        floats_at(self.right, self.rview, first, n)
+    pub(crate) fn right_run(&self, first: u32, n: usize) -> Option<(&'a [f64], f64)> {
+        Some((floats_at(self.right, self.rview, first, n)?, self.by.1))
     }
 
     /// The power of two a cell's float sum of such products stands under:
@@ -567,18 +596,18 @@ impl<'a> CheckedProducts<'a> {
 }
 
 /// A child column's values as floats `x` standing for `x · 2^scale`, none
-/// negative: a narrow column's own floats, and any other column's values
-/// each [`ScaledFloat::offset_from`] the middle of their exponents, written
-/// into `buf`; `None` where a value is negative or lies too far from that
-/// middle for a normal float.
+/// negative, with their offsets: a narrow column's own floats, and any
+/// other column's values each [`ScaledFloat::offset_from`] the middle of
+/// their exponents, written into `buf`; `None` where a value is negative or
+/// lies too far from that middle for a normal float.
 pub(crate) fn plain_floats<'b>(
     eng: &Engine,
     child: &'b StreamChild<'_, FloatFold>,
     buf: &'b mut Vec<f64>,
-) -> Result<Option<(&'b [f64], i64)>, OperationError> {
+) -> Result<Option<Plain<'b>>, OperationError> {
     let col = &child.col;
     if let Some(p) = col.plain() {
-        return Ok((!p.at.neg).then_some((p.vals, p.at.scale)));
+        return Ok((!p.at.neg).then_some(p));
     }
     let n = match col {
         FloatColumn::Folded(FloatSlice::Wide(vals)) => vals.len(),
@@ -605,7 +634,11 @@ pub(crate) fn plain_floats<'b>(
             None => return Ok(None),
         }
     }
-    Ok(Some((&buf[..], scale)))
+    let at = match lo <= hi {
+        true => Offsets { scale, lo: lo - scale, hi: hi - scale, neg: false },
+        false => Offsets { scale, lo: 0, hi: 0, neg: false },
+    };
+    Ok(Some(Plain::with(&buf[..], at)))
 }
 
 /// Resolve a child reference of level `level_idx` for the ensure walk, as
