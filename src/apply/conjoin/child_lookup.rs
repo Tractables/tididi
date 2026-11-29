@@ -121,6 +121,13 @@ pub(super) trait ChildLookup: Copy {
     fn run(&self, _node_idx: &[u32], _row: Self::Row, _n: usize) -> Option<u32> {
         None
     }
+
+    /// The cells `0..n` of row `row` as [`get_in_view`](Self::get_in_view)
+    /// reads them, where they lie in order in `node_idx`.
+    #[inline(always)]
+    fn cells<'a>(&self, _node_idx: &'a [u32], _row: Self::Row, _n: usize) -> Option<&'a [u32]> {
+        None
+    }
 }
 
 /// `first` where `cells` hold `first`, `first + 1`, ...: one pass that does
@@ -230,6 +237,11 @@ impl ChildLookup for DenseLookup {
     }
 
     #[inline(always)]
+    fn cells<'a>(&self, node_idx: &'a [u32], row: usize, n: usize) -> Option<&'a [u32]> {
+        node_idx.get(row..row.checked_add(n)?)
+    }
+
+    #[inline(always)]
     fn view<'a>(&self, node_idx: &'a [u32], row: usize) -> (&'a [u32], usize) {
         debug_assert!(row <= node_idx.len(), "a grid read is past the child's slab");
         // Safety: callers only resolve rows within the child's slab.
@@ -319,6 +331,11 @@ impl ChildLookup for MarginalLookup {
         } else {
             Some(0)
         }
+    }
+
+    #[inline(always)]
+    fn cells<'a>(&self, node_idx: &'a [u32], row: usize, n: usize) -> Option<&'a [u32]> {
+        if self.passthrough { None } else { self.grid().cells(node_idx, row, n) }
     }
 }
 

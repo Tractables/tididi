@@ -169,6 +169,12 @@ impl ChildDecoder {
         self.valued
     }
 
+    /// The bit of a side that names an inline value rather than a slot, 0
+    /// where no side does.
+    pub(crate) const fn inline_bit(self) -> u32 {
+        if self.valued { INLINE_VALUE_BIT } else { 0 }
+    }
+
     /// What `side` denotes in the child level.
     pub fn child(self, side: EncodedChildRef) -> ChildRef {
         if self.valued {

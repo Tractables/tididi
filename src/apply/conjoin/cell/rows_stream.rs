@@ -10,7 +10,7 @@ use crate::diagram::{EncodedChildRef, ImplicitLevel, StoredPairs};
 use crate::isa::Avx2;
 use crate::isa::avx2_fn;
 use crate::limits::Transient;
-use crate::value::{CheckedProducts, FloatCol, PlainProducts, StreamChild, plain_floats};
+use crate::value::{CheckedProducts, Factors, FloatCol, PlainProducts, StreamChild, plain_floats};
 use std::mem::MaybeUninit;
 
 // A test sums its streamed float levels a cell at a time, as the oracle
@@ -1591,9 +1591,20 @@ impl<'b> ValueSide<'b> {
             }
         });
         note_row_read(run.is_some());
-        if let Some((floats, by)) = run {
+        let cells = if run.is_none() { side.cells(node_idx, row, n) } else { None };
+        let factors = sum.factors::<RIGHT>();
+        if let Some(read) = cells.and_then(|c| read_cells(c, factors, &mut vals[..n], &mut dead[..n])) {
+            any = read;
+            if stats {
+                for &f in &vals[..n] {
+                    if f != 0.0 {
+                        (lo, hi) = (lo.min(f), hi.max(f));
+                    }
+                }
+            }
+        } else if let Some((floats, by)) = run {
             for (v, &x) in vals[..n].iter_mut().zip(floats) {
-                *v = x * by;
+                *v = (x * by).abs();
             }
             dead[..n].fill(0);
             if stats {
@@ -1613,7 +1624,7 @@ impl<'b> ValueSide<'b> {
                 } else {
                     sum.left_factor(c)
                 };
-                let f = x.unwrap_or(0.0);
+                let f = x.map_or(-0.0, f64::abs);
                 *v = f;
                 *d = u8::from(x.is_none());
                 any |= *d;
@@ -1622,7 +1633,7 @@ impl<'b> ValueSide<'b> {
                 }
             }
         }
-        (vals[n], dead[n]) = (0.0, 1);
+        (vals[n], dead[n]) = (-0.0, 1);
         self.stats[3 * s..3 * s + 3].copy_from_slice(&[lo, hi, f64::from(any)]);
         s
     }
@@ -1639,6 +1650,73 @@ impl<'b> ValueSide<'b> {
             lo: st[0],
             hi: st[1],
         }
+    }
+}
+
+/// The factors `f` names for `cells` into `vals`, a dead cell's as -0.0
+/// and marked in `dead`, as [`ValueSide::read`] reads each cell, and 1
+/// where a cell is dead; `None` where the instruction set reads them no
+/// faster than one at a time.
+#[inline(always)]
+fn read_cells(cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if let Some(avx2) = Avx2::detect()
+        && f.vals.len() <= i32::MAX as usize
+    {
+        // Safety: an `Avx2` exists only where the processor has the
+        // features `avx2_read_cells` enables.
+        return Some(unsafe { avx2_read_cells(avx2, cells, f, vals, dead) });
+    }
+    let _ = (cells, f, vals, dead);
+    None
+}
+
+avx2_fn! {
+    /// [`read_cells`] four cells at a time, gathering the floats of the
+    /// live ones. `f.vals` holds at most `i32::MAX` floats, so a cell at or
+    /// past its length, [`NO_PRODUCT`] among them, is dead whether the side
+    /// kills or not.
+    #[inline]
+    fn avx2_read_cells(_: Avx2, cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> u8 {
+        use core::arch::x86_64::*;
+        let n = cells.len();
+        assert!(vals.len() >= n && dead.len() >= n && f.vals.len() <= i32::MAX as usize);
+        let flip = _mm_set1_epi32(i32::MIN);
+        let len = _mm_set1_epi32((f.vals.len() as u32 ^ 0x8000_0000) as i32);
+        let inline = _mm_set1_epi32(f.inline as i32);
+        let by = _mm256_set1_pd(f.by);
+        let neg0 = _mm256_set1_pd(-0.0);
+        let mut any = 0u32;
+        let mut q = 0;
+        while q + 4 <= n {
+            // Safety: `q + 4 <= n`.
+            let c = unsafe { _mm_loadu_si128(cells.as_ptr().add(q).cast()) };
+            // Unsigned `c < len` as a signed compare of both halves flipped.
+            let live = _mm_and_si128(
+                _mm_cmpgt_epi32(len, _mm_xor_si128(c, flip)),
+                _mm_cmpeq_epi32(_mm_and_si128(c, inline), _mm_setzero_si128()),
+            );
+            let mask = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(live));
+            // Safety: the gather reads only the live lanes, each below
+            // `f.vals.len()`.
+            let x = unsafe { _mm256_mask_i32gather_pd::<8>(neg0, f.vals.as_ptr(), c, mask) };
+            let x = _mm256_blendv_pd(neg0, _mm256_andnot_pd(neg0, _mm256_mul_pd(x, by)), mask);
+            let d = SPREAD[(!_mm256_movemask_pd(mask) & 15) as usize];
+            // Safety: `q + 4 <= n <= vals.len(), dead.len()`.
+            unsafe {
+                _mm256_storeu_pd(vals.as_mut_ptr().add(q), x);
+                dead.as_mut_ptr().add(q).cast::<u32>().write_unaligned(d);
+            }
+            any |= d;
+            q += 4;
+        }
+        for ((&c, v), d) in cells[q..].iter().zip(&mut vals[q..n]).zip(&mut dead[q..n]) {
+            let x = if c & f.inline == 0 { f.vals.get(c as usize) } else { None };
+            *v = x.map_or(-0.0, |&x| (x * f.by).abs());
+            *d = u8::from(x.is_none());
+            any |= u32::from(*d);
+        }
+        u8::from(any != 0)
     }
 }
 
@@ -2132,6 +2210,9 @@ trait RowSum {
     fn left_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)>;
     /// [`left_run`](Self::left_run) on the right side.
     fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)>;
+    /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
+    /// data.
+    fn factors<const RIGHT: bool>(&self) -> Factors<'_>;
     /// The product of two factors, and whether the float is that product.
     fn times(a: f64, b: f64) -> (f64, bool);
     /// Append the cells `x` of a run of up to [`HELD_COLUMNS`] columns
@@ -2200,6 +2281,11 @@ impl<'a, const W: bool> RowSum for PlainSink<'a, W> {
     #[inline(always)]
     fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
         self.products.right_run(first, n)
+    }
+
+    #[inline(always)]
+    fn factors<const RIGHT: bool>(&self) -> Factors<'_> {
+        self.products.factors::<RIGHT>()
     }
 
     #[inline(always)]
@@ -2303,6 +2389,11 @@ impl<'a, 'data, const W: bool> RowSum for CheckedSum<'a, 'data, W> {
     #[inline(always)]
     fn right_run(&self, first: u32, n: usize) -> Option<(&[f64], f64)> {
         self.products.right_run(first, n)
+    }
+
+    #[inline(always)]
+    fn factors<const RIGHT: bool>(&self) -> Factors<'_> {
+        self.products.factors::<RIGHT>()
     }
 
     #[inline(always)]
@@ -2655,6 +2746,17 @@ trait Isa: Copy {
 
     /// This instruction set as the [`PlainSink`] leaves' value.
     fn leaves(self) -> Leaves;
+
+    /// [`add_block`] of `N` f pairs, [`add_values`] of one, compiled for
+    /// this instruction set: `track` where a cell of the rows is dead,
+    /// `check` where a product of them may not be its float.
+    fn add_pairs<const N: usize, S: RowSum>(
+        self,
+        track_check: (bool, bool),
+        out: (&mut [f64], &mut [u8]),
+        ones: &[ChildPair],
+        rows: ([RowFloats<'_>; N], [RowFloats<'_>; N]),
+    );
 }
 
 /// The instruction set [`PlainSink`]'s N×M leaves run in, held as a value:
@@ -2767,6 +2869,23 @@ impl Isa for Base {
     fn leaves(self) -> Leaves {
         Leaves::Base
     }
+
+    #[inline(always)]
+    fn add_pairs<const N: usize, S: RowSum>(
+        self,
+        (track, check): (bool, bool),
+        (sums, flags): (&mut [f64], &mut [u8]),
+        ones: &[ChildPair],
+        (l, r): ([RowFloats<'_>; N], [RowFloats<'_>; N]),
+    ) {
+        by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
+            if N == 1 {
+                add_values::<TRACK, CHECK, S>(sums, flags, ones, l[0], r[0])
+            } else {
+                add_block::<TRACK, CHECK, N, S>(sums, flags, ones, l, r)
+            }
+        }));
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -2838,6 +2957,122 @@ impl Isa for Avx2 {
     #[inline(always)]
     fn leaves(self) -> Leaves {
         Leaves::Avx2(self)
+    }
+
+    /// Whether a cell is dead is read off its float's sign, so `track` is
+    /// not needed.
+    #[inline(always)]
+    fn add_pairs<const N: usize, S: RowSum>(
+        self,
+        (_, check): (bool, bool),
+        (sums, flags): (&mut [f64], &mut [u8]),
+        ones: &[ChildPair],
+        (l, r): ([RowFloats<'_>; N], [RowFloats<'_>; N]),
+    ) {
+        // Safety: an `Avx2` exists only where the processor has the
+        // features `avx2_add_pairs` enables.
+        by_flag!(check, |CHECK| unsafe {
+            avx2_add_pairs::<CHECK, N, S>(sums, flags, ones, l, r)
+        });
+    }
+}
+
+/// The bytes of a `u32` whose byte `k` is one where bit `k` of the index
+/// is set.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const SPREAD: [u32; 16] = {
+    let mut t = [0u32; 16];
+    let mut m = 0;
+    while m < 16 {
+        let mut k = 0;
+        while k < 4 {
+            if m & (1 << k) != 0 {
+                t[m] |= 1 << (8 * k);
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
+avx2_fn! {
+    /// [`add_block`] of `N` f pairs four columns at a time, each column's
+    /// products added in the pairs' order: the floats of four columns
+    /// gathered from each pair's rows. A pair is live where neither float
+    /// is negative ([`ValueSide::read`] writes a dead cell as -0.0).
+    #[inline]
+    fn avx2_add_pairs<const CHECK: bool, const N: usize, S: RowSum>(
+        sums: &mut [f64],
+        flags: &mut [u8],
+        ones: &[ChildPair],
+        l: [RowFloats<'_>; N],
+        r: [RowFloats<'_>; N],
+    ) {
+        use core::arch::x86_64::*;
+        let width = ones.len();
+        assert!(sums.len() >= width && flags.len() >= width);
+        let (sl, sr) = (l[0].vals.len() - 1, r[0].vals.len() - 1);
+        assert!(sl <= i32::MAX as usize && sr <= i32::MAX as usize);
+        let top = _mm256_setr_epi32(sl as i32, sr as i32, sl as i32, sr as i32, sl as i32, sr as i32, sl as i32, sr as i32);
+        let apart = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        let (lv, rv) = (l.map(|x| x.vals.as_ptr()), r.map(|x| x.vals.as_ptr()));
+        let every = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+        let (least, inf, zero) = (
+            _mm256_set1_pd(f64::MIN_POSITIVE),
+            _mm256_set1_pd(f64::INFINITY),
+            _mm256_setzero_pd(),
+        );
+        let mut x = 0;
+        while x + 4 <= width {
+            // Safety: `x + 4 <= width`, and `ChildPair` is two `u32`s
+            // (`repr(C)`), left first.
+            let q = unsafe { _mm256_loadu_si256(ones.as_ptr().add(x).cast()) };
+            // Unsigned, so `DEAD_COLUMN` reads the rows' last floats.
+            let q = _mm256_permutevar8x32_epi32(_mm256_min_epu32(q, top), apart);
+            let (li, ri) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+            // Safety: `x + 4 <= width <= sums.len()`.
+            let mut acc = unsafe { _mm256_loadu_pd(sums.as_ptr().add(x)) };
+            let (mut dead, mut ok) = (every, every);
+            for k in 0..N {
+                // Safety: each index is at most `sl` or `sr`; each row of a
+                // side holds as many floats as the first.
+                let (a, b) = unsafe {
+                    (_mm256_i32gather_pd::<8>(lv[k], li), _mm256_i32gather_pd::<8>(rv[k], ri))
+                };
+                let p = _mm256_mul_pd(a, b);
+                acc = _mm256_add_pd(acc, p);
+                dead = _mm256_and_pd(dead, _mm256_or_pd(a, b));
+                if CHECK {
+                    let normal = _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_GT_OQ>(p, least),
+                        _mm256_cmp_pd::<_CMP_LT_OQ>(p, inf),
+                    );
+                    let factor_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_min_pd(a, b), zero);
+                    ok = _mm256_and_pd(ok, _mm256_or_pd(normal, factor_zero));
+                }
+            }
+            // Safety: as above.
+            unsafe { _mm256_storeu_pd(sums.as_mut_ptr().add(x), acc) };
+            let mut add = SPREAD[(!_mm256_movemask_pd(dead) & 15) as usize] * u32::from(LIVE);
+            if CHECK {
+                add |= SPREAD[(!_mm256_movemask_pd(ok) & 15) as usize] * u32::from(INEXACT);
+            }
+            // Safety: `x + 4 <= width <= flags.len()`.
+            unsafe {
+                let at = flags.as_mut_ptr().add(x).cast::<u32>();
+                at.write_unaligned(at.read_unaligned() | add);
+            }
+            x += 4;
+        }
+        if x < width {
+            let (sums, flags, ones) = (&mut sums[x..], &mut flags[x..], &ones[x..]);
+            if N == 1 {
+                add_values::<true, CHECK, S>(sums, flags, ones, l[0], r[0]);
+            } else {
+                add_block::<true, CHECK, N, S>(sums, flags, ones, l, r);
+            }
+        }
     }
 }
 
@@ -3274,7 +3509,7 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     }
     let ones = cols.ones(ones);
     match values {
-        Some(vr) => ones_row_values(sum, (ones, cols), vr, eng, row),
+        Some(vr) => ones_row_values(isa, sum, (ones, cols), vr, eng, row),
         None => ones_row(sum, (ones, cols), eng, row),
     }
 }
@@ -3751,11 +3986,12 @@ fn filled<T: Copy>(cells: &mut [MaybeUninit<T>], v: T) -> &mut [T] {
 
 /// [`sum_row`] on a row of f pairs against one-pair columns, the row's
 /// sums in `vr`, each f pair's products read off its child rows where
-/// reading them reads at most [`VALUE_ROW_READS`] cells a column, a
+/// reading them reads at most [`VALUE_ROW_READS`] cells a column, up to a
 /// [`BLOCK`] of such f pairs at a time on a level with a side's rows for
 /// them.
 #[inline(always)]
-fn ones_row_values<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
+fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
+    isa: I,
     sum: &mut S,
     (ones, cols): (&[ChildPair], C),
     vr: &mut ValueRows<'_>,
@@ -3789,25 +4025,20 @@ fn ones_row_values<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     };
     let mut at = 0;
     while at < k {
+        let m = (k - at).min(BLOCK);
         let block = f_pairs
-            .get(at..at + BLOCK)
-            .filter(|b| lside.spares == BLOCK && b.iter().all(|p| reads(lside, rside, p)));
+            .get(at..at + m)
+            .filter(|b| m > 1 && lside.spares == BLOCK && b.iter().all(|p| reads(lside, rside, p)));
         if let Some(block) = block {
             note_block();
-            lside.unpin();
-            rside.unpin();
-            let (mut ls, mut rs) = ([0usize; BLOCK], [0usize; BLOCK]);
-            for (x, p) in block.iter().enumerate() {
-                ls[x] = lside.read::<false, _, _>(left, node_idx, p.left.0, sum);
-                rs[x] = rside.read::<true, _, _>(right, node_idx, p.right.0, sum);
+            let sides = (&mut *lside, &mut *rside);
+            let (rows, out) = ((left, right, &*node_idx), (&mut *sums, &mut *flags));
+            match block.len() {
+                BLOCK => add_read_block::<BLOCK, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
+                3 => add_read_block::<3, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
+                _ => add_read_block::<2, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
             }
-            let (l, r) = (ls.map(|s| lside.row(s)), rs.map(|s| rside.row(s)));
-            let track = l.iter().chain(&r).any(|x| x.any_dead);
-            let check = (0..BLOCK).any(|x| !rows_exact::<S>(l[x], r[x]));
-            by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
-                add_block::<TRACK, CHECK, BLOCK, S>(sums, flags, ones, l, r)
-            }));
-            at += BLOCK;
+            at += m;
             continue;
         }
         let p1 = &f_pairs[at];
@@ -3823,9 +4054,7 @@ fn ones_row_values<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
         let rs = rside.read::<true, _, _>(right, node_idx, b, sum);
         let (l, r) = (lside.row(ls), rside.row(rs));
         let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
-        by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
-            add_values::<TRACK, CHECK, S>(sums, flags, ones, l, r)
-        }));
+        isa.add_pairs::<1, S>((track, check), (sums, flags), ones, ([l], [r]));
     }
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
     flush_ones_block(
@@ -3839,6 +4068,31 @@ fn ones_row_values<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     )?;
     gate.add_short(due_at - due);
     Ok(width)
+}
+
+/// The `N` f pairs `block` of [`ones_row_values`] added to the row's sums
+/// `out`, their child rows read into the sides' last slots.
+#[inline(always)]
+fn add_read_block<const N: usize, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
+    isa: I,
+    sum: &S,
+    (lside, rside): (&mut ValueSide<'_>, &mut ValueSide<'_>),
+    block: &[ChildPair],
+    (left, right, node_idx): (&L, &R, &[u32]),
+    out: (&mut [f64], &mut [u8]),
+    ones: &[ChildPair],
+) {
+    lside.unpin();
+    rside.unpin();
+    let (mut ls, mut rs) = ([0usize; N], [0usize; N]);
+    for (x, p) in block.iter().enumerate() {
+        ls[x] = lside.read::<false, _, _>(left, node_idx, p.left.0, sum);
+        rs[x] = rside.read::<true, _, _>(right, node_idx, p.right.0, sum);
+    }
+    let (l, r) = (ls.map(|s| lside.row(s)), rs.map(|s| rside.row(s)));
+    let track = l.iter().chain(&r).any(|x| x.any_dead);
+    let check = (0..N).any(|x| !rows_exact::<S>(l[x], r[x]));
+    isa.add_pairs::<N, S>((track, check), out, ones, (l, r));
 }
 
 /// Add f pair `(a, b)`'s product to each one-pair column's sum, read off

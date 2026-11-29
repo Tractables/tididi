@@ -464,6 +464,17 @@ impl<'a> PlainProducts<'a> {
         factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
     }
 
+    /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
+    /// data.
+    #[inline(always)]
+    pub(crate) fn factors<const RIGHT: bool>(&self) -> Factors<'a> {
+        if RIGHT {
+            Factors::new(self.right, self.rview, self.by.1)
+        } else {
+            Factors::new(self.left, self.lview, self.by.0)
+        }
+    }
+
     /// The floats the left values `first`, `first + 1`, ... name, `n` of
     /// them, and the power of two [`left_factor`](Self::left_factor) reads
     /// each times, where each names a value of the column.
@@ -484,6 +495,22 @@ impl<'a> PlainProducts<'a> {
 #[inline(always)]
 fn factor_at(vals: &[f64], view: ChildDecoder, raw: u32) -> Option<f64> {
     view.child(EncodedChildRef::from_raw(raw)).index().and_then(|i| vals.get(i)).copied()
+}
+
+/// A side's factors as plain data: the factor of side `raw` is
+/// `vals[raw] * by` where `raw & inline` is zero and `raw` is in bounds,
+/// none otherwise, as [`factor_at`] reads it.
+#[derive(Clone, Copy)]
+pub(crate) struct Factors<'a> {
+    pub(crate) vals: &'a [f64],
+    pub(crate) inline: u32,
+    pub(crate) by: f64,
+}
+
+impl<'a> Factors<'a> {
+    fn new(vals: &'a [f64], view: ChildDecoder, by: f64) -> Self {
+        Factors { vals, inline: view.inline_bit(), by }
+    }
 }
 
 /// The floats at the slots the `n` sides from `first` name through `view`,
@@ -571,6 +598,17 @@ impl<'a> CheckedProducts<'a> {
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
         factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
+    }
+
+    /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
+    /// data.
+    #[inline(always)]
+    pub(crate) fn factors<const RIGHT: bool>(&self) -> Factors<'a> {
+        if RIGHT {
+            Factors::new(self.right, self.rview, self.by.1)
+        } else {
+            Factors::new(self.left, self.lview, self.by.0)
+        }
     }
 
     /// The floats the left values `first`, `first + 1`, ... name, `n` of

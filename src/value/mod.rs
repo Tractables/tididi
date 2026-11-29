@@ -423,7 +423,7 @@ mod stream_cache;
 
 pub(crate) use fold::*;
 pub use fold::Retention;
-pub(crate) use domain::{plain_floats, CheckedProducts, FoldInput, PlainProducts, StreamChild, ValueDomain};
+pub(crate) use domain::{plain_floats, CheckedProducts, Factors, FoldInput, PlainProducts, StreamChild, ValueDomain};
 pub(crate) use stream_cache::{StreamCache, StreamKind};
 pub(crate) use float_col::{FloatCol, FloatSlice};
 

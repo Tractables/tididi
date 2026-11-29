@@ -237,6 +237,11 @@ impl FloatCol {
                 vals.push(f64::from_bits(bits.wrapping_add((d as u64) << 52)));
                 return Ok(slot);
             }
+            if len < vals.capacity() && bits == 0 {
+                let slot = eng.limits().next_slot(len)?;
+                vals.push(0.0);
+                return Ok(slot);
+            }
         }
         let slot = eng.limits().next_slot(self.len())?;
         self.push(eng, ScaledFloat::at_offset(x, scale))?;
@@ -270,10 +275,14 @@ impl FloatCol {
                 let i = live.trailing_zeros() as usize;
                 let bits = xs[i].to_bits();
                 let e = (bits >> 52) as i64;
-                if e < lo || e > hi {
+                let x = if bits == 0 {
+                    0.0
+                } else if e < lo || e > hi {
                     break;
-                }
-                room[n].write(f64::from_bits(bits.wrapping_add((d as u64) << 52)));
+                } else {
+                    f64::from_bits(bits.wrapping_add((d as u64) << 52))
+                };
+                room[n].write(x);
                 slots[i] = (start + n) as u32;
                 n += 1;
                 live &= live - 1;
