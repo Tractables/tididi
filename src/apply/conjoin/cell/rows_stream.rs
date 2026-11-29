@@ -2549,7 +2549,7 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
         row: WholeRow<'_, '_, L, R>,
         cols: &[u32],
     ) -> Result<bool, OperationError> {
-        if row.f_pairs.len() > WANTED_ROW_PAIRS {
+        if !self.wanted_reads(row.f_pairs, cols.len()) {
             return Ok(false);
         }
         self.picked.clear();
@@ -2568,6 +2568,28 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
             note_wanted_row(one);
         }
         Ok(summed)
+    }
+}
+
+impl<S, I> SumRows<'_, S, I> {
+    /// Whether a wanted row of f pairs `f_pairs` over `w` gathered columns
+    /// is summed by row: one of one f pair, or one where at least half the
+    /// f pairs' child rows read as floats at most [`VALUE_ROW_READS`] cells
+    /// a column. The others would sum a pair at a time off the grids:
+    /// measured on three networks, rows took 1.1 to 1.6 times the cells'
+    /// instructions a product where no f pair read as floats, mostly 0.3
+    /// to 0.7 where every one did, and 0.5 to 1 with one f pair.
+    #[inline(always)]
+    fn wanted_reads(&self, f_pairs: &[ChildPair], w: usize) -> bool {
+        let vr = match &self.values {
+            Some(vr) if f_pairs.len() > 1 && !eager() => vr,
+            _ => return true,
+        };
+        let reads = f_pairs
+            .iter()
+            .filter(|p| vr.left.cost(p.left.0) + vr.right.cost(p.right.0) <= VALUE_ROW_READS * w)
+            .count();
+        2 * reads >= f_pairs.len()
     }
 }
 
@@ -2884,13 +2906,6 @@ avx2_fn! {
 
 /// The columns [`ones_row`] sums at a time.
 const SUM_COLUMNS: usize = 128;
-
-/// The f pairs of a wanted row above which its cells are summed one at a
-/// time: a cell of many products sums them in fewer instructions than the
-/// row's pass a pair over its few wanted columns (measured: 1440 f pairs
-/// over 4 180 of 69 984 columns took 1.24 times the cells' instructions,
-/// 56 over 16 of 486 took 0.93).
-const WANTED_ROW_PAIRS: usize = 64;
 
 /// The columns of a row a loop of [`sum_row`] sums, the `x`th at column
 /// [`col`](Self::col)`(x)`.
