@@ -19,7 +19,7 @@
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
 //! pass written costs a twin fixpoint over the parent. A parent level of one
 //! node has its own bars ([`LONE_MIN_DENSITY`], [`LONE_SHARE_PER_MILLE`],
-//! [`LONE_MAX_COPY_PCT`]).
+//! [`LONE_MAX_COPY_PCT`] and its exception for light passes).
 //! On a large parent
 //! level the whole search follows a search over a sample of its groups
 //! ([`Sample`]), and the side is refused where the sample drops too little
@@ -59,8 +59,21 @@ const LONE_SHARE_PER_MILLE: u64 = 10;
 /// percent of the child level's live pairs. A root pass copying more leaves
 /// child nodes many times the size of those it absorbed, and the diagrams
 /// built on it carry them. The paying passes seen copy up to 2.42 times,
-/// the losing ones from 2.57 times: the bar sits between.
+/// the losing ones from 2.57 times: the bar sits between. Those losing
+/// passes copy a fifth or more of the pairs they drop; a light pass is not
+/// held to the bar ([`LONE_LIGHT_COPY_PER_MILLE`]).
 const LONE_MAX_COPY_PCT: u64 = 250;
+/// Where the parent level has one node, a pass copying over
+/// [`LONE_MAX_COPY_PCT`] is still written where it copies at most this share
+/// of the parent pairs it drops, per mille, and at most
+/// [`LONE_LIGHT_DIAGRAM_PER_MILLE`] of the diagram's live pairs. Root passes
+/// that drop half the root for copies of a few percent of the drops pay
+/// though they copy 3 to 10 times a child level of nodes of about one pair.
+const LONE_LIGHT_COPY_PER_MILLE: u64 = 100;
+/// The diagram share of [`LONE_LIGHT_COPY_PER_MILLE`]. A light root pass
+/// seen copying 1.6 % of the diagram left fewer pairs in more nodes, and
+/// the reductions after it cost more; those that paid copied under 0.9 %.
+const LONE_LIGHT_DIAGRAM_PER_MILLE: u64 = 10;
 /// The least yield of a pass written, per mille of the parent pairs read.
 const YIELD_PER_MILLE: u64 = 200;
 /// The weight of a pair an absorb may copy against a parent pair it drops,
@@ -73,6 +86,8 @@ struct Gate {
     lone_min_density: u64,
     lone_share_per_mille: u64,
     lone_max_copy_pct: u64,
+    lone_light_copy_per_mille: u64,
+    lone_light_diagram_per_mille: u64,
     yield_per_mille: u64,
     copy_weight_pct: u64,
 }
@@ -82,6 +97,8 @@ const GATE: Gate = Gate {
     lone_min_density: LONE_MIN_DENSITY,
     lone_share_per_mille: LONE_SHARE_PER_MILLE,
     lone_max_copy_pct: LONE_MAX_COPY_PCT,
+    lone_light_copy_per_mille: LONE_LIGHT_COPY_PER_MILLE,
+    lone_light_diagram_per_mille: LONE_LIGHT_DIAGRAM_PER_MILLE,
     yield_per_mille: YIELD_PER_MILLE,
     copy_weight_pct: COPY_WEIGHT_PCT,
 };
@@ -114,6 +131,16 @@ impl Gate {
     /// pairs into a child level of `child_pairs` live pairs is written.
     fn lone_copy_fits(self, copied: u64, child_pairs: u64) -> bool {
         copied * 100 <= self.lone_max_copy_pct.saturating_mul(child_pairs)
+    }
+
+    /// Whether a pass at a parent level of one node that may copy `copied`
+    /// pairs and drops `dropped` copies at most its share of the drops, and
+    /// at most its share of the diagram's `diagram_pairs` live pairs.
+    fn lone_light(self, copied: u64, dropped: u64, diagram_pairs: u64) -> [bool; 2] {
+        [
+            copied * 1000 <= self.lone_light_copy_per_mille.saturating_mul(dropped),
+            copied * 1000 <= self.lone_light_diagram_per_mille.saturating_mul(diagram_pairs),
+        ]
     }
 
     /// Whether a pass that drops `dropped` parent pairs and may copy
@@ -433,7 +460,7 @@ pub(super) fn absorb_at(
             && pays(gate, s, copied)
             && (parent_nodes != 1
                 || lone_holds_share(gate, pairs, tdd.levels.pair_count() as u64)
-                    && lone_copy_fits(gate, copied, tdd.levels[child.idx()].live_pairs() as u64));
+                    && lone_copy_fits(gate, tdd, child, copied, s.drops.len() as u64));
         let b = &mut backoff[slot];
         if !taken {
             b[0] = (b[0] + 1).min(MAX_BACKOFF);
@@ -467,9 +494,16 @@ fn lone_holds_share(gate: Gate, parent_pairs: u64, diagram_pairs: u64) -> bool {
     holds
 }
 
-/// [`Gate::lone_copy_fits`], counted as a pass gated where it fails.
-fn lone_copy_fits(gate: Gate, copied: u64, child_pairs: u64) -> bool {
-    let fits = gate.lone_copy_fits(copied, child_pairs);
+/// [`Gate::lone_copy_fits`], or [`Gate::lone_light`] where it fails,
+/// counted as a pass gated where both fail.
+fn lone_copy_fits(gate: Gate, tdd: &Tdd, child: VtreeIdx, copied: u64, dropped: u64) -> bool {
+    if gate.lone_copy_fits(copied, tdd.levels[child.idx()].live_pairs() as u64) {
+        return true;
+    }
+    let light = gate.lone_light(copied, dropped, tdd.levels.pair_count() as u64);
+    stats::add(stats::LIGHT, u64::from(light == [true, true]));
+    stats::add(stats::LIGHT_WIDE, u64::from(light == [true, false]));
+    let fits = light == [true, true];
     if !fits {
         stats::add(stats::GATED, 1);
         #[cfg(test)]
@@ -1281,13 +1315,15 @@ pub(super) mod stats {
     pub(crate) const SPARSE: usize = 18;
     pub(crate) const SAMPLED: usize = 19;
     pub(crate) const REFUSED: usize = 20;
-    const NAMES: [&str; 21] = [
+    pub(crate) const LIGHT: usize = 21;
+    pub(crate) const LIGHT_WIDE: usize = 22;
+    const NAMES: [&str; 23] = [
         "calls", "scanned", "absorbs", "dropped", "copies", "skips", "search", "write", "refix", "twin", "plan", "lookups", "tries",
-        "head", "place", "gated", "stops", "visits", "sparse", "sampled", "refused",
+        "head", "place", "gated", "stops", "visits", "sparse", "sampled", "refused", "light", "lightwide",
     ];
 
     thread_local! {
-        static SWEEP: RefCell<(u64, [u64; 21])> = const { RefCell::new((0, [0; 21])) };
+        static SWEEP: RefCell<(u64, [u64; 23])> = const { RefCell::new((0, [0; 23])) };
         static FD: RefCell<Option<std::fs::File>> = RefCell::new(open());
     }
 
@@ -1406,6 +1442,8 @@ pub(super) mod stats {
     pub(crate) const SPARSE: usize = 18;
     pub(crate) const SAMPLED: usize = 19;
     pub(crate) const REFUSED: usize = 20;
+    pub(crate) const LIGHT: usize = 21;
+    pub(crate) const LIGHT_WIDE: usize = 22;
 
     #[inline(always)]
     pub(crate) fn clock() -> u64 {

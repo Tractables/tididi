@@ -83,6 +83,8 @@ const LOOSE: Gate = Gate {
     lone_min_density: 0,
     lone_share_per_mille: 0,
     lone_max_copy_pct: u64::MAX,
+    lone_light_copy_per_mille: 0,
+    lone_light_diagram_per_mille: 0,
     yield_per_mille: 5,
     copy_weight_pct: 133,
 };
@@ -205,6 +207,30 @@ fn a_one_node_parent_copies_at_most_two_and_a_half_child_levels() {
     assert!(GATE.lone_copy_fits(250, 100));
     assert!(!GATE.lone_copy_fits(251, 100));
     assert!(!GATE.lone_copy_fits(1, 0));
+}
+
+/// A pass at a one-node parent over the copy bar is light where it copies at
+/// most a tenth of the pairs it drops and a hundredth of the diagram's.
+#[test]
+fn a_light_one_node_pass_copies_a_tenth_of_its_drops_and_a_hundredth_of_the_diagram() {
+    assert_eq!(GATE.lone_light(100, 1000, 10_000), [true, true]);
+    assert_eq!(GATE.lone_light(101, 1000, 1_000_000), [false, true]);
+    assert_eq!(GATE.lone_light(101, 10_000, 10_000), [true, false]);
+    assert_eq!(GATE.lone_light(1, 0, 1000), [false, true]);
+}
+
+/// Under the loose gate with a copy bar of 0 at one-node parents and every
+/// pass light: none is refused for its copies, model counts equal.
+#[test]
+fn a_light_one_node_pass_over_the_copy_bar_is_written() {
+    force_gate(Gate { lone_max_copy_pct: 0, lone_light_copy_per_mille: 1 << 30, lone_light_diagram_per_mille: 1 << 30, ..LOOSE });
+    let (written, wide) = (WRITTEN.with(std::cell::Cell::get), WIDE.with(std::cell::Cell::get));
+    absorb_rounds(&mut |round, name, [off, on]| {
+        assert_records_hold(on, &format!("round {round} {name}"));
+        assert_eq!(off.model_count().unwrap(), on.model_count().unwrap(), "round {round} {name}: model counts");
+    });
+    assert_eq!(WIDE.with(std::cell::Cell::get), wide, "a light pass refused for its copies");
+    assert!(WRITTEN.with(std::cell::Cell::get) > written, "no pass written");
 }
 
 /// Under the loose gate with a copy bar of 0 at one-node parents: no pass
