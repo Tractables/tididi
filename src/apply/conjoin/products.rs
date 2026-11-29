@@ -249,14 +249,15 @@ impl Products {
     }
 
     /// Whether level `t` is complete: every product `f[i] ∧ g[j]` of its
-    /// `f_width × g_width` cells is a node, numbered in cell order from 0, so
+    /// `f_width × g_width` cells is a node, or a slot on a summed level,
+    /// numbered in cell order from 0, so
     /// its grid, materialized or not, holds `i * g_width + j` at cell
     /// `(i, j)`. A parent reads a complete child by arithmetic
     /// ([`CompleteLookup`](super::child_lookup::CompleteLookup)) and no
     /// candidate dies on it.
     ///
     /// Set by the builds that know it at no cost: a dense emit that
-    /// produced a node in every cell ([`Self::note_built`]), and an identity
+    /// produced a node or a slot in every cell ([`Self::note_built`]), and an identity
     /// fast path, whose carried level is the identity mapping. False until
     /// then, and for every other level; a false reading only costs the grid
     /// lookup.
@@ -286,6 +287,23 @@ impl Products {
             debug_assert!(grid.iter().enumerate().all(|(c, &n)| n as usize == c), "level {t} is not complete");
         } else if self.has_pl[t] {
             debug_assert!(list_is_complete(&self.product_lists[t], f_width, g_width), "level {t} is not complete");
+        }
+    }
+
+    /// Check level `t`'s completeness against its grid, where it has one:
+    /// a complete level's every cell holds its index, and, with `exact`,
+    /// a level whose every cell holds its index is complete.
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_order(&self, t: usize, (f_width, g_width): (usize, usize), summed: bool, exact: bool) {
+        if let Some(base) = self.arena.materialized(t) {
+            let grid = &self.arena.slab()[base.idx()..][..f_width * g_width];
+            let in_order = grid.iter().enumerate().all(|(c, &n)| n as usize == c);
+            debug_assert!(!self.complete[t] || in_order, "level {t} is marked complete and its grid is not in cell order");
+            debug_assert!(!exact || self.complete[t] || !in_order, "level {t}'s grid is in cell order and it is not marked complete");
+            #[cfg(test)]
+            super::tests::note_order_check(in_order, summed);
+            #[cfg(not(test))]
+            let _ = summed;
         }
     }
 

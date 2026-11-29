@@ -631,7 +631,7 @@ fn finish_sparse_marginal_level(
     products.finish_sparse(level, t.idx());
     // The rows were built in order, so the product list numbers the live
     // cells in cell order, as a dense emit would.
-    products.note_built(t.idx(), shape.f.here, gw.here, level.nodes().len());
+    products.note_built(t.idx(), shape.f.here, gw.here, level.slot_count());
     mark_passthrough_inlined(level, passthrough);
     Ok(())
 }
@@ -858,6 +858,12 @@ pub(super) fn build_level_dense(
             .expect("the right child's grid is materialized"),
     };
 
+    #[cfg(debug_assertions)]
+    {
+        let summed = |c: usize| run.levels[c].is_marginal();
+        run.products.debug_assert_order(li, (fw.left, gw.left), summed(li), false);
+        run.products.debug_assert_order(ri, (fw.right, gw.right), summed(ri), false);
+    }
     let complete = Sides {
         left: run.products.is_complete(li),
         right: run.products.is_complete(ri),
@@ -914,6 +920,10 @@ pub(super) fn build_level_dense(
     // (`run_level_described_stream`): a column holds fewer than 2^30 values,
     // so a word it reads has bit 30 clear and is the slot the row loop reads
     // under either child view.
+    #[cfg(debug_assertions)]
+    if matches!(stream_state, Some(StreamLevelState::Float(_))) {
+        super::debug_assert_sides_order(run, shape, sides);
+    }
     if let Some(StreamLevelState::Float(values)) = &mut stream_state
         && !crate::diagram::stored_levels_forced()
         && let Some((summed, work)) = super::compose::plan_sums(
@@ -924,8 +934,6 @@ pub(super) fn build_level_dense(
             sides,
             complete,
             grouped,
-            run.products.arena.slab(),
-            bases,
         )
     {
         let [level, left_level, right_level] = run
@@ -1009,20 +1017,9 @@ pub(super) fn build_level_dense(
         && !grid_lookups_forced()
         && sweep.ws.as_ref().is_some_and(|w| w.is_bounded())
     {
-        super::compose::plan_marginal(
-            lim,
-            f_t,
-            g_t,
-            shape,
-            sides,
-            complete,
-            grouped,
-            run.products.arena.slab(),
-            Sides {
-                left: Some(bases.left),
-                right: Some(bases.right),
-            },
-        )
+        #[cfg(debug_assertions)]
+        super::debug_assert_sides_order(run, shape, sides);
+        super::compose::plan_marginal(lim, f_t, g_t, shape, sides, complete, grouped)
     } else {
         None
     };

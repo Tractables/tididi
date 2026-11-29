@@ -380,13 +380,11 @@ fn describes_marginal_child(
     {
         return false;
     }
+    #[cfg(debug_assertions)]
+    debug_assert_sides_order(run, shape, plan.sides);
     let complete = Sides {
         left: run.products.is_complete(li),
         right: run.products.is_complete(ri),
-    };
-    let bases = Sides {
-        left: run.products.arena.materialized(li),
-        right: run.products.arena.materialized(ri),
     };
     let grouped = plan.both_multi_pair
         && !plan.sides.left.is_passthrough()
@@ -399,10 +397,22 @@ fn describes_marginal_child(
         plan.sides,
         complete,
         grouped,
-        run.products.arena.slab(),
-        bases,
     )
     .is_some()
+}
+
+/// Check that each child side of `shape` a description reads through its
+/// grid, every side `sides` does not carry, is marked complete exactly
+/// where its grid is in cell order.
+#[cfg(debug_assertions)]
+pub(super) fn debug_assert_sides_order(run: &ApplyRun, shape: LevelShape, sides: Sides<SidePlan>) {
+    let check = |c: VtreeIdx, widths: (usize, usize), side: SidePlan| {
+        if side.carrier.is_none() {
+            run.products.debug_assert_order(c.idx(), widths, run.levels[c.idx()].is_marginal(), true);
+        }
+    };
+    check(shape.left, (shape.f.left, shape.g.left), sides.left);
+    check(shape.right, (shape.f.right, shape.g.right), sides.right);
 }
 
 /// How the sweep delivers its result and handles refused operands.

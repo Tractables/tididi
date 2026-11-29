@@ -310,9 +310,8 @@ fn compose_described(
 /// conditions on the operands). A carried side takes the carrying operand's
 /// slots as they are, at stride 1, where the other operand names slot 0 on
 /// that side at every pair; any other side is read through its child grid,
-/// which must be complete: every cell live, its slot the cell's index,
-/// which `complete` records or the grid at `bases` shows.
-#[expect(clippy::too_many_arguments)]
+/// which must be complete: every cell live, its slot the cell's index
+/// ([`Products::is_complete`](crate::apply::conjoin::products::Products::is_complete)).
 pub(super) fn plan_marginal(
     lim: &crate::limits::Limits,
     f: &TddLevel,
@@ -321,16 +320,9 @@ pub(super) fn plan_marginal(
     sides: Sides<SidePlan>,
     complete: Sides<bool>,
     grouped: bool,
-    slab: &[u32],
-    bases: Sides<Option<GridBase>>,
 ) -> Option<ImplicitLevel> {
     let (df, dg, ()) = fit_operands(lim, f, g, shape, || Some(()))?;
-    let stride = strides(
-        shape,
-        sides,
-        (complete, bases, slab),
-        (df.slot_range(), dg.slot_range()),
-    )?;
+    let stride = strides(shape, sides, complete, (df.slot_range(), dg.slot_range()))?;
     compose_described(&df, &dg, stride, grouped)
 }
 
@@ -340,47 +332,31 @@ type SlotRange = ((i64, i64), (i64, i64));
 /// The stride of each side's slots in the product of operands whose slots
 /// lie in the two ranges, `f`'s then `g`'s: 1 where one operand's slots
 /// are carried and the other's are all 0, the other operand's width at the
-/// child where the child grid numbers its cells in order
-/// ([`plan_marginal`]).
+/// child where the child is complete ([`plan_marginal`]).
 fn strides(
     shape: LevelShape,
     sides: Sides<SidePlan>,
-    (complete, bases, slab): (Sides<bool>, Sides<Option<GridBase>>, &[u32]),
+    complete: Sides<bool>,
     ((fl, fh), (gl, gh)): (SlotRange, SlotRange),
 ) -> Option<(usize, usize)> {
     use crate::apply::conjoin::marginal_plan::Carrier;
-    let in_cell_order = |complete: bool, base: Option<GridBase>, cells: usize| {
-        complete
-            || base.is_some_and(|b| {
-                slab[b.idx()..][..cells]
-                    .iter()
-                    .enumerate()
-                    .all(|(c, &s)| s as usize == c)
-            })
-    };
-    let stride = |carrier: Option<Carrier>,
-                  zero: (bool, bool),
-                  complete: bool,
-                  base: Option<GridBase>,
-                  widths: (usize, usize)| match carrier {
+    let stride = |carrier: Option<Carrier>, zero: (bool, bool), complete: bool, g_width: usize| match carrier {
         Some(Carrier::F) => zero.1.then_some(1),
         Some(Carrier::G) => zero.0.then_some(1),
-        None => in_cell_order(complete, base, widths.0 * widths.1).then_some(widths.1),
+        None => complete.then_some(g_width),
     };
-    let (fw, gw) = (shape.f, shape.g);
+    let gw = shape.g;
     let left = stride(
         sides.left.carrier,
         (fl.0 == 0 && fh.0 == 0, gl.0 == 0 && gh.0 == 0),
         complete.left,
-        bases.left,
-        (fw.left, gw.left),
+        gw.left,
     )?;
     let right = stride(
         sides.right.carrier,
         (fl.1 == 0 && fh.1 == 0, gl.1 == 0 && gh.1 == 0),
         complete.right,
-        bases.right,
-        (fw.right, gw.right),
+        gw.right,
     )?;
     Some((left, right))
 }
@@ -394,7 +370,6 @@ fn strides(
 /// grid is complete where every cell of it is live, its cells' slots taken
 /// in cell order. No pair dies on such a level, so the row loop would
 /// charge every cell all its pairs ([`work`]).
-#[expect(clippy::too_many_arguments)]
 pub(super) fn plan_sums(
     lim: &crate::limits::Limits,
     f: &TddLevel,
@@ -403,21 +378,14 @@ pub(super) fn plan_sums(
     sides: Sides<SidePlan>,
     complete: Sides<bool>,
     grouped: bool,
-    slab: &[u32],
-    bases: Sides<GridBase>,
 ) -> Option<(Summed, u64)> {
-    let bases = Sides {
-        left: Some(bases.left),
-        right: Some(bases.right),
+    let (summed, work) = match plan_marginal(lim, f, g, shape, sides, complete, grouped) {
+        Some(product) => {
+            let work = work((shape.f.here, shape.g.here), &product);
+            (Summed::Described(product), work)
+        }
+        None => plan_stored(lim, (f, g), shape, sides, complete, grouped)?,
     };
-    let (summed, work) =
-        match plan_marginal(lim, f, g, shape, sides, complete, grouped, slab, bases) {
-            Some(product) => {
-                let work = work((shape.f.here, shape.g.here), &product);
-                (Summed::Described(product), work)
-            }
-            None => plan_stored(lim, (f, g), shape, sides, (complete, bases, slab), grouped)?,
-        };
     lim.cannot_stop_within(work, 0).then_some((summed, work))
 }
 
@@ -431,7 +399,7 @@ fn plan_stored(
     (f, g): (&TddLevel, &TddLevel),
     shape: LevelShape,
     sides: Sides<SidePlan>,
-    grids: (Sides<bool>, Sides<Option<GridBase>>, &[u32]),
+    complete: Sides<bool>,
     grouped: bool,
 ) -> Option<(Summed, u64)> {
     if !shapes_fit(lim, f, g, shape) {
@@ -459,7 +427,7 @@ fn plan_stored(
         return None;
     }
     let (gl, gh) = dg.slot_range();
-    let (sl, sr) = strides(shape, sides, grids, ((lo, hi), (gl, gh)))?;
+    let (sl, sr) = strides(shape, sides, complete, ((lo, hi), (gl, gh)))?;
     let (sl, sr) = (sl as i64, sr as i64);
     let range = (
         (lo.0 * sl + gl.0, lo.1 * sr + gl.1),

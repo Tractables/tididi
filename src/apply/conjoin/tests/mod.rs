@@ -129,6 +129,24 @@ thread_local! {
     pub(crate) static ROW_READS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The child grids this thread checked against their completeness
+    /// ([`note_order_check`]): complete structural ones, complete summed
+    /// ones, and others.
+    pub(crate) static ORDER_CHECKS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Count a child grid checked against its completeness on this thread.
+#[cfg(debug_assertions)]
+pub(crate) fn note_order_check(complete: bool, summed: bool) {
+    ORDER_CHECKS.with(|c| {
+        let mut n = c.get();
+        n[if !complete { 2 } else { usize::from(summed) }] += 1;
+        c.set(n);
+    });
+}
+
 /// Count a child row read as floats on this thread, as a run of its column
 /// where `run`.
 pub(crate) fn note_row_read(run: bool) {

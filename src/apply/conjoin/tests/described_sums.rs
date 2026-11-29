@@ -254,6 +254,29 @@ fn complete_levels_match_the_cells() {
     });
 }
 
+/// A child grid is marked complete exactly where it holds every cell's
+/// index (`Products::debug_assert_order`, at every level that reads its
+/// child grids): structural and summed children in cell order, and
+/// children with dead cells, from conditioned operands and a contradiction.
+#[cfg(debug_assertions)]
+#[test]
+fn completeness_matches_the_child_grids() {
+    let before = super::ORDER_CHECKS.with(std::cell::Cell::get);
+    sums_at_every_height(16, 2, false, 0, 0x5d_0031);
+    sums_at_every_height(16, 4, false, 0, 0x5d_0032);
+    with_floor(2, || sums_at_every_height(16, 2, false, 1, 0x5d_0033));
+    let mut rng = Lcg::new(0x5d_0034);
+    let (_, parts) = parts(16, 2, false, &[], &mut rng);
+    let eng = Engine::new();
+    let no = eng.negate(&parts[0]).unwrap();
+    eng.and(&parts[0], &parts[1]).unwrap();
+    eng.and(&parts[0], &no).unwrap();
+    let after = super::ORDER_CHECKS.with(std::cell::Cell::get);
+    for (k, what) in ["complete structural", "complete summed", "incomplete"].iter().enumerate() {
+        assert!(after[k] > before[k], "no {what} child grid was checked");
+    }
+}
+
 /// Weights hundreds of binades apart: columns the plain products do not
 /// cover are summed by the row loop, the others off their descriptions.
 #[test]
