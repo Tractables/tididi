@@ -136,10 +136,10 @@ fn reach(f: &Tdd) -> Reach {
     let vtree = f.vtree();
     let mut seen = Reach::default();
     for t in (0..vtree.num_nodes() as u32).map(VtreeIdx) {
-        if vtree.node(t).is_leaf() || f.level(t).is_marginal() { continue; }
+        if vtree.node(t).is_leaf() || f.stored_level(t).is_marginal() { continue; }
         let (l, r) = vtree.children(t);
-        let (lv, rv) = (f.level(l).child_decoder(), f.level(r).child_decoder());
-        f.level(t).for_each_node_pair_ignoring_counts(|_, p| {
+        let (lv, rv) = (f.stored_level(l).child_decoder(), f.stored_level(r).child_decoder());
+        f.stored_level(t).for_each_node_pair_ignoring_counts(|_, p| {
             for c in [lv.child(p.left), rv.child(p.right)] {
                 match c {
                     ChildRef::Value(ValueRef::Inline(_)) => seen.inline += 1,
@@ -168,7 +168,7 @@ fn check_levels(eng: &Engine, m: &Tdd, w: &Weighted, context: &str) {
         let column = eng.evaluate_columns_at(m, t, &Columns(w)).unwrap();
         assert_eq!(&column, values, "{context}: the columns at level {}", t.idx());
         if vtree.node(t).is_leaf() { continue; }
-        let level = m.level(t);
+        let level = m.stored_level(t);
         if let Some(counts) = level.marginal_counts() {
             for (i, &n) in counts.iter().enumerate() {
                 let n = match n {
@@ -180,7 +180,7 @@ fn check_levels(eng: &Engine, m: &Tdd, w: &Weighted, context: &str) {
             continue;
         }
         let (l, r) = vtree.children(t);
-        let side = |c: VtreeIdx, side| match m.level(c).child_decoder().child(side) {
+        let side = |c: VtreeIdx, side| match m.stored_level(c).child_decoder().child(side) {
             ChildRef::Value(ValueRef::Inline(n)) => w.count_of(&BigUint::from(n)),
             ChildRef::Value(ValueRef::Slot(i)) | ChildRef::Node(crate::diagram::NodeIdx(i)) => at[c.idx()][i as usize],
         };
@@ -271,7 +271,7 @@ fn a_marginalizing_conjunction_evaluates_as_the_plain_one() {
             let context = format!("round {round}, targets {targets:?}");
             let expected = eng.evaluate(&both, &w).unwrap();
             assert_eval_matches(&eng, &m, &w, expected, &context);
-            marginal += usize::from(m.levels().iter().any(|l| l.is_marginal()));
+            marginal += usize::from(m.levels().unwrap().iter().any(|l| l.is_marginal()));
         }
     }
     assert!(marginal > 0, "some conjunction kept a marginal level");
@@ -296,7 +296,7 @@ fn a_count_past_u128_is_valued_exactly() {
         let expected = eng.evaluate(&g, &w).unwrap();
         let mut m = g;
         crate::test_helpers::marginalize_under(&eng, &mut m, &[right]).unwrap();
-        assert!(m.level(right).marginal_counts().unwrap().contains(&u128::MAX), "the count overflowed");
+        assert!(m.stored_level(right).marginal_counts().unwrap().contains(&u128::MAX), "the count overflowed");
         assert!(reach(&m).slots > 0, "the root reads the count from its slot");
         assert_eval_matches(&eng, &m, &w, expected, "past u128");
     }
@@ -319,7 +319,7 @@ fn hand_built_marginal_levels_read_their_counts() {
     // Two stored slots, 2^31 and 2^32, too large to ride inline.
     for second in [LeafLabel::Pos, LeafLabel::Neg] {
         let (f, [m, _, _, _]) = marginal_boundary(second);
-        let counts = f.level(m).marginal_counts().unwrap().to_vec();
+        let counts = f.stored_level(m).marginal_counts().unwrap().to_vec();
         let w = Weighted::new(&mut rng, 5, &[VarId(2), VarId(5)], true);
         let x = |v: u32, label| w.weight(VarId(v), label);
         let right = mul(x(3, LeafLabel::Pos), x(4, LeafLabel::One));

@@ -17,12 +17,12 @@ fn test_constant_one() {
 
     // Internal levels have width 1 (one node with pair (One, One))
     for (t, _left, _right) in vtree.internal_bottomup() {
-        assert_eq!(tdd.level(t).slot_count(), 1, "Internal width at {:?}", t);
+        assert_eq!(tdd.stored_level(t).slot_count(), 1, "Internal width at {:?}", t);
     }
     // Leaf levels are marginal (empty nodes vec, virtual width 3)
     for (t, _var) in vtree.leaf_bottomup() {
         assert_eq!(
-            tdd.level(t).slot_count(),
+            tdd.stored_level(t).slot_count(),
             0,
             "Leaf level should have no stored nodes"
         );

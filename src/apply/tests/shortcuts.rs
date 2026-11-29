@@ -78,7 +78,7 @@ fn with_unreachable_twin(mut f: Tdd) -> Tdd {
     let mut checked = f.clone();
     checked.minimize().unwrap();
     assert_canonical(&checked);
-    assert!(checked.level(root).nodes().len() < f.level(root).nodes().len());
+    assert!(checked.stored_level(root).nodes().len() < f.stored_level(root).nodes().len());
     f
 }
 
@@ -91,13 +91,13 @@ fn empty_substitution_and_renaming_preserve_storage_without_reserving() {
     for rename in [false, true] {
         let input = f.clone();
         let root = input.output().vtree;
-        let ptr = input.level(root).nodes.stored().as_ptr();
+        let ptr = input.stored_level(root).nodes.stored().as_ptr();
         let result = {
             let _scope = eng.limits().scope(LimitConfig::none().with_memory_budget_bytes(Some(0)));
             if rename { eng.rename_vars(input, &[]) } else { eng.substitute(input, &[]) }
         }.unwrap();
-        assert_eq!(result.level(root).nodes.stored().as_ptr(), ptr);
-        assert_eq!(result.level(root).nodes, f.level(root).nodes);
+        assert_eq!(result.stored_level(root).nodes.stored().as_ptr(), ptr);
+        assert_eq!(result.stored_level(root).nodes, f.stored_level(root).nodes);
         assert!(eng.equivalent(&result, &f).unwrap());
     }
 }

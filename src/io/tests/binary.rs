@@ -59,7 +59,7 @@ fn reseal(bytes: &mut Vec<u8>) {
 fn assert_same_levels(a: &Tdd, b: &Tdd, what: &str) {
     assert_eq!(a.output(), b.output(), "{what}: output");
     for t in a.vtree().bottomup() {
-        let (x, y) = (a.level(t), b.level(t));
+        let (x, y) = (a.stored_level(t), b.stored_level(t));
         assert_eq!(x.nodes().len(), y.nodes().len(), "{what}: level {t:?} width");
         for i in 0..x.nodes().len() {
             assert_eq!(x.pairs_vec(i), y.pairs_vec(i), "{what}: level {t:?} node {i}");
@@ -131,7 +131,7 @@ fn wide_levels_round_trip() {
     for (shape, vtree) in vtree_shapes(20) {
         let f = Tdd::from_models(&vtree, &vars, &rows).unwrap();
         assert_canonical(&f);
-        assert!(!f.level(vtree.root()).nodes().is_empty());
+        assert!(!f.stored_level(vtree.root()).nodes().is_empty());
         let bytes = binary(&f);
         assert!(bytes.len() * 2 < text(&f).len(), "{shape}: binary {} bytes, text {}", bytes.len(), text(&f).len());
         round_trip(&f, shape);
@@ -634,9 +634,9 @@ fn both_writers_preserve_node_and_pair_order_when_compacting_gaps() {
         read_tdd_binary(&mut bytes.as_slice(), &vtree).unwrap(),
     ] {
         assert_eq!(back.output().local, NodeIdx(0));
-        assert_eq!(back.level(left).slot_count(), 2);
-        assert_eq!(back.level(right).slot_count(), 1);
-        assert_eq!(back.level(root).pairs_vec(0), vec![ChildPair::new(NodeIdx(1), NodeIdx(0)), ChildPair::new(NodeIdx(0), NodeIdx(0))]);
+        assert_eq!(back.stored_level(left).slot_count(), 2);
+        assert_eq!(back.stored_level(right).slot_count(), 1);
+        assert_eq!(back.stored_level(root).pairs_vec(0), vec![ChildPair::new(NodeIdx(1), NodeIdx(0)), ChildPair::new(NodeIdx(0), NodeIdx(0))]);
         assert_eq!(back.model_count().unwrap(), 2u32.into());
         assert_eq!(binary(&back), bytes);
         assert_eq!(text(&back), written);

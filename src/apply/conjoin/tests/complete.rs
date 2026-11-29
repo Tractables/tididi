@@ -99,7 +99,7 @@ fn equalities(vtree: &crate::vtree::Home, pairs: &[(i32, i32)]) -> Tdd {
 
 /// The live pairs at the root of `t`'s vtree.
 fn root_pairs(t: &Tdd) -> usize {
-    t.level(t.vtree().root()).live_pairs()
+    t.stored_level(t.vtree().root()).live_pairs()
 }
 
 /// Two roots of 128 pairs each, over disjoint supports, make a root of

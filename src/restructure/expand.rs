@@ -265,14 +265,14 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
         used[output.local.idx()] = true;
     }
     for (t, left, right) in reduced.internal_bottomup() {
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         for node in level.nodes() {
             for pair in level.pairs_iter_of(&node) {
                 for (child, side) in [(left, pair.left), (right, pair.right)] {
                     if let Some(used) = &mut used[child.idx()]
                         && side != ZERO.into()
                     {
-                        used[leaf_node(tdd.level(child), side)] = true;
+                        used[leaf_node(tdd.stored_level(child), side)] = true;
                     }
                 }
             }
@@ -313,7 +313,7 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
         let expanded = idx_map[t.idx()];
         let (left_map, right_map) = (remap[left.idx()].as_ref(), remap[right.idx()].as_ref());
         if left_map.is_none() && right_map.is_none() {
-            let level = LevelView::unweighted(tdd.level(t)).expect("a structural level has no weighted column");
+            let level = LevelView::unweighted(tdd.stored_level(t)).expect("a structural level has no weighted column");
             out.replace_level(eng, expanded, level)?;
             continue;
         }
@@ -321,7 +321,7 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
         // to both literal nodes for a true node not built; references into
         // other levels are kept.
         let redirect = |child: VtreeIdx, map: Option<&[Option<NodeIdx>; 3]>, side: EncodedChildRef| match map {
-            Some(map) if side != ZERO.into() => match map[leaf_node(tdd.level(child), side)] {
+            Some(map) if side != ZERO.into() => match map[leaf_node(tdd.stored_level(child), side)] {
                 Some(node) => ([node.into(); 2], 1),
                 None => {
                     let built = |at: NodeIdx| map[at.idx()].expect("a true node not built has both literal nodes").into();
@@ -330,7 +330,7 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
             },
             _ => ([side; 2], 1),
         };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         let mut pairs = Vec::new();
         for node in level.nodes() {
             pairs.clear();

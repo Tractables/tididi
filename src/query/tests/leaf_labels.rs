@@ -161,7 +161,7 @@ fn leaf_scan_stops_before_finishing_a_parent_and_can_retry() {
     let tree = Home::new(Vtree::balanced(2));
     let f = eng.clause(&tree, [1, 2]).unwrap();
     assert_canonical(&f);
-    assert!(f.level(tree.root()).pair_count_at(0) > 1);
+    assert!(f.stored_level(tree.root()).pair_count_at(0) > 1);
     let lim = eng.limits();
     let before = lim.work_units();
     let mut visited = 0;
@@ -202,7 +202,7 @@ fn support_and_backbone_charge_every_pair_of_a_leaf_parent_however_far_they_read
         let mut expected = 0u64;
         for (t, left, right) in f.vtree().internal_bottomup() {
             let leaves = [left, right].iter().filter(|&&c| f.vtree().node(c).is_leaf()).count() as u64;
-            let pairs: u64 = (0..f.level(t).nodes().len()).map(|i| f.level(t).pair_count_at(i) as u64).sum();
+            let pairs: u64 = (0..f.stored_level(t).nodes().len()).map(|i| f.stored_level(t).pair_count_at(i) as u64).sum();
             expected += leaves * pairs;
         }
         let before = lim.work_units();
@@ -248,7 +248,7 @@ fn an_implicit_leaf_parent_names_the_labels_of_its_stored_copy() {
             }
             described += f.vtree().internal_bottomup()
                 .filter(|&(_, l, r)| f.vtree().node(l).is_leaf() || f.vtree().node(r).is_leaf())
-                .filter(|&(t, _, _)| f.level(t).implicit().is_some())
+                .filter(|&(t, _, _)| f.stored_level(t).implicit().is_some())
                 .count();
             let stored = crate::test_helpers::stored_copies(&f);
             let (labels, charged) = read(&f);

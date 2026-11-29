@@ -110,7 +110,7 @@ pub(crate) fn check_form(f: &Tdd, what: &str) {
     }
     assert_eq!(f.levels.len(), vtree.num_nodes(), "{what}");
     for t in vtree.bottomup() {
-        assert!(!f.level(t).is_marginal() || vtree.node(t).is_leaf(), "{what}: internal summed-out level {}", t.0);
+        assert!(!f.stored_level(t).is_marginal() || vtree.node(t).is_leaf(), "{what}: internal summed-out level {}", t.0);
     }
     if vtree.num_nodes() != 0 {
         assert_eq!(f.output().vtree, vtree.root(), "{what}");
@@ -212,7 +212,7 @@ fn marginalize_matches_the_smooth_form_on_the_home() {
             // sums it.
             let summed_in_g = |x: VarId| {
                 let leaf = g.vtree().leaf_of(x).expect("a leaf of the home");
-                std::iter::successors(Some(leaf), |&t| g.vtree().node(t).parent()).any(|t| g.level(t).is_marginal())
+                std::iter::successors(Some(leaf), |&t| g.vtree().node(t).parent()).any(|t| g.stored_level(t).is_marginal())
             };
             let vars: Vec<VarId> = f.vtree().bottomup().filter(|&t| f.vtree().node(t).is_var_leaf()).map(|t| f.vtree().leaf_var(t)).filter(|&x| !summed_in_g(x)).collect();
             if f.has_marginal_level() && !vars.is_empty() {
@@ -557,19 +557,19 @@ where
         .collect();
     let range = |t: VtreeIdx| home.rank_range(vtree.home_node(t));
     for t in vtree.bottomup().filter(|&t| vtree.node(t).is_region()) {
-        assert!(f.level(t).is_marginal(), "{what}: region {} has a structural level", t.0);
+        assert!(f.stored_level(t).is_marginal(), "{what}: region {} has a structural level", t.0);
     }
     for (t, l, r) in vtree.internal_bottomup() {
         let at = format!("{what}: level {}", t.0);
-        assert!(!f.level(t).is_marginal(), "{at}: an internal summed level");
+        assert!(!f.stored_level(t).is_marginal(), "{at}: an internal summed level");
         let (rl, rr) = (range(l), range(r));
         let between = lacked(f, algebra, range(t).filter(|x| !rl.contains(x) && !rr.contains(x)));
-        let child = |c: VtreeIdx, side| match f.level(c).child_decoder().child(side) {
+        let child = |c: VtreeIdx, side| match f.stored_level(c).child_decoder().child(side) {
             ChildRef::Node(n) => values[c.idx()][n.idx()].clone(),
             ChildRef::Value(ValueRef::Slot(i)) => values[c.idx()][i as usize].clone(),
             ChildRef::Value(ValueRef::Inline(n)) => algebra.count(&BigUint::from(n)).expect("the algebra values counts"),
         };
-        for (n, pairs) in f.level(t).internal_inputs_iter() {
+        for (n, pairs) in f.stored_level(t).internal_inputs_iter() {
             let mut sum = algebra.zero();
             for pair in pairs {
                 algebra.add_assign(&mut sum, &algebra.mul(&child(l, pair.left), &child(r, pair.right)));
@@ -601,13 +601,13 @@ fn check_own_counts(f: &Tdd, what: &str) {
         let want: Vec<u128> = want.iter().map(crate::test_helpers::big_to_u128).collect();
         assert_eq!(got, &want, "{what}: node counts at {t}");
     }
-    let child = |c: VtreeIdx, side| match f.level(c).child_decoder().child(side) {
+    let child = |c: VtreeIdx, side| match f.stored_level(c).child_decoder().child(side) {
         ChildRef::Node(n) => counts[c.idx()][n.idx()],
         ChildRef::Value(ValueRef::Slot(i)) => counts[c.idx()][i as usize],
         ChildRef::Value(ValueRef::Inline(n)) => u128::from(n),
     };
     for (t, l, r) in vtree.internal_bottomup() {
-        for (n, pairs) in f.level(t).internal_inputs_iter() {
+        for (n, pairs) in f.stored_level(t).internal_inputs_iter() {
             let sum: u128 = pairs.map(|pair| child(l, pair.left) * child(r, pair.right)).sum();
             assert_eq!(counts[t.idx()][n], sum, "{what}: node counts at {}, node {n}", t.0);
         }
@@ -629,7 +629,7 @@ fn a_level_beside_a_region_and_a_lacked_variable_composes_to_the_root() {
     f.marginalize(|v| v == VarId(1)).unwrap();
     let region = f.vtree().regions().next().expect("a region");
     assert_eq!(f.evaluate(&Counting).unwrap(), BigUint::from(12u32));
-    let counts: Vec<BigUint> = f.level(region).marginal_counts().unwrap().iter().map(|&c| BigUint::from(c)).collect();
+    let counts: Vec<BigUint> = f.stored_level(region).marginal_counts().unwrap().iter().map(|&c| BigUint::from(c)).collect();
     assert_eq!(f.evaluate_at(region, &Counting).unwrap(), counts);
     assert!(check_composes(&f, &Counting, "x1 summed"));
 }

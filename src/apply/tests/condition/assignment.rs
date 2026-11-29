@@ -204,7 +204,7 @@ fn falsity_cascades_preserve_marginal_sibling_values_on_either_side() {
             assert_canonical(&f);
             crate::test_helpers::marginalize_under(&eng, &mut f, &[sibling]).unwrap();
             assert_canonical(&f);
-            assert!(!f.level(target).is_marginal());
+            assert!(!f.stored_level(target).is_marginal());
             for all_false in [false, true] {
                 let mut assignment = vec![-(offset + 1)];
                 if all_false {

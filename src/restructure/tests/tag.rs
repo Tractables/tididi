@@ -62,7 +62,7 @@ fn check(f: &Tdd, at: VtreeIdx, tags: &[Option<u32>]) {
 
 /// Tags of every slot of `at`, cycling through the codes and skipping one.
 fn cycling(f: &Tdd, at: VtreeIdx) -> Vec<Option<u32>> {
-    let width = if f.vtree().node(at).is_leaf() { LEAF_WIDTH } else { f.level(at).nodes().len() };
+    let width = if f.vtree().node(at).is_leaf() { LEAF_WIDTH } else { f.stored_level(at).nodes().len() };
     (0..width).map(|i| (i != 1).then_some(i as u32 % CODES.len() as u32)).collect()
 }
 
@@ -133,7 +133,7 @@ fn a_level_summed_beside_the_tagged_one_is_not_read() {
             check(&f, left, &cycling(&f, left));
             // A summed level under the tagged one is refused.
             let (into, local, code) = destination(&f, vtree.root());
-            let tags = vec![Some(0); f.level(vtree.root()).nodes().len()];
+            let tags = vec![Some(0); f.stored_level(vtree.root()).nodes().len()];
             assert!(matches!(
                 eng.tag_level(&f, vtree.root(), &into, |v| local[v.idx()].unwrap(), &tags, &code, &CODES),
                 Err(TagError::Operation(OperationError::MarginalLevel(level))) if vtree.in_subtree(level, right),
@@ -162,7 +162,7 @@ fn nothing_tagged_is_false() {
     let f = compile_clauses(&vtree, &[vec![1, 2], vec![3, 4]]);
     let (left, _) = vtree.children(vtree.root());
     let (into, local, code) = destination(&f, left);
-    let none = vec![None; f.level(left).nodes().len()];
+    let none = vec![None; f.stored_level(left).nodes().len()];
     let g = Engine::new().tag_level(&f, left, &into, |v| local[v.idx()].unwrap(), &none, &code, &CODES).unwrap();
     assert!(g.is_zero());
     assert_canonical(&g);
@@ -293,7 +293,7 @@ fn wide_codes_share_the_cube_nodes_they_agree_on() {
             true => vtree.root(),
             false => left,
         };
-        let slots = f.level(at).nodes().len();
+        let slots = f.stored_level(at).nodes().len();
         let (sub, local, m) = subtree_projection(&vtree, at);
         // Widths under one word, over one, and past the widest key.
         for width in [5, 23, 70, 140] {

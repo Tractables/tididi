@@ -40,7 +40,7 @@ pub fn check_canonicity(tdd: &Tdd, rounds: u32) -> Result<(), String> {
 fn check_reachable(tdd: &Tdd) -> Result<(), String> {
     let vtree = &tdd.vtree;
     let reach = tdd.reachable_nodes();
-    for (t, _, _) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.level(t).is_marginal()) {
+    for (t, _, _) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.stored_level(t).is_marginal()) {
         if let Some(j) = (0..tdd.levels[t.idx()].slot_count()).find(|&j| !reach[t.idx()][j]) {
             return Err(format!("vtree {t:?} node {j} is not reachable from the output"));
         }
@@ -50,10 +50,10 @@ fn check_reachable(tdd: &Tdd) -> Result<(), String> {
 
 fn check_no_twins(tdd: &Tdd) -> Result<(), String> {
     let vtree = &tdd.vtree;
-    for (t, left, right) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.level(t).is_marginal()) {
+    for (t, left, right) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.stored_level(t).is_marginal()) {
         let level = &tdd.levels[t.idx()];
         for (child, side) in [(left, ChildSide::Left), (right, ChildSide::Right)] {
-            if vtree.node(child).is_leaf() || tdd.level(child).is_marginal() {
+            if vtree.node(child).is_leaf() || tdd.stored_level(child).is_marginal() {
                 continue;
             }
             let mut places: Vec<Vec<(usize, u32)>> = vec![Vec::new(); tdd.levels[child.idx()].slot_count()];
@@ -81,10 +81,10 @@ fn check_no_twins(tdd: &Tdd) -> Result<(), String> {
 
 fn check_no_leaf_twins(tdd: &Tdd) -> Result<(), String> {
     let vtree = &tdd.vtree;
-    for (t, left, right) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.level(t).is_marginal()) {
+    for (t, left, right) in vtree.internal_bottomup().filter(|&(t, _, _)| !tdd.stored_level(t).is_marginal()) {
         let level = &tdd.levels[t.idx()];
         for (child, side) in [(left, ChildSide::Left), (right, ChildSide::Right)] {
-            if !vtree.node(child).is_var_leaf() || tdd.level(child).is_marginal() {
+            if !vtree.node(child).is_var_leaf() || tdd.stored_level(child).is_marginal() {
                 continue;
             }
             let mut literal = false;

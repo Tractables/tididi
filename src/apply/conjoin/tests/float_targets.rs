@@ -30,7 +30,7 @@ fn draw_weights(rng: &mut Lcg, num_vars: u32, signed: bool) -> RationalWeights {
 fn finished(tree: &Vtree, acc: &Tdd, rest: &[Vec<i32>]) -> Vec<VtreeIdx> {
     let live: std::collections::HashSet<u32> = rest.iter().flatten().map(|l| l.unsigned_abs()).collect();
     tree.bottomup()
-        .filter(|&t| !tree.node(t).is_leaf() && !acc.level(t).is_marginal())
+        .filter(|&t| !tree.node(t).is_leaf() && !acc.stored_level(t).is_marginal())
         .filter(|&t| tree.subtree(t).all(|x| match *tree.node(x) {
             VtreeNode::Leaf { var, .. } => !live.contains(&var.0),
             _ => true,
@@ -60,7 +60,7 @@ fn walk(eng: &Engine, tree: &Vtree, clauses: &[Vec<i32>], store: &Weights) -> Td
             return acc;
         }
         for &t in &targets {
-            assert!(acc.level(t).is_marginal(), "target {t:?} after clause {k}, {:?}", store.arithmetic());
+            assert!(acc.stored_level(t).is_marginal(), "target {t:?} after clause {k}, {:?}", store.arithmetic());
         }
         acc.weights().unwrap().check_levels(&acc.vtree, &acc.levels[..]).unwrap();
         let mut minimized = acc.clone();

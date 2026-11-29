@@ -434,7 +434,7 @@ fn the_pair_index_charges_one_entry_per_pair_of_every_node() {
     // pair count of the nodes, not the arena length.
     let vtree = Home::new(Vtree::balanced(8));
     let tdd = Tdd::cube(&vtree, assignment(8, 0b1010_0110)).unwrap();
-    let live_pairs: usize = vtree.internal_bottomup().map(|(t, _, _)| tdd.level(t).live_pairs()).sum();
+    let live_pairs: usize = vtree.internal_bottomup().map(|(t, _, _)| tdd.stored_level(t).live_pairs()).sum();
     assert_eq!(live_pairs, 7);
     let eng = Engine::new();
     let index = Index::build(&eng, &tdd).unwrap();

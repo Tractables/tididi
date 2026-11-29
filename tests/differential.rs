@@ -591,7 +591,7 @@ fn text_round_trip(case: &Case) {
 fn assert_levels_identical(a: &Tdd, b: &Tdd, what: &str) {
     assert_eq!(a.output(), b.output(), "{what}: output");
     for t in a.vtree().bottomup() {
-        let (la, lb) = (a.level(t), b.level(t));
+        let (la, lb) = (a.level(t).unwrap(), b.level(t).unwrap());
         assert_eq!(la.nodes().len(), lb.nodes().len(), "{what}: level {t:?}");
         for i in 0..la.nodes().len() {
             assert_eq!(la.pairs_vec(i), lb.pairs_vec(i), "{what}: level {t:?} node {i}");
@@ -1132,7 +1132,7 @@ fn marginal_evaluations_match_enumeration(case: &Case) {
         let free = 1u128 << (case.num_vars as usize - covered);
         let (lv, rv) = (f.evaluate_at(left, &Count).unwrap(), f.evaluate_at(right, &Count).unwrap());
         let (lc, rc) = (f.evaluate_columns_at(left, &Counts).unwrap(), f.evaluate_columns_at(right, &Counts).unwrap());
-        let pairs = || f.level(out.vtree).node_pairs(out.local.idx()).map(|(p, _)| p);
+        let pairs = || f.level(out.vtree).unwrap().node_pairs(out.local.idx()).map(|(p, _)| p);
         let by_values: u128 = pairs().map(|p| lv[p.left.raw() as usize] * rv[p.right.raw() as usize]).sum();
         let by_columns: u128 = pairs().map(|p| lc[p.left.raw() as usize] * rc[p.right.raw() as usize]).sum();
         assert_eq!(by_values * free, count, "values at the output's children");
@@ -1353,7 +1353,7 @@ fn named_levels(f: &Tdd) -> (Option<(VtreeIdx, Named)>, Vec<NamedLevel>) {
     let mut class: Vec<Vec<usize>> = vec![Vec::new(); vtree.num_nodes()];
     let mut levels: Vec<NamedLevel> = vec![Vec::new(); vtree.num_nodes()];
     let name = |child: VtreeIdx, side: EncodedChildRef, class: &[Vec<usize>]| -> Named {
-        let level = f.level(child);
+        let level = f.level(child).unwrap();
         if !level.is_marginal() && vtree.node(child).is_leaf() {
             return Named::Label(side.raw());
         }
@@ -1370,7 +1370,7 @@ fn named_levels(f: &Tdd) -> (Option<(VtreeIdx, Named)>, Vec<NamedLevel>) {
         }
     };
     for (t, left, right) in vtree.internal_bottomup() {
-        let level = f.level(t);
+        let level = f.level(t).unwrap();
         if level.is_marginal() {
             continue;
         }
@@ -1417,7 +1417,7 @@ fn a_marginalized_child_is_the_two_step_diagram(case: &Case) {
     let vtree = &case.vtree;
     let count = BigUint::from(brute_force_count(case.num_vars, &case.clauses));
     let routes = [SparseRoute::DEFAULT, SparseRoute::new(1, 1)];
-    let one = |d: &Tdd, t: VtreeIdx| !d.is_zero() && d.vtree().node_at_home(t).is_some_and(|own| d.level(own).nodes().len() == 1);
+    let one = |d: &Tdd, t: VtreeIdx| !d.is_zero() && d.vtree().node_at_home(t).is_some_and(|own| d.level(own).unwrap().nodes().len() == 1);
     let below = vtree.bottomup().rfind(|&t| t != vtree.root() && !vtree.node(t).is_leaf() && one(&f, t) && one(&g, t));
     let children = [Some(vtree.root()), below].into_iter().flatten().filter_map(|t| match *vtree.node(t) {
         VtreeNode::Internal { left, right, .. } => Some([left, right]),

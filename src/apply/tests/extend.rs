@@ -505,7 +505,7 @@ fn a_conjunction_reads_two_nodes_at_the_top_level_of_g() {
         let out = builder.push(&eng, root, &[ChildPair::new(POS_LEAF_IDX, POS_LEAF_IDX)]).unwrap();
         builder.push(&eng, root, &[ChildPair::new(NEG_LEAF_IDX, POS_LEAF_IDX)]).unwrap();
         let g = builder.finish(TddNodeId { vtree: root, local: out }).unwrap();
-        assert_eq!(g.level(root).slot_count(), 2);
+        assert_eq!(g.stored_level(root).slot_count(), 2);
         cases += 1;
         let what = format!("seed {seed} f {f_vars:?} g {a:?} {b:?}");
         let expected = eng.and(on_home(&f, &home), on_home(&g, &home)).unwrap();

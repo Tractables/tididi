@@ -159,7 +159,7 @@ impl Engine {
                     lim.try_push(&mut result, Literal::new(var, id.local == POS_LEAF_IDX))?
                 }
                 VtreeNode::Internal { left, right, .. } => {
-                    let level = f.level(id.vtree);
+                    let level = f.stored_level(id.vtree);
                     let pair = level
                         .pairs_iter_of_idx(id.local.idx())
                         .next()
@@ -218,7 +218,7 @@ fn same_minimized(eng: &Engine, f: &Tdd, g: &Tdd) -> Result<bool, OperationError
             VtreeNode::Internal { left, right, .. } => {
                 let mut intern = FxHashMap::<Vec<ChildPair>, u32>::default();
                 for (diagram, side) in [f, g].into_iter().zip(&mut keys) {
-                    let level = diagram.level(t);
+                    let level = diagram.stored_level(t);
                     lim.reserve_exact(&mut side[t.idx()], level.nodes().len())?;
                     for node in level.nodes() {
                         let mut signature = Vec::new();

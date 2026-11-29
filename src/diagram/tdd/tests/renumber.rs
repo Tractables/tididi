@@ -12,7 +12,7 @@ fn pairs_by_node(f: &Tdd) -> Vec<Vec<Vec<ChildPair>>> {
     (0..f.levels.len()).map(|t| {
         let t = VtreeIdx(t as u32);
         if !renumbered(f, t) { return Vec::new(); }
-        let level = f.level(t);
+        let level = f.stored_level(t);
         (0..level.slot_count()).map(|i| level.pairs_iter_of_idx(i).collect()).collect()
     }).collect()
 }
@@ -40,9 +40,9 @@ fn assert_renumbering_of(g: &Tdd, f: &Tdd) {
     assert_eq!(format!("{:?}", g.dirty.loose()), format!("{:?}", f.dirty.loose()), "the loose levels");
     for t in 0..f.levels.len() {
         let t = VtreeIdx(t as u32);
-        assert_eq!(g.level(t).slot_count(), f.level(t).slot_count(), "level {t:?}");
-        if !f.level(t).is_marginal() {
-            assert_eq!(g.level(t).live_pairs(), f.level(t).live_pairs(), "level {t:?}");
+        assert_eq!(g.stored_level(t).slot_count(), f.stored_level(t).slot_count(), "level {t:?}");
+        if !f.stored_level(t).is_marginal() {
+            assert_eq!(g.stored_level(t).live_pairs(), f.stored_level(t).live_pairs(), "level {t:?}");
         }
     }
     // Recover the renumbering top-down from the outputs, and check each
@@ -92,7 +92,7 @@ fn assert_walk_order(g: &Tdd) {
     }
     for (t, left, right) in g.vtree().internal_bottomup() {
         if !renumbered(g, t) { continue; }
-        let level = g.level(t);
+        let level = g.stored_level(t);
         for child in [left, right] {
             if !renumbered(g, child) { continue; }
             let mut next = 0usize;
@@ -175,12 +175,12 @@ fn marginal_and_leaf_levels_keep_their_slots() {
     for (f, summed) in marginal_diagrams(0x3a7e17, 12, 4..9) {
         let g = f.renumber_top_down().unwrap();
         assert_marginal_canonical(&g);
-        assert!(g.level(summed).is_marginal());
+        assert!(g.stored_level(summed).is_marginal());
         assert_eq!(g.model_count().unwrap(), f.model_count().unwrap());
         for t in 0..f.levels.len() {
             let t = VtreeIdx(t as u32);
-            if f.level(t).is_marginal() {
-                assert_eq!(g.level(t).marginal_counts(), f.level(t).marginal_counts(), "level {t:?}");
+            if f.stored_level(t).is_marginal() {
+                assert_eq!(g.stored_level(t).marginal_counts(), f.stored_level(t).marginal_counts(), "level {t:?}");
             }
         }
         assert_walk_order(&g);
@@ -209,11 +209,11 @@ fn weighted_marginal_levels_keep_their_values() {
 #[test]
 fn an_implicit_level_is_read_off_its_description() {
     let (f, v, _) = x_decision_diagram(64);
-    assert!(f.level(v).implicit().is_some());
+    assert!(f.stored_level(v).implicit().is_some());
     let g = f.renumber_top_down().unwrap();
     // The walk meets the nodes in their stored order already.
     assert_eq!(pairs_by_node(&g), pairs_by_node(&f));
-    assert!(g.level(v).implicit().is_some());
+    assert!(g.stored_level(v).implicit().is_some());
     assert_renumbering_of(&g, &f);
 }
 

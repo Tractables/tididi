@@ -276,7 +276,7 @@ fn saturates(mut f: Tdd, exact: BigUint) {
     let root = f.vtree().root();
     f.marginalize(crate::test_helpers::summing(f.vtree(), &[root])).unwrap();
     crate::test_helpers::assert_canonical(&f);
-    let level = f.level(f.output().vtree);
+    let level = f.stored_level(f.output().vtree);
     let slot = f.output().local.idx();
     assert_eq!(level.marginal_counts().unwrap()[slot], u128::MAX);
     assert_eq!(level.marginal_counts_big().unwrap().get(slot), Some(&exact));

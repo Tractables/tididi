@@ -193,7 +193,7 @@ fn merged_nodes_and_leaves_named_by_both_literals() {
     assert!(g.trim(&hm).unwrap());
     check_trimmed(&g, false).unwrap();
     assert_eq!(g.vtree().num_nodes(), 3);
-    assert_eq!(g.level(g.vtree().root()).slot_count(), 1);
+    assert_eq!(g.stored_level(g.vtree().root()).slot_count(), 1);
     assert_eq!(g.model_count().unwrap(), 8u32.into());
     assert!(equiv(&f, &crate::test_helpers::embedded(&g, &home, |v| v).unwrap().0));
 
@@ -303,7 +303,7 @@ fn column_values(column: &crate::value::CountVec) -> Vec<num_bigint::BigUint> {
 /// A copy of `f` owing every reduction pass every level, as a fresh seat
 /// leaves a diagram.
 fn owing_everything(f: &Tdd) -> Tdd {
-    Tdd::from_levels_unchecked(Arc::clone(f.vtree()), f.levels().to_vec(), f.output())
+    Tdd::from_levels_unchecked(Arc::clone(f.vtree()), f.levels().unwrap().to_vec(), f.output())
 }
 
 /// One case of [`the_in_place_trim_is_the_rebuild`]: diagrams that dropped

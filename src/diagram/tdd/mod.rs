@@ -217,13 +217,22 @@ impl Tdd {
         self.output
     }
 
-    /// Every level, in vtree-node order — `levels()[t.idx()]` is the level of
+    /// Every level, in vtree-node order — `levels()?[t.idx()]` is the level of
     /// `t`. For one level, [`level`](Self::level) says it more directly. On a
     /// counted home a level stores a repeated pair once with a coefficient;
     /// [`TddLevel::node_pairs`] reads the pairs with their coefficients.
-    #[inline]
-    pub fn levels(&self) -> &[TddLevel] {
-        &self.levels
+    ///
+    /// # Errors
+    ///
+    /// [`OperationError::TableLevel`](crate::OperationError::TableLevel),
+    /// naming a table root, for a diagram with table levels, which hold no
+    /// nodes; [`Engine::expand_tables`](crate::Engine::expand_tables) gives
+    /// the diagram without them.
+    pub fn levels(&self) -> Result<&[TddLevel], crate::OperationError> {
+        match self.table_roots().first() {
+            Some(&t) => Err(crate::OperationError::TableLevel(t)),
+            None => Ok(&self.levels),
+        }
     }
 
     /// Clone the diagram with every level arena and weight column reserved
@@ -466,10 +475,28 @@ impl Tdd {
     /// repeated `k` times is stored once with coefficient `k`
     /// ([`TddLevel::node_pairs`]).
     ///
+    /// # Errors
+    ///
+    /// [`OperationError::TableLevel`](crate::OperationError::TableLevel),
+    /// naming `idx`, for a table level ([`TddLevel::is_table`]), which holds
+    /// no nodes; [`Engine::expand_tables`](crate::Engine::expand_tables)
+    /// gives the diagram without tables.
+    ///
     /// # Panics
     ///
     /// Panics if `idx` is not a node of the diagram's vtree.
-    pub fn level(&self, idx: VtreeIdx) -> &TddLevel {
+    pub fn level(&self, idx: VtreeIdx) -> Result<&TddLevel, crate::OperationError> {
+        let level = &self.levels[idx.idx()];
+        match level.is_table() {
+            true => Err(crate::OperationError::TableLevel(idx)),
+            false => Ok(level),
+        }
+    }
+
+    /// [`level`](Self::level) without the refusal: a table level reads as
+    /// a level of no nodes.
+    #[inline]
+    pub(crate) fn stored_level(&self, idx: VtreeIdx) -> &TddLevel {
         &self.levels[idx.idx()]
     }
 

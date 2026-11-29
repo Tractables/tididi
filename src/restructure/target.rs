@@ -423,7 +423,7 @@ impl Mover<'_, '_> {
     fn rotate_join(&mut self, v: VtreeIdx, w: VtreeIdx, joined: VtreeIdx) -> Result<(), RestructureError> {
         self.eng.limits().check_stop()?;
         for level in [v, w] {
-            if self.tdd.level(level).is_marginal() {
+            if self.tdd.stored_level(level).is_marginal() {
                 return Err(OperationError::MarginalLevel(level).into());
             }
         }

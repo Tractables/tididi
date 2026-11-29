@@ -84,7 +84,7 @@ fn collapse_operands(eng: &Engine) -> (Tdd, Tdd, Arc<Vtree>) {
     let mut g = eng.clause(&crate::vtree::Home::unchecked(&tree), [3, 5, 7]).unwrap();
     g = eng.and(g, eng.clause(&crate::vtree::Home::unchecked(&tree), [-4, -6, 8]).unwrap()).unwrap();
     crate::test_helpers::marginalize_under(eng, &mut f, &[ll]).unwrap();
-    assert!(f.level(ll).is_marginal() && !f.level(lr).is_marginal());
+    assert!(f.stored_level(ll).is_marginal() && !f.stored_level(lr).is_marginal());
     (f, g, tree)
 }
 
@@ -186,7 +186,7 @@ fn collapse_keeps_a_subtree_too_narrow_to_be_sparse() {
     let (f, g, tree) = collapse_operands(&eng);
     let (left, _) = tree.children(tree.root());
     let (_, lr) = tree.children(left);
-    assert!(f.level(lr).slot_count().min(g.level(lr).slot_count()) < 64);
+    assert!(f.stored_level(lr).slot_count().min(g.stored_level(lr).slot_count()) < 64);
     for sparsity in [1, 64] {
         let _scope = eng
             .limits()

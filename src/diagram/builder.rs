@@ -172,8 +172,17 @@ impl std::fmt::Debug for TddBuilder {
 
 impl Tdd {
     /// Borrow a level together with any weighted values needed to copy it.
-    pub fn level_view(&self, t: VtreeIdx) -> LevelView<'_> {
-        LevelView { level: self.level(t), weights: self.weights() }
+    ///
+    /// # Errors
+    ///
+    /// [`OperationError::TableLevel`] for a table level, as
+    /// [`level`](Self::level) refuses it.
+    pub fn level_view(&self, t: VtreeIdx) -> Result<LevelView<'_>, OperationError> {
+        Ok(LevelView { level: self.level(t)?, weights: self.weights() })
+    }
+
+    pub(crate) fn stored_level_view(&self, t: VtreeIdx) -> LevelView<'_> {
+        LevelView { level: self.stored_level(t), weights: self.weights() }
     }
 
     /// Start a diagram over `vtree`, a home's root or a projection of one,

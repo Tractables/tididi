@@ -112,7 +112,7 @@ impl Star {
     fn summed(&self, eng: &Engine) -> Tdd {
         let b = subtree(&self.vtree, &self.blocks[1]);
         let summed = crate::test_helpers::and_marginalizing_under(eng, self.f.clone(), self.e.clone(), &[b]).unwrap();
-        assert!(summed.level(b).is_marginal());
+        assert!(summed.stored_level(b).is_marginal());
         summed
     }
 
@@ -145,8 +145,8 @@ fn a_pass_through_level_never_densifies_its_joined_child() {
     // Both operands hold a node per key at the root of `a`: the grid the walk
     // would have filled under the level over `a` and `b`.
     let a = subtree(&s.vtree, &s.blocks[0]);
-    let child_grid_bytes = (summed.level(a).slot_count()
-        * s.k.level(a).slot_count()
+    let child_grid_bytes = (summed.stored_level(a).slot_count()
+        * s.k.stored_level(a).slot_count()
         * std::mem::size_of::<u32>()) as u64;
 
     let largest = Arc::new(AtomicU64::new(0));

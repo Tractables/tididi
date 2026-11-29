@@ -198,7 +198,7 @@ fn write_internal_lines<W: Write>(
         let local = &numbering[t.idx()].local;
         let left_remap = &numbering[left_vtree.idx()].local;
         let right_remap = &numbering[right_vtree.idx()].local;
-        for (i, pairs) in tdd.level(t).internal_inputs_iter() {
+        for (i, pairs) in tdd.stored_level(t).internal_inputs_iter() {
             if local[i] == OMITTED {
                 continue;
             }

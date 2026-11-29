@@ -58,7 +58,7 @@ fn a_diagram_on_a_weighted_home_reads_the_home_weights() {
     eng.marginalize(&mut f, |v| v.0 <= 2).unwrap();
     assert!(f.has_marginal_level());
     assert_eq!(f.weights(), home.weights());
-    assert!(f.vtree().bottomup().all(|t| !f.level(t).is_marginal() || f.level(t).is_weight_marginal()));
+    assert!(f.vtree().bottomup().all(|t| !f.stored_level(t).is_marginal() || f.stored_level(t).is_weight_marginal()));
     assert_eq!(value_of(&f), value_of(&g));
     crate::test_helpers::assert_canonical(&f);
 }
@@ -124,7 +124,7 @@ fn a_weighted_root_computes_what_a_weighted_home_computes() {
     let h = crate::test_helpers::and_marginalizing_under(&eng, &f, &g, &[left]).unwrap();
     let under_left: Vec<VarId> = weighted.leaf_bottomup().filter(|&(l, _)| weighted.in_subtree(l, left)).map(|(_, v)| v).collect();
     let hh = eng.and_marginalizing_where(&fh, &gh, |v| under_left.contains(&v)).unwrap();
-    assert!(h.level(left).is_weight_marginal());
+    assert!(h.stored_level(left).is_weight_marginal());
     assert_eq!(value_of(&h), value_of(&hh));
 
 }

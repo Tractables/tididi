@@ -66,7 +66,7 @@ use super::{ChildPair, NodeIdx, Tdd};
 /// let index = PairIndex::new(&g)?;
 /// let root = vtree.root();
 /// // Every pair of the output is found by its two sides, and its owner is the output.
-/// for (pair, _) in g.level(root).node_pairs(g.output().local.idx()) {
+/// for (pair, _) in g.level(root)?.node_pairs(g.output().local.idx()) {
 ///     assert_eq!(index.owner(root, pair), Some(g.output().local));
 /// }
 /// assert_eq!(index.pair_count(), g.pair_count());
@@ -223,7 +223,7 @@ fn shape_of(g: &Tdd) -> u64 {
     g.output().hash(&mut h);
     let vtree = g.vtree();
     for t in vtree.bottomup() {
-        let level = g.level(t);
+        let level = g.stored_level(t);
         level.slot_count().hash(&mut h);
         if vtree.node(t).is_leaf() || level.is_marginal() {
             continue;
@@ -316,7 +316,7 @@ impl Engine {
         let mut pairs = 0usize;
         let mut gate = lim.gate();
         for (t, l, r) in vtree.internal_bottomup() {
-            let level = g.level(t);
+            let level = g.stored_level(t);
             let live = &reach[t.idx()];
             let each = |emit: &mut dyn FnMut(ChildPair, u32)| {
                 for (i, &on) in live.iter().enumerate() {

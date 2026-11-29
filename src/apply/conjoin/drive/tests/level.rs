@@ -77,7 +77,7 @@ fn the_column_table_is_kept_wherever_a_cell_can_group() {
     let vtree = Home::new(Vtree::balanced(2));
     let t = vtree.root();
     let (long, short) = (operand(&vtree, GROUPED_MIN_PAIRS), operand(&vtree, GROUPED_MIN_PAIRS - 1));
-    let (long, short) = (long.level(t), short.level(t));
+    let (long, short) = (long.stored_level(t), short.stored_level(t));
     assert!(column_table_pays(long, long, 1, 1, true));
     assert!(!column_table_pays(long, long, 1, 1, false), "a level that does not group");
     assert!(!column_table_pays(long, short, 1, 1, true), "no column long enough");

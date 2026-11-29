@@ -51,7 +51,7 @@ impl Index {
         let mut gate = lim.gate();
 
         for (t, left, right) in vtree.internal_bottomup() {
-            let level = tdd.level(t);
+            let level = tdd.stored_level(t);
             if level.is_marginal() { return Err(OperationError::MarginalLevel(t)); }
             let left_leaf = vtree.node(left).is_leaf();
             let right_leaf = vtree.node(right).is_leaf();

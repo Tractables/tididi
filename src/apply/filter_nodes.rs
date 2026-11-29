@@ -159,7 +159,7 @@ fn sweep<'e>(eng: &'e Engine, f: &Tdd, remap: &mut [Vec<u32>]) -> Result<(Assemb
     let mut out = Assembly::new(eng, &f.vtree)?;
     for (i, source) in f.levels.iter().enumerate() {
         let t = VtreeIdx(i as u32);
-        if source.is_marginal() { out.replace_level(eng, t, f.level_view(t))?; }
+        if source.is_marginal() { out.replace_level(eng, t, f.stored_level_view(t))?; }
     }
     let mut stats = FilterStats::default();
     let mut poll = lim.gate();

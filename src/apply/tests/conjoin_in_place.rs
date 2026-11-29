@@ -160,9 +160,9 @@ fn a_cube_keeps_the_nodes_it_does_not_cut() {
     let vtree = Home::new(Vtree::balanced(8));
     let f = compile_clauses_on(&eng, &vtree, &[vec![1, 2, 5], vec![-2, 6, 7], vec![3, -8], vec![4, 5, -6]]);
     let (_, right) = vtree.children(vtree.root());
-    let before = f.level(right).nodes().len();
+    let before = f.stored_level(right).nodes().len();
     let got = eng.and_cube(f.clone(), [1, -2]).unwrap();
-    assert!(got.level(right).nodes().len() <= before);
+    assert!(got.stored_level(right).nodes().len() <= before);
     agrees(&f, &Tdd::cube(&vtree, [1, -2]).unwrap(), &got, 8, "kept");
 }
 
@@ -179,12 +179,12 @@ fn a_node_inside_the_filter_is_kept_whole() {
     let vars: Vec<VarId> = (1..=6).map(VarId).collect();
     let f = or_of_cubes(&vtree, &vars, |m| rows.iter().any(|&(a, b)| m == (a | (b << 3)) as usize));
     let (left, _) = vtree.children(vtree.root());
-    let before = f.level(left).nodes().len();
+    let before = f.stored_level(left).nodes().len();
     // The first block's codes 0..=4: a set over its variables alone.
     let set = or_of_cubes(&vtree, &vars[..3], |m| m <= 4);
     let got = eng.and_in_place(f.clone(), &set).unwrap();
     agrees(&f, &set, &got, 6, "kept whole");
-    assert!(got.level(left).nodes().len() <= before, "no product was appended under the filter's block");
+    assert!(got.stored_level(left).nodes().len() <= before, "no product was appended under the filter's block");
 }
 
 fn random_model_tdd(vtree: &crate::vtree::Home, vars: &[VarId], nvars: u32, count: usize, rng: &mut Lcg) -> Tdd {

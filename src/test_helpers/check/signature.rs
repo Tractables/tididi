@@ -87,19 +87,19 @@ pub(crate) fn eval_all_signatures(tdd: &Tdd, pos_val: &[u64], neg_val: &[u64]) -
     // indeterminate of its own, drawn from this round's assignment.
     let draw = pos_val.iter().fold(1u64, |a, &p| mod_add(mod_mul(a, 31), p));
     for t in vtree.regions() {
-        match tdd.level(t).is_marginal() {
+        match tdd.stored_level(t).is_marginal() {
             true => marginal_signatures(tdd, t, &mut signatures[t.idx()]),
             false => signatures[t.idx()][LeafLabel::One as usize] = mod_add(mod_mul(draw, u64::from(t.0) + 2), 1),
         }
     }
     for (t, left, right) in vtree.internal_bottomup() {
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         if level.is_marginal() {
             marginal_signatures(tdd, t, &mut signatures[t.idx()]);
             continue;
         }
-        let left_view = tdd.level(left).child_decoder();
-        let right_view = tdd.level(right).child_decoder();
+        let left_view = tdd.stored_level(left).child_decoder();
+        let right_view = tdd.stored_level(right).child_decoder();
         for (i, node) in level.nodes().iter().enumerate() {
             let mut total = 0u64;
             let mut any = false;
@@ -124,7 +124,7 @@ pub(crate) fn eval_all_signatures(tdd: &Tdd, pos_val: &[u64], neg_val: &[u64]) -
 /// value is the slot's whole identity, so the signature is a fingerprint of
 /// it (`weight_mod_p`).
 fn marginal_signatures(tdd: &Tdd, t: VtreeIdx, out: &mut [u64]) {
-    let level = tdd.level(t);
+    let level = tdd.stored_level(t);
     if let Some(counts) = level.marginal_counts() {
         let big = level.marginal_counts_big();
         for (i, &c) in counts.iter().enumerate() {

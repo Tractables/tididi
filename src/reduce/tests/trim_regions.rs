@@ -35,7 +35,7 @@ pub(crate) fn value_at(f: &Tdd, x: &dyn Fn(VarId) -> bool) -> BigRational {
     }
     let mut cols: Vec<Vec<BigRational>> = vec![Vec::new(); v.num_nodes()];
     let read = |cols: &[Vec<BigRational>], c: VtreeIdx, side: EncodedChildRef| -> BigRational {
-        if !f.level(c).is_marginal() {
+        if !f.stored_level(c).is_marginal() {
             return cols[c.idx()][side.raw() as usize].clone();
         }
         if side.is_reserved() {
@@ -47,7 +47,7 @@ pub(crate) fn value_at(f: &Tdd, x: &dyn Fn(VarId) -> bool) -> BigRational {
         }
     };
     for t in v.bottomup() {
-        let level = f.level(t);
+        let level = f.stored_level(t);
         cols[t.idx()] = if level.is_marginal() {
             match level.count_column() {
                 Some(c) => (0..c.len())
@@ -276,7 +276,7 @@ fn pick_leaves(f: &Tdd, rng: &mut Lcg) -> Vec<(VtreeIdx, u32)> {
         let x = leaves.swap_remove(rng.below(leaves.len() as u64) as usize);
         let p = v.node(x).parent().unwrap();
         let left = v.children(p).0 == x;
-        let level = f.level(p);
+        let level = f.stored_level(p);
         let held = |lit: u32| {
             (0..level.slot_count()).all(|j| level.pairs_iter_of_idx(j).any(|q| [lit, ONE_LEAF_IDX.0].contains(&if left { q.left } else { q.right }.raw())))
         };
@@ -296,7 +296,7 @@ fn sums_over_a_region(f: &Tdd, leaves: &[(VtreeIdx, u32)]) -> bool {
         let p = v.node(x).parent().unwrap();
         let (l, r) = v.children(p);
         let sibling = if l == x { r } else { l };
-        v.node(sibling).is_region() && (0..f.level(p).slot_count()).any(|j| f.level(p).pairs_iter_of_idx(j).len() > 1)
+        v.node(sibling).is_region() && (0..f.stored_level(p).slot_count()).any(|j| f.stored_level(p).pairs_iter_of_idx(j).len() > 1)
     })
 }
 
@@ -357,8 +357,8 @@ fn a_dropped_leaf_over_a_region_adds_the_values_its_nodes_name() {
 
 /// Whether a level of `f` holds a pair twice in a node, or two equal nodes.
 fn holds_a_multiple(f: &Tdd) -> bool {
-    f.vtree().bottomup().filter(|&t| !f.vtree().node(t).is_leaf() && !f.level(t).is_marginal()).any(|t| {
-        let level = f.level(t);
+    f.vtree().bottomup().filter(|&t| !f.vtree().node(t).is_leaf() && !f.stored_level(t).is_marginal()).any(|t| {
+        let level = f.stored_level(t);
         has_equal_nodes(level)
             || (0..level.slot_count()).any(|j| {
                 let mut pairs = pairs_of(level, j);

@@ -365,7 +365,7 @@ fn audit_case(a: &mut Audit, eng: &Engine, home: &crate::vtree::Home, f: &Tdd, g
             || e.evaluate_columns_at(h, &counts).map(|v| reached(&e, h, &v)),
             PartialEq::eq,
         );
-        a.runs("level_view", || Ok::<_, ()>(g.level_view(at).level().nodes().len()));
+        a.runs("level_view", || Ok::<_, ()>(g.stored_level_view(at).level().nodes().len()));
         a.runs("reference_slot_count", || Ok::<_, ()>(g.reference_slot_count(at)));
         if !g.vtree().node(at).is_leaf() && !g.is_zero() {
             let index = PairIndex::new(g).unwrap();

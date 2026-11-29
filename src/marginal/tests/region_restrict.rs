@@ -14,7 +14,7 @@ use crate::{Engine, Tdd};
 
 /// The variables of `f`'s leaves that it has not summed out.
 fn structural(f: &Tdd) -> Vec<VarId> {
-    f.vtree().leaf_bottomup().filter(|&(t, _)| !f.level(t).is_marginal()).map(|(_, var)| var).collect()
+    f.vtree().leaf_bottomup().filter(|&(t, _)| !f.stored_level(t).is_marginal()).map(|(_, var)| var).collect()
 }
 
 /// The number of variables `f`'s regions sum.
@@ -115,7 +115,7 @@ fn a_restriction_across_projections_reads_summed_levels_as_on_a_root() {
         shrunk += usize::from(matches!(outcome, RestrictionOutcome::Shrunk(_) | RestrictionOutcome::Unsatisfiable(_)));
         let mut g = outcome.into_tdd();
         let v = g.vtree();
-        assert!(v.regions().all(|t| g.level(t).is_marginal()), "{what}: a region of the result is not summed out");
+        assert!(v.regions().all(|t| g.stored_level(t).is_marginal()), "{what}: a region of the result is not summed out");
         assert!(v.regions().count() <= f.vtree().regions().count(), "{what}: a region the result does not have from f");
         check_restricted(&f, &care, &g, n, &what);
         eng.minimize(&mut g).unwrap();

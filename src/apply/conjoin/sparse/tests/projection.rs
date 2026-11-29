@@ -67,7 +67,7 @@ fn crossed_join(
     let (f, g) = on_one(eng, f, g);
     let ab = f.vtree().children(f.vtree().root()).0;
     assert_eq!(
-        (f.level(ab).node_count(), f.level(ab).pairs.len()),
+        (f.stored_level(ab).node_count(), f.stored_level(ab).pairs.len()),
         (64, 512)
     );
 
@@ -106,7 +106,7 @@ fn a_level_of_many_more_candidates_than_pairs_grows_its_arena_once() {
     // Eight pairs a node against a seed of f's 512 pairs: doubling would
     // grow the arena three times, the projection grows it once.
     let out = from_sparse.vtree();
-    assert_eq!(from_sparse.level(out.children(out.root()).0).live_pairs(), 64 * 63);
+    assert_eq!(from_sparse.stored_level(out.children(out.root()).0).live_pairs(), 64 * 63);
     assert!(
         levels.contains(&(ab, Route::Sparse, 1)),
         "the level's arena grew more than once: {levels:?}"
@@ -145,7 +145,7 @@ fn root_join(
     let (f, g) = on_one(eng, f, g);
     let root = f.vtree().root();
     assert_eq!(
-        (f.level(root).pairs.len(), g.level(root).pairs.len()),
+        (f.stored_level(root).pairs.len(), g.stored_level(root).pairs.len()),
         (4032, 4032)
     );
 
@@ -168,7 +168,7 @@ fn a_root_of_many_more_candidates_than_pairs_grows_its_arena_once() {
     // About 63 candidates an f pair against a seed of 4,032 pairs: doubling
     // would grow the arena six times, a projection held to eight times the
     // arena's capacity twice.
-    assert_eq!(from_sparse.level(from_sparse.vtree().root()).live_pairs(), 254_016);
+    assert_eq!(from_sparse.stored_level(from_sparse.vtree().root()).live_pairs(), 254_016);
     assert!(
         levels.contains(&(root, Route::Sparse, 1)),
         "the root's arena grew more than once: {levels:?}"

@@ -44,8 +44,8 @@ fn restrict_over_a_deep_run_of_levels_decided_on_demand() {
         .spawn(|| {
             let (f, care) = spine_operands(SPINE);
             let lazy = f.vtree.root();
-            assert!(f.level(f.vtree.children(lazy).0).is_marginal());
-            assert_eq!(care.level(f.vtree.children(lazy).1).nodes().len(), 2);
+            assert!(f.stored_level(f.vtree.children(lazy).0).is_marginal());
+            assert_eq!(care.stored_level(f.vtree.children(lazy).1).nodes().len(), 2);
             let before = crate::test_helpers::restrict_paths();
             let out = Engine::new().restrict_to_care(f, &care).unwrap();
             let after = crate::test_helpers::restrict_paths();

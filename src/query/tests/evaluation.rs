@@ -397,7 +397,7 @@ fn column_evaluation_agrees_with_evaluate_and_folds_every_node() {
             assert_eq!(counts.leaves.get(), LEAF_WIDTH * vtree.num_leaves() as usize);
             let internal: usize = (0..vtree.num_nodes())
                 .filter(|&t| !vtree.node(VtreeIdx(t as u32)).is_leaf())
-                .map(|t| f.levels()[t].slot_count())
+                .map(|t| f.levels().unwrap()[t].slot_count())
                 .sum();
             assert_eq!(counts.folds.get(), internal, "every internal node is folded once");
         }
@@ -448,7 +448,7 @@ fn holds(f: &Tdd, t: VtreeIdx, slot: u32, x: u64) -> bool {
         };
     }
     let (l, r) = vtree.children(t);
-    f.level(t).pairs_iter_of_idx(slot as usize).any(|p| holds(f, l, p.left.raw(), x) && holds(f, r, p.right.raw(), x))
+    f.stored_level(t).pairs_iter_of_idx(slot as usize).any(|p| holds(f, l, p.left.raw(), x) && holds(f, r, p.right.raw(), x))
 }
 
 /// The variables under `t`.
@@ -504,7 +504,7 @@ fn evaluating_at_a_level_values_each_node_over_its_subtree() {
             if !f.is_zero() {
                 let (l, r) = vtree.children(vtree.root());
                 let (lefts, rights) = (f.evaluate_at(l, &PlainCounts).unwrap(), f.evaluate_at(r, &PlainCounts).unwrap());
-                let output = f.level(vtree.root()).pairs_iter_of_idx(f.output().local.idx());
+                let output = f.stored_level(vtree.root()).pairs_iter_of_idx(f.output().local.idx());
                 let total: u128 = output.map(|p| lefts[p.left.raw() as usize] * rights[p.right.raw() as usize]).sum();
                 assert_eq!(total, eng.evaluate(&f, &PlainCounts).unwrap(), "round {round}");
             }

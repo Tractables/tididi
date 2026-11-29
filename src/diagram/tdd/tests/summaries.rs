@@ -4,10 +4,10 @@ use crate::test_helpers::assert_canonical;
 
 fn check(f: &Tdd) {
     assert_canonical(f);
-    let nodes: usize = f.levels().iter().map(TddLevel::slot_count).sum();
-    let width = f.levels().iter().map(TddLevel::slot_count).max().unwrap_or(0);
-    let marginal = f.levels().iter().any(TddLevel::is_marginal);
-    let pairs: usize = f.levels().iter().map(|l| (0..l.nodes().len()).map(|i| l.pair_count_at(i)).sum::<usize>()).sum();
+    let nodes: usize = f.levels().unwrap().iter().map(TddLevel::slot_count).sum();
+    let width = f.levels().unwrap().iter().map(TddLevel::slot_count).max().unwrap_or(0);
+    let marginal = f.levels().unwrap().iter().any(TddLevel::is_marginal);
+    let pairs: usize = f.levels().unwrap().iter().map(|l| (0..l.nodes().len()).map(|i| l.pair_count_at(i)).sum::<usize>()).sum();
     for _ in 0..2 {
         assert_eq!((f.node_count(), f.max_width(), f.has_marginal_level(), f.pair_count()), (nodes, width, marginal, pairs));
     }

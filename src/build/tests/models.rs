@@ -513,8 +513,8 @@ fn every_refusal_point_answers_over_budget_and_returns_the_buffers() {
 /// same order, each with the same pairs, and the same output.
 fn assert_same_levels(a: &Tdd, b: &Tdd, what: &str) {
     assert_eq!(a.output(), b.output(), "{what}: output");
-    assert_eq!(a.levels().len(), b.levels().len(), "{what}: level count");
-    for (t, (x, y)) in a.levels().iter().zip(b.levels()).enumerate() {
+    assert_eq!(a.levels().unwrap().len(), b.levels().unwrap().len(), "{what}: level count");
+    for (t, (x, y)) in a.levels().unwrap().iter().zip(b.levels().unwrap()).enumerate() {
         assert_eq!(x.nodes().len(), y.nodes().len(), "{what}: level {t}'s nodes");
         for i in 0..x.nodes().len() {
             assert_eq!(x.pairs_vec(i), y.pairs_vec(i), "{what}: level {t}, node {i}");
@@ -565,7 +565,7 @@ fn merging_table(rng: &mut Lcg, width: u32, form: usize) -> Vec<Vec<bool>> {
 /// child's node compared first.
 fn assert_numbered_by_least_pairs(f: &Tdd, what: &str) {
     for (t, _, _) in f.vtree().internal_bottomup() {
-        let level = f.level(t);
+        let level = f.stored_level(t);
         let least: Vec<(u32, u32)> = (0..level.slot_count())
             .map(|i| level.pairs_iter_of_idx(i).map(|p| (p.right.raw(), p.left.raw())).min().expect("a node has pairs"))
             .collect();

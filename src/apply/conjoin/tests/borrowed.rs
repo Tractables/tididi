@@ -337,7 +337,7 @@ fn values(t: &Tdd) -> Vec<(bool, usize, String)> {
 fn finished(tree: &Vtree, acc: &Tdd, rest: &[Vec<i32>]) -> Vec<VtreeIdx> {
     let live: std::collections::HashSet<u32> = rest.iter().flatten().map(|l| l.unsigned_abs()).collect();
     tree.bottomup()
-        .filter(|&t| !tree.node(t).is_leaf() && !acc.level(t).is_marginal())
+        .filter(|&t| !tree.node(t).is_leaf() && !acc.stored_level(t).is_marginal())
         .filter(|&t| tree.subtree(t).all(|x| match *tree.node(x) {
             crate::vtree::VtreeNode::Leaf { var, .. } => !live.contains(&var.0),
             _ => true,

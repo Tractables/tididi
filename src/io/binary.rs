@@ -504,7 +504,7 @@ pub(super) fn encode_levels(tdd: &Tdd, order: &[VtreeIdx], out: &mut Vec<u8>, co
     let (mut stream, mut mapped, mut lens) = (Vec::new(), Vec::<(u32, u32)>::new(), Vec::<usize>::new());
     for &t in order {
         let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         let local = &numbering[t.idx()].local;
         let (left_map, right_map) = (&numbering[left.idx()].local, &numbering[right.idx()].local);
         let (left_bits, right_bits) = (index_bits(numbering[left.idx()].width), index_bits(numbering[right.idx()].width));

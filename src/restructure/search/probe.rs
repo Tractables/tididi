@@ -114,7 +114,7 @@ impl RotationProbe<'_> {
     /// not rebuild.
     #[inline]
     pub fn after(&self, level: VtreeIdx) -> Option<&TddLevel> {
-        self.position(level).map(|_| self.tdd.level(level))
+        self.position(level).map(|_| self.tdd.stored_level(level))
     }
 
     /// Pair copies ([`TddLevel::pair_copies`]) over the changed levels after
@@ -124,7 +124,7 @@ impl RotationProbe<'_> {
     pub fn live_pairs_delta(&self) -> i64 {
         let mut delta = 0i64;
         for (i, &level) in self.changed.iter().enumerate() {
-            delta += self.tdd.level(level).pair_copies() as i64;
+            delta += self.tdd.stored_level(level).pair_copies() as i64;
             delta -= self.preimages[i].level.pair_copies() as i64;
         }
         delta

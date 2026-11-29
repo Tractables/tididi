@@ -76,7 +76,7 @@ fn weighted_leaf_outputs_are_satisfiable_unless_false() {
             let mut f = eng.literal(&tree, 1).unwrap();
             assert_canonical(&f);
             crate::marginal::tests::marginalize_levels(&eng, &mut f, &[tree.root()]).unwrap();
-            assert!(f.level(tree.root()).is_weight_marginal());
+            assert!(f.stored_level(tree.root()).is_weight_marginal());
             assert_eq!(f.is_sat(), Ok(true));
             f.output.local = crate::diagram::ZERO;
             assert!(!f.is_sat().unwrap());
@@ -93,7 +93,7 @@ fn structural_and_count_marginal_leaf_outputs_remain_satisfiable() {
         assert_canonical(&f);
         assert!(f.is_sat().unwrap());
         crate::marginal::tests::marginalize_levels(&eng, &mut f, &[tree.root()]).unwrap();
-        assert!(f.level(tree.root()).marginal_counts().is_some());
+        assert!(f.stored_level(tree.root()).marginal_counts().is_some());
         assert!(f.is_sat().unwrap());
     }
 }

@@ -41,7 +41,7 @@ fn root_pairs(f: &Tdd) -> Vec<(String, String)> {
     let root = vtree.root();
     let (l, r) = vtree.children(root);
     let side = |child: VtreeIdx, side| {
-        let level = f.level(child);
+        let level = f.stored_level(child);
         match level.child_decoder().child(side) {
             ChildRef::Value(ValueRef::Inline(c)) => c.to_string(),
             ChildRef::Value(ValueRef::Slot(s)) => level.marginal_counts().unwrap()[s as usize].to_string(),
@@ -49,8 +49,8 @@ fn root_pairs(f: &Tdd) -> Vec<(String, String)> {
             ChildRef::Node(n) => format!("n{}", n.idx()),
         }
     };
-    assert_eq!(f.level(root).slot_count(), 1);
-    let mut pairs: Vec<_> = f.level(root).pairs_vec(0).iter().map(|p| (side(l, p.left), side(r, p.right))).collect();
+    assert_eq!(f.stored_level(root).slot_count(), 1);
+    let mut pairs: Vec<_> = f.stored_level(root).pairs_vec(0).iter().map(|p| (side(l, p.left), side(r, p.right))).collect();
     pairs.sort();
     pairs
 }
@@ -131,7 +131,7 @@ fn a_pass_through_level_keeps_apart_what_the_projection_merges() {
     crate::test_helpers::marginalize_under(&eng, &mut g, &[summed]).unwrap();
     let middle = home_vtree.node(summed).parent().unwrap();
     let root = g.vtree().root();
-    assert_eq!((g.level(middle).slot_count(), g.level(root).pair_count_at(0)), (2, 3));
+    assert_eq!((g.stored_level(middle).slot_count(), g.stored_level(root).pair_count_at(0)), (2, 3));
 
     assert_eq!(f.model_count().unwrap(), BigUint::from(8u32));
     assert_eq!(g.model_count().unwrap(), BigUint::from(8u32));

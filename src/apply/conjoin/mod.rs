@@ -1064,7 +1064,7 @@ impl crate::Engine {
         }
         let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
         let vtree = Arc::clone(f.vtree());
-        let summed = |t: VtreeIdx| f.level(t).is_marginal() || g.level(t).is_marginal();
+        let summed = |t: VtreeIdx| f.stored_level(t).is_marginal() || g.stored_level(t).is_marginal();
         let (mut mask, _) = crate::marginal::finished(self, &vtree, summed, &summable)?;
         // A summed root is the count returned anyway: the root is counted
         // instead of built.
@@ -1121,7 +1121,7 @@ fn marginalizing_where(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>, summable:
         projected::check_shared_regions(&f, &g)?;
     }
     let vtree = Arc::clone(f.vtree());
-    let summed = |t: VtreeIdx| f.level(t).is_marginal() || g.level(t).is_marginal();
+    let summed = |t: VtreeIdx| f.stored_level(t).is_marginal() || g.stored_level(t).is_marginal();
     let (mut mask, maximal) = crate::marginal::finished(eng, &vtree, summed, summable)?;
     // A root summed in the sweep keeps one slot per product node; the fold
     // after it merges equal values and renumbers the output.
@@ -1151,7 +1151,7 @@ fn marginalizing_where(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>, summable:
     if !out.is_zero() && !maximal.is_empty() {
         debug_assert!(Arc::ptr_eq(out.vtree(), &vtree), "the conjunction is on its operands' vtree");
         #[cfg(test)]
-        tests::region::note_swept(maximal.iter().filter(|&&t| out.level(t).is_marginal()).count());
+        tests::region::note_swept(maximal.iter().filter(|&&t| out.stored_level(t).is_marginal()).count());
         crate::marginal::sum_out(eng, &mut out, &maximal)?;
     }
     counted::fold_marginal_parents(eng, &mut out)?;
@@ -1239,13 +1239,13 @@ fn collapse_target_subtrees(
     let thresholds = sparse::sparse_thresholds(eng.limits());
     let (min_grid, sparsity) = (thresholds.min_grid as u64, thresholds.sparsity_factor);
     let is_big = |u: VtreeIdx| {
-        let (fl, gl) = (f.level(u), g.level(u));
+        let (fl, gl) = (f.stored_level(u), g.stored_level(u));
         price::over_floor(fl.slot_count() as u64 * gl.slot_count() as u64, fl, gl, min_grid)
     };
-    let is_marginal = |u: VtreeIdx| f.level(u).is_marginal() || g.level(u).is_marginal();
+    let is_marginal = |u: VtreeIdx| f.stored_level(u).is_marginal() || g.stored_level(u).is_marginal();
     let relabels = |u: VtreeIdx| {
-        single_pair(&Held::reading(f), u.idx(), f.level(u).slot_count()).is_some()
-            || single_pair(&Held::reading(g), u.idx(), g.level(u).slot_count()).is_some()
+        single_pair(&Held::reading(f), u.idx(), f.stored_level(u).slot_count()).is_some()
+            || single_pair(&Held::reading(g), u.idx(), g.stored_level(u).slot_count()).is_some()
     };
 
     let mut flags: Vec<u8> = Vec::new();
@@ -1261,7 +1261,7 @@ fn collapse_target_subtrees(
             continue;
         }
         let (l, r) = vtree.children(u);
-        let (fw, gw) = (f.level(u).slot_count() as u128, g.level(u).slot_count() as u128);
+        let (fw, gw) = (f.stored_level(u).slot_count() as u128, g.stored_level(u).slot_count() as u128);
         let own = if marginal { (0, 0) } else { (fw * gw, fw * gw * fw.min(gw)) };
         let (gl, gr) = (grids[l.idx()], grids[r.idx()]);
         grids[u.idx()] = (
@@ -1277,10 +1277,10 @@ fn collapse_target_subtrees(
         if !marginal {
             here |= both & STRUCTURAL;
         }
-        if f.level(u).slot_count() == 1 {
+        if f.stored_level(u).slot_count() == 1 {
             here |= both & F_UNIT;
         }
-        if g.level(u).slot_count() == 1 {
+        if g.stored_level(u).slot_count() == 1 {
             here |= both & G_UNIT;
         }
         if big {
@@ -1316,8 +1316,8 @@ fn collapse_target_subtrees(
         let structural = here & STRUCTURAL != 0;
         let parent_sums = structural
             && here & (F_UNIT | G_UNIT) != 0
-            && f.level(parent).slot_count() == 1
-            && g.level(parent).slot_count() == 1
+            && f.stored_level(parent).slot_count() == 1
+            && g.stored_level(parent).slot_count() == 1
             && (is_big(parent) || flags[sibling.idx()] & ANY_BIG != 0);
         let sized = here & BIG != 0 && may_be_sparse(grids[c.idx()], sparsity);
         if !sized && !parent_sums {

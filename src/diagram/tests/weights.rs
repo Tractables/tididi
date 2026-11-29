@@ -16,7 +16,7 @@ fn value_of(f: &Tdd) -> num_rational::BigRational {
 fn copy_levels(eng: &Engine, vtree: &Arc<Vtree>, f: &Tdd) -> crate::diagram::TddBuilder {
     let mut b = Tdd::builder(eng, vtree).unwrap();
     for t in vtree.bottomup() {
-        b.replace_level(eng, t, f.level_view(t)).unwrap();
+        b.replace_level(eng, t, f.stored_level_view(t)).unwrap();
     }
     b
 }
@@ -57,7 +57,7 @@ fn weighted_with_a_marginal_level(eng: &Engine, vtree: &Arc<Vtree>) -> Tdd {
     let (left, _) = vtree.children(vtree.root());
     let mut f = Tdd::clause(&crate::vtree::Home::unchecked(vtree), [1, -2]).unwrap() & Tdd::clause(&crate::vtree::Home::unchecked(vtree), [2, 3]).unwrap();
     crate::marginal::tests::marginalize_levels(eng, &mut f, &[left]).unwrap();
-    assert!(f.level(left).is_weight_marginal());
+    assert!(f.stored_level(left).is_weight_marginal());
     f
 }
 
@@ -69,7 +69,7 @@ fn a_build_copying_a_weight_marginal_level_finishes_with_its_weights() {
 
     let mut b = Tdd::builder(&eng, &vtree).unwrap();
     for (t, _, _) in vtree.internal_bottomup() {
-        b.replace_level(&eng, t, f.level_view(t)).unwrap();
+        b.replace_level(&eng, t, f.stored_level_view(t)).unwrap();
     }
     let g = b
         .finish(f.output())
@@ -84,7 +84,7 @@ fn a_weighted_level_cannot_be_copied_without_its_weights() {
     let f = weighted_with_a_marginal_level(&eng, &vtree);
     crate::test_helpers::assert_canonical(&f);
     let (left, _) = vtree.children(vtree.root());
-    assert!(crate::diagram::LevelView::unweighted(f.level(left)).is_none());
+    assert!(crate::diagram::LevelView::unweighted(f.stored_level(left)).is_none());
 }
 
 /// On a home a summed-out node is a region holding the summed values, with
@@ -104,9 +104,9 @@ fn summed_out_regions_pass_the_level_check_in_every_arithmetic() {
             eng.marginalize(&mut f, |v| v.0 <= 2).unwrap();
             crate::test_helpers::assert_canonical(&f);
             let vtree = f.vtree();
-            let regions: Vec<_> = vtree.bottomup().filter(|&t| f.level(t).is_marginal()).collect();
+            let regions: Vec<_> = vtree.bottomup().filter(|&t| f.stored_level(t).is_marginal()).collect();
             assert_eq!(regions.len(), 1, "{clause:?}");
-            assert!(vtree.node(regions[0]).is_region() && f.level(regions[0]).slot_count() > 0, "{clause:?}");
+            assert!(vtree.node(regions[0]).is_region() && f.stored_level(regions[0]).slot_count() > 0, "{clause:?}");
             crate::diagram::builder::check_levels(vtree, &f.levels, f.output(), f.weights()).unwrap();
         }
     }
@@ -295,6 +295,6 @@ fn a_refused_copy_of_weight_values_is_over_budget() {
         refused += 1;
     };
     assert!(refused > 0);
-    assert_eq!(copy.level(left).weight_values().map(<[_]>::len), f.level(left).weight_values().map(<[_]>::len));
+    assert_eq!(copy.stored_level(left).weight_values().map(<[_]>::len), f.stored_level(left).weight_values().map(<[_]>::len));
     assert_eq!(value_of(&copy), value_of(&f));
 }

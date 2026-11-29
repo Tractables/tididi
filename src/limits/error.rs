@@ -54,8 +54,10 @@ pub enum OperationError {
     MarginalLevel(crate::vtree::VtreeIdx),
     /// The operation reads nodes at a table level
     /// ([`TableRegions`](crate::limits::TableRegions)): of a borrowed
-    /// operand, or in a fold that keeps a column per level (the incremental
-    /// counter, the level count readers, the evaluator);
+    /// operand, in a fold that keeps a column per level (the incremental
+    /// counter, the level count readers, the evaluator), or through the
+    /// public level readers ([`Tdd::level`](crate::Tdd::level) and its
+    /// siblings);
     /// [`Engine::expand_tables`](crate::Engine::expand_tables) gives a
     /// diagram it takes.
     TableLevel(crate::vtree::VtreeIdx),

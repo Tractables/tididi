@@ -548,7 +548,7 @@ impl<'a> Streams<'a> {
             return key;
         }
         let (hl, hr) = (self.layout.held(left), self.layout.held(right));
-        let level = self.tdd.level(t);
+        let level = self.tdd.stored_level(t);
         let pairs = level.pairs_iter_of_idx(n as usize);
         self.work += pairs.len() as u64;
         let key = match (hl, hr) {
@@ -663,7 +663,7 @@ impl<'a> Streams<'a> {
             VtreeNode::Internal { left, right, .. } => (left, right),
         };
         let (hl, hr) = (self.layout.held(left), self.layout.held(right));
-        let pairs = self.tdd.level(t).pairs_iter_of_idx(n as usize);
+        let pairs = self.tdd.stored_level(t).pairs_iter_of_idx(n as usize);
         if !stream.open {
             stream.open = true;
             stream.heap = self.open_stream_heap(pairs.clone(), left, right, hl, hr);
@@ -828,7 +828,7 @@ impl Walk<'_> {
                 VtreeNode::Internal { left, right, .. } => {
                     let pairs: Vec<(u32, u32)> = self
                         .tdd
-                        .level(t)
+                        .stored_level(t)
                         .pairs_iter_of_idx(n as usize)
                         .map(|p| (p.left.raw(), p.right.raw()))
                         .collect();

@@ -42,7 +42,7 @@ fn count(t: &Tdd) -> BigUint {
 
     // Internal levels, children first.
     for (v, l, r) in t.vtree.internal_bottomup() {
-        let lvl = t.level(v);
+        let lvl = t.stored_level(v);
 
         // A marginal level has no structure: its counts are stored.
         // `u128::MAX` marks an overflow whose exact value is in the side table.
@@ -67,7 +67,7 @@ fn count(t: &Tdd) -> BigUint {
         // A side whose child level is marginal is a tagged reference — either
         // the count itself or an index into the child's counts — so it goes
         // through that child's `child_decoder`.
-        let (lm, rm) = (t.level(l).child_decoder(), t.level(r).child_decoder());
+        let (lm, rm) = (t.stored_level(l).child_decoder(), t.stored_level(r).child_decoder());
         let side = |s, view: ChildDecoder, child: &[BigUint]| match view.child(s) {
             ChildRef::Value(ValueRef::Inline(k)) => BigUint::from(k),
             r => child[r.index().unwrap()].clone(),
@@ -98,7 +98,7 @@ fn a_hand_written_traversal_agrees_with_the_model_counter() {
     //    the root's pairs now carry inline counts on their left side.
     let (left, _right) = vtree.children(vtree.root());
     crate::test_helpers::marginalize_under(&eng, &mut f, &[left]).expect("no limits installed");
-    assert!(f.level(left).is_marginal());
+    assert!(f.stored_level(left).is_marginal());
     assert_eq!(count(&f), BigUint::from(9u32));
     assert_eq!(count(&f), f.model_count().unwrap());
 

@@ -21,10 +21,10 @@ pub(super) fn replica(eng: &Engine, f: &Tdd, keep: impl Fn(TddNodeId) -> bool) -
     let mut out = crate::diagram::TddBuilder::empty(eng, vtree).unwrap();
     for i in 0..vtree.num_nodes() {
         let t = VtreeIdx(i as u32);
-        if f.levels()[i].is_marginal() { out.replace_level(eng, t, f.level_view(t)).unwrap(); }
+        if f.levels().unwrap()[i].is_marginal() { out.replace_level(eng, t, f.stored_level_view(t)).unwrap(); }
     }
     let side = |child: VtreeIdx, raw: EncodedChildRef, remap: &[Vec<u32>]| -> u32 {
-        if f.levels()[child.idx()].is_marginal() {
+        if f.levels().unwrap()[child.idx()].is_marginal() {
             match ChildDecoder::marginal().value(raw) {
                 ValueRef::Inline(0) => DEAD,
                 ValueRef::Inline(_) => raw.raw(),
@@ -37,7 +37,7 @@ pub(super) fn replica(eng: &Engine, f: &Tdd, keep: impl Fn(TddNodeId) -> bool) -
     let mut stats = FilterStats::default();
     let mut pairs = Vec::new();
     for (t, left, right) in vtree.internal_bottomup() {
-        let source = &f.levels()[t.idx()];
+        let source = &f.levels().unwrap()[t.idx()];
         if source.is_marginal() { continue; }
         let mut next = 0;
         for i in 0..source.nodes().len() {

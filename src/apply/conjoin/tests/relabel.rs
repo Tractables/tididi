@@ -180,7 +180,7 @@ fn a_summed_operand_conjoins_as_the_general_routes_do() {
             }
             let mut summed = f.clone();
             crate::test_helpers::marginalize_under(&eng, &mut summed, &[t]).unwrap();
-            if !summed.vtree().bottomup().any(|x| summed.level(x).is_marginal()) {
+            if !summed.vtree().bottomup().any(|x| summed.stored_level(x).is_marginal()) {
                 continue;
             }
             let what = format!("{what}, {t:?} summed");
@@ -321,10 +321,10 @@ fn a_summed_root_child_of_one_value_is_counted() {
     assert_eq!(whole, ((1u64 << 33) - 2).into());
     let summed = crate::test_helpers::and_marginalizing_under(&eng, clause(&all), clause(&[33, 34]), &[child]).unwrap();
     assert_canonical(&summed);
-    assert!(summed.level(child).is_marginal(), "the child is summed");
-    assert_eq!(summed.level(child).marginal_counts(), Some([(1u128 << 32) - 1].as_slice()), "one count, in a slot");
-    assert_eq!(summed.level(vtree.root()).nodes().len(), 1);
-    assert_eq!(g.level(vtree.root()).nodes().len(), 1);
+    assert!(summed.stored_level(child).is_marginal(), "the child is summed");
+    assert_eq!(summed.stored_level(child).marginal_counts(), Some([(1u128 << 32) - 1].as_slice()), "one count, in a slot");
+    assert_eq!(summed.stored_level(vtree.root()).nodes().len(), 1);
+    assert_eq!(g.stored_level(vtree.root()).nodes().len(), 1);
     assert_eq!(eng.and_model_count(summed.clone(), g.clone(), |_| false).unwrap(), whole);
     assert_eq!(eng.and_model_count(g, summed, |_| false).unwrap(), whole);
 }

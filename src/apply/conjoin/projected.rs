@@ -237,7 +237,7 @@ pub(super) fn check_summed_leaves(f: &Tdd, g: &Tdd) -> Result<(), OperationError
         let mut vars: Vec<VarId> = b.vtree().leaf_bottomup().map(|(_, var)| var).collect();
         vars.sort_unstable();
         for (leaf, var) in a.vtree().leaf_bottomup() {
-            if a.level(leaf).is_marginal() && vars.binary_search(&var).is_ok() {
+            if a.stored_level(leaf).is_marginal() && vars.binary_search(&var).is_ok() {
                 return Err(OperationError::MarginalLevel(leaf));
             }
         }
@@ -248,7 +248,7 @@ pub(super) fn check_summed_leaves(f: &Tdd, g: &Tdd) -> Result<(), OperationError
 /// Refuse operands on one projection that have both summed out a region.
 #[cold]
 pub(super) fn check_shared_regions(f: &Tdd, g: &Tdd) -> Result<(), OperationError> {
-    match f.vtree().regions().find(|&t| f.level(t).is_marginal() && g.level(t).is_marginal()) {
+    match f.vtree().regions().find(|&t| f.stored_level(t).is_marginal() && g.stored_level(t).is_marginal()) {
         Some(t) => Err(OperationError::MarginalLevel(t)),
         None => Ok(()),
     }
@@ -272,7 +272,7 @@ pub(super) fn conjoin_constant(eng: &Engine, f: Cow<'_, Tdd>, g: Cow<'_, Tdd>) -
 /// outputs as node references, so the operand's output is not a summed-out
 /// level's value.
 fn joinable(tdd: &Tdd) -> bool {
-    !tdd.is_zero() && (!tdd.has_marginal_level() || !tdd.level(tdd.output.vtree).is_marginal())
+    !tdd.is_zero() && (!tdd.has_marginal_level() || !tdd.stored_level(tdd.output.vtree).is_marginal())
 }
 
 /// The conjunction of `f` and `g` whose leaf sets lie under the two children

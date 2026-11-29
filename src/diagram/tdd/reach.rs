@@ -36,7 +36,7 @@ impl Tdd {
             // count that names no child node and marks nothing.
             let left_view = self.levels[left_vtree.idx()].child_decoder();
             let right_view = self.levels[right_vtree.idx()].child_decoder();
-            let level = self.level(t);
+            let level = self.stored_level(t);
             for i in 0..level.nodes().len() {
                 if !reachable[t.idx()][i] {
                     continue;
@@ -90,7 +90,7 @@ impl Tdd {
         reachable[self.output.vtree.idx()][self.output.local.idx()] = true;
         for (t, left, right) in self.vtree.internal_bottomup() {
             reachable[t.idx()].fill(true);
-            let level = self.level(t);
+            let level = self.stored_level(t);
             for (child, left_side) in [(left, true), (right, false)] {
                 if !self.vtree.node(child).is_leaf() {
                     continue;

@@ -59,7 +59,7 @@
 //! let f = Tdd::clause(&vtree, [1, 2])?;
 //! let mut total = 0;
 //! for t in f.vtree().bottomup() {
-//!     let level = f.level(t);
+//!     let level = f.level(t)?;
 //!     for i in 0..level.nodes().len() {
 //!         total += level.pair_count_at(i);
 //!     }
@@ -80,7 +80,7 @@
 //! use std::sync::Arc;
 //! use tididi::vtree::Home;
 //! use num_bigint::BigUint;
-//! use tididi::{and, or, Tdd};
+//! use tididi::{and, or, OperationError, Tdd};
 //! use tididi::diagram::{ChildRef, EncodedChildRef, ChildDecoder, ValueRef};
 //! use tididi::vtree::{Vtree, VtreeIdx};
 //!
@@ -101,14 +101,14 @@
 //!     }
 //! }
 //!
-//! fn count(t: &Tdd, seen: &mut Seen) -> BigUint {
-//!     if t.is_zero() { return BigUint::ZERO; }
+//! fn count(t: &Tdd, seen: &mut Seen) -> Result<BigUint, OperationError> {
+//!     if t.is_zero() { return Ok(BigUint::ZERO); }
 //!     let vtree = t.vtree();
 //!     let mut c: Vec<Vec<BigUint>> = (0..vtree.num_nodes())
 //!         .map(|i| vec![BigUint::ZERO; t.reference_slot_count(VtreeIdx(i as u32))])
 //!         .collect();
 //!     for v in vtree.bottomup() {
-//!         let lvl = t.level(v);
+//!         let lvl = t.level(v)?;
 //!         if lvl.is_marginal() {
 //!             // The level's structure was summed out, into a region (a leaf
 //!             // of the vtree) or an internal level: read its values instead.
@@ -125,7 +125,7 @@
 //!             continue;
 //!         }
 //!         let (l, r) = vtree.children(v);
-//!         let (lv, rv) = (t.level(l).child_decoder(), t.level(r).child_decoder());
+//!         let (lv, rv) = (t.level(l)?.child_decoder(), t.level(r)?.child_decoder());
 //!         let (l_leaf, r_leaf) = (vtree.node(l).is_leaf(), vtree.node(r).is_leaf());
 //!         for i in 0..lvl.nodes().len() {
 //!             let mut total = BigUint::ZERO;
@@ -137,7 +137,7 @@
 //!             c[v.idx()][i] = total;
 //!         }
 //!     }
-//!     c[t.output().vtree.idx()][t.output().local.idx()].clone()
+//!     Ok(c[t.output().vtree.idx()][t.output().local.idx()].clone())
 //! }
 //!
 //! // The left subtree of the home carries thirty-two variables, all read by
@@ -153,7 +153,7 @@
 //! f.marginalize(|v| v.0 <= 32)?;
 //!
 //! let mut seen = Seen::default();
-//! assert_eq!(count(&f, &mut seen), expected);
+//! assert_eq!(count(&f, &mut seen)?, expected);
 //! assert!(seen.leaf && seen.node && seen.inline && seen.slot);
 //! # Ok::<(), tididi::OperationError>(())
 //! ```

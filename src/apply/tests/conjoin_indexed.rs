@@ -192,7 +192,7 @@ fn fold_above(f: &Tdd, alg: &Moments, t: VtreeIdx, x: u32, at: VtreeIdx, at_col:
         true => fold_above(f, alg, c, y, at, at_col),
         false => f.evaluate_columns_at(c, alg).unwrap()[y as usize],
     };
-    f.level(t).pairs_iter_of_idx(x as usize).fold((0, 0), |acc, p| {
+    f.stored_level(t).pairs_iter_of_idx(x as usize).fold((0, 0), |acc, p| {
         let m = Moments::mul(side(l, p.left.raw()), side(r, p.right.raw()));
         (acc.0 + m.0, acc.1 + m.1)
     })
@@ -211,7 +211,7 @@ fn holds(f: &Tdd, t: VtreeIdx, x: u32, asn: &[bool]) -> bool {
         };
     }
     let (l, r) = vtree.children(t);
-    f.level(t).pairs_iter_of_idx(x as usize).any(|p| holds(f, l, p.left.raw(), asn) && holds(f, r, p.right.raw(), asn))
+    f.stored_level(t).pairs_iter_of_idx(x as usize).any(|p| holds(f, l, p.left.raw(), asn) && holds(f, r, p.right.raw(), asn))
 }
 
 /// Slot `x` of `sum_indexed`'s column by brute force: over the assignments
@@ -427,7 +427,7 @@ fn the_index_finds_each_pair_by_its_sides() {
         assert_eq!(index.pair_count(), g.pair_count(), "{shape}");
         assert!(index.heap_bytes() >= 16 * index.pair_count(), "{shape}");
         for (t, _, _) in vtree.internal_bottomup() {
-            let level = g.level(t);
+            let level = g.stored_level(t);
             for x in 0..level.node_count() {
                 for p in level.pairs_iter_of_idx(x) {
                     assert_eq!(index.owner(t, p), Some(NodeIdx(x as u32)), "{shape} at {}", t.idx());

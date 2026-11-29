@@ -34,7 +34,7 @@ fn assert_same_nodes(a: &Tdd, b: &Tdd, what: &str) {
     assert_eq!(a.vtree().num_nodes(), b.vtree().num_nodes(), "{what}: vtree");
     assert_eq!(a.output(), b.output(), "{what}: output");
     for t in a.vtree().bottomup() {
-        let (x, y) = (a.level(t), b.level(t));
+        let (x, y) = (a.stored_level(t), b.stored_level(t));
         assert_eq!(x.slot_count(), y.slot_count(), "{what}: level {t:?} width");
         for i in 0..x.slot_count() {
             assert_eq!(x.pairs_vec(i), y.pairs_vec(i), "{what}: level {t:?} node {i}");
@@ -117,7 +117,7 @@ fn finish_trims_a_summed_out_leaf_to_a_region() {
     let mut donor = Tdd::cube(&crate::vtree::Home::unchecked(&Arc::new(Vtree::clone(vtree))), std::iter::empty::<i32>()).unwrap();
     donor.marginalize(crate::test_helpers::summing(donor.vtree(), &[x2])).unwrap();
     let mut b = Tdd::builder(&eng, vtree).unwrap();
-    b.replace_level(&eng, x2, donor.level_view(x2)).unwrap();
+    b.replace_level(&eng, x2, donor.stored_level_view(x2)).unwrap();
     let side = crate::test_helpers::inline_side(1);
     let out = b.push(&eng, vtree.root(), &[ChildPair::new(POS_LEAF_IDX, side), ChildPair::new(ONE_LEAF_IDX, side)]);
     // A level names its leaf child in one form.
@@ -125,7 +125,7 @@ fn finish_trims_a_summed_out_leaf_to_a_region() {
     let f = b.finish(TddNodeId { vtree: vtree.root(), local: NodeIdx(0) });
     assert!(matches!(f, Err(crate::diagram::TddBuildError::MixedLeafForm { leaf, .. }) if leaf == x1));
     let mut b = Tdd::builder(&eng, vtree).unwrap();
-    b.replace_level(&eng, x2, donor.level_view(x2)).unwrap();
+    b.replace_level(&eng, x2, donor.stored_level_view(x2)).unwrap();
     let out = b.push(&eng, vtree.root(), &[ChildPair::new(ONE_LEAF_IDX, side)]).unwrap();
     let f = b.finish(TddNodeId { vtree: vtree.root(), local: out }).unwrap();
     assert!(f.has_marginal_level());

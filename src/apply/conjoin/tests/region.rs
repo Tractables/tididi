@@ -42,7 +42,7 @@ fn summed(f: &Tdd) -> BTreeSet<VarId> {
             for &(lo, hi) in vtree.region_at(t).1.iter() {
                 vars.extend(home.leaf_bottomup().map(|(_, v)| v).filter(|&v| (lo..hi).contains(&home.rank(v).unwrap())));
             }
-        } else if vtree.node(t).is_leaf() && f.level(t).is_marginal() {
+        } else if vtree.node(t).is_leaf() && f.stored_level(t).is_marginal() {
             vars.insert(vtree.leaf_var(t));
         }
     }
@@ -51,7 +51,7 @@ fn summed(f: &Tdd) -> BTreeSet<VarId> {
 
 /// The variables `f` has a structural leaf for.
 fn leaves(f: &Tdd) -> BTreeSet<VarId> {
-    f.vtree().leaf_bottomup().filter(|&(t, _)| !f.level(t).is_marginal()).map(|(_, v)| v).collect()
+    f.vtree().leaf_bottomup().filter(|&(t, _)| !f.stored_level(t).is_marginal()).map(|(_, v)| v).collect()
 }
 
 /// Whether one of `ops` has summed out a variable another has a leaf for or
@@ -64,7 +64,7 @@ fn conflict(ops: &[&Tdd]) -> bool {
 }
 
 fn has_summed_leaf(f: &Tdd) -> bool {
-    f.vtree().leaf_bottomup().any(|(t, _)| f.level(t).is_marginal())
+    f.vtree().leaf_bottomup().any(|(t, _)| f.stored_level(t).is_marginal())
 }
 
 /// Whether a region of `f` has another parent in `result`.
@@ -170,10 +170,10 @@ impl Case {
         }
         assert_eq!(result.weights().is_some(), self.arithmetic.is_some(), "{what}: weights");
         for t in result.vtree().regions().filter(|_| !result.is_zero()) {
-            assert!(result.level(t).is_marginal(), "{what}: region {} is not summed out: {result:?}", t.0);
+            assert!(result.stored_level(t).is_marginal(), "{what}: region {} is not summed out: {result:?}", t.0);
         }
         for t in result.vtree().bottomup() {
-            assert!(!result.level(t).is_weight_marginal() || result.level(t).weight_values().is_some(), "{what}: no column at {}: {result:?}", t.0);
+            assert!(!result.stored_level(t).is_weight_marginal() || result.stored_level(t).weight_values().is_some(), "{what}: no column at {}: {result:?}", t.0);
         }
         check_values(&result, smooth, self.n, self.arithmetic, what);
         self.seen.intervals = self.seen.intervals.max(max_intervals(&result));

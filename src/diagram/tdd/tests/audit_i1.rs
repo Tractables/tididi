@@ -60,7 +60,7 @@ impl Audit {
                 seen.false_with_nodes += usize::from(t.is_zero() && t.vtree().num_nodes() > 0);
                 // The smooth form `marginalize_levels` leaves on a home's
                 // root keeps its internal summed levels.
-                let smooth = t.vtree().bottomup().any(|u| !t.vtree().node(u).is_leaf() && t.level(u).is_marginal());
+                let smooth = t.vtree().bottomup().any(|u| !t.vtree().node(u).is_leaf() && t.stored_level(u).is_marginal());
                 if t.vtree().on_home() && !smooth {
                     let fast = catch_unwind(AssertUnwindSafe(|| check_all_fast(&t, "result")));
                     if let Err(e) = check_trimmed(&t, t.is_canonical()).and(fast.map_err(|e| panic_text(&*e))) {
@@ -411,7 +411,7 @@ fn rebuilt(eng: &Engine, f: &Tdd) -> Result<Tdd, String> {
     let map = |ids: &[Vec<NodeIdx>], child: VtreeIdx, raw: u32| if v.node(child).is_leaf() { NodeIdx(raw) } else { ids[child.idx()][raw as usize] };
     for t in v.bottomup().filter(|&t| !v.node(t).is_leaf()) {
         let (l, r) = v.children(t);
-        let level = f.level(t);
+        let level = f.stored_level(t);
         for j in 0..level.slot_count() {
             let pairs: Vec<ChildPair> = level.pairs_iter_of_idx(j).map(|p| ChildPair::new(map(&ids, l, p.left.raw()), map(&ids, r, p.right.raw()))).collect();
             let id = b.push(eng, t, &pairs).map_err(|e| format!("{e:?}"))?;
@@ -738,9 +738,9 @@ fn true_leaves(t: &Tdd) -> Result<Vec<VarId>, String> {
             if !v.node(child).is_leaf() {
                 continue;
             }
-            let sides: Vec<bool> = (0..t.level(p).slot_count())
+            let sides: Vec<bool> = (0..t.stored_level(p).slot_count())
                 .filter(|&j| reach[p.idx()].get(j).copied().unwrap_or(false))
-                .flat_map(|j| t.level(p).pairs_iter_of_idx(j).map(move |q| if is_left { q.left } else { q.right }).collect::<Vec<_>>())
+                .flat_map(|j| t.stored_level(p).pairs_iter_of_idx(j).map(move |q| if is_left { q.left } else { q.right }).collect::<Vec<_>>())
                 .map(|side| side.raw() == LeafLabel::One as u32)
                 .collect();
             match (sides.iter().all(|&o| o), sides.iter().any(|&o| o)) {

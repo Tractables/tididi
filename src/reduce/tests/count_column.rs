@@ -169,7 +169,7 @@ pub(crate) fn scale_pair_counts(f: &mut Tdd, lim: &Limits, k: impl Into<u128>) -
 pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>, at: impl Fn(crate::vtree::VtreeIdx) -> bool) -> Result<(), OperationError> {
     let k = num_bigint::BigUint::from(k.into());
     for t in f.count_levels(lim)?.into_iter().filter(|&t| at(t)) {
-        let old = f.level(t);
+        let old = f.stored_level(t);
         let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
             for (p, c) in old.counted_pairs_of_idx(i) {
                 let c = column.word(lim, crate::diagram::count_of(old.coef(c).to_biguint() * &k))?;
@@ -192,7 +192,7 @@ pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>
 /// ([`TddLevel::collect_dense_pair_counts`]).
 fn assert_collected(eng: &Engine, f: &Tdd, what: &str) {
     for t in f.count_levels(eng.limits()).unwrap() {
-        let k = f.level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap();
+        let k = f.stored_level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap();
         assert!(matches!(k, None | Some(0)), "{what}: {k:?} nodes hold a repeated pair on count level {}", t.0);
     }
 }
@@ -239,7 +239,7 @@ fn a_declined_level_is_not_scanned_again() {
         let declined: Vec<_> = f.count_levels(eng.limits()).unwrap().into_iter().filter(|t| f.dirty.is_declined(t.0)).collect();
         let Some(&t) = declined.first() else { continue };
         found += 1;
-        assert_eq!(f.level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap(), None, "seed {seed}");
+        assert_eq!(f.stored_level(t).clone().collect_dense_pair_counts(eng.limits()).unwrap(), None, "seed {seed}");
         let before = scanned();
         assert_eq!(f.collect_unrecorded_pair_counts(&eng).unwrap(), 0, "seed {seed}");
         assert_eq!(scanned(), before, "seed {seed}: a recorded level was scanned again");

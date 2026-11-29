@@ -156,7 +156,7 @@ fn a_probe_reads_the_state_before_the_first_move() {
     );
     // Declined, so the diagram is the one the probe called `before`.
     for (level, before, _) in seen {
-        assert_eq!(tdd.level(level).live_pairs(), before);
+        assert_eq!(tdd.stored_level(level).live_pairs(), before);
     }
 }
 

@@ -24,9 +24,9 @@ fn interning_indexes_prior_pushes_and_copy_replaces_the_entire_level() {
     assert_eq!(builder.intern(&eng, root, &pair).unwrap(), first);
     let source = Tdd::clause(&home, [1]).unwrap();
     assert_canonical(&source);
-    builder.replace_level(&eng, root, source.level_view(root)).unwrap();
-    builder.replace_level(&eng, root, source.level_view(root)).unwrap();
-    assert_eq!(builder.level(root).slot_count(), source.level(root).slot_count());
+    builder.replace_level(&eng, root, source.stored_level_view(root)).unwrap();
+    builder.replace_level(&eng, root, source.stored_level_view(root)).unwrap();
+    assert_eq!(builder.level(root).slot_count(), source.stored_level(root).slot_count());
     let index = builder.intern(&eng, root, &[ChildPair::new(POS_LEAF_IDX, ONE_LEAF_IDX)]).unwrap();
     assert_eq!(index, source.output().local);
     let result = builder.finish(TddNodeId { vtree: root, local: index }).unwrap();

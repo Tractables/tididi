@@ -265,7 +265,7 @@ fn audit_case(a: &mut Audit, eng: &Engine, home: &Home, f: &Tdd, g: &Tdd, n: u32
     a.check("evaluate_columns", || g.evaluate_columns(&Counts), || f.evaluate_columns(&Counts), PartialEq::eq);
     let at = VtreeIdx(rng.below(g.vtree().num_nodes() as u64) as u32);
     a.runs("evaluate_columns_at", || g.evaluate_columns_at(at, &Counts));
-    a.runs("level_view", || Ok::<_, ()>(g.level_view(at).level().nodes().len()));
+    a.runs("level_view", || Ok::<_, ()>(g.stored_level_view(at).level().nodes().len()));
     a.runs("reference_slot_count", || Ok::<_, ()>(g.reference_slot_count(at)));
     a.runs("project_to_subtree", || eng.project_to_subtree(g, at).map(|t| t.node_count()));
     a.runs("at_least_distinct", || eng.at_least_distinct(g, at, 2).map(|t| t.node_count()));
@@ -432,7 +432,7 @@ fn binary_audit_case(a: &mut Audit, eng: &Engine, f: &Tdd, g: &Tdd, b: &Tdd) {
         let pair = |x: &Tdd, y: &Tdd| if first { (x.clone(), y.clone()) } else { (y.clone(), x.clone()) };
         let (p, q) = pair(g, b);
         let (hp, hq) = pair(f, &bf);
-        let v = p.vtree().leaf_bottomup().find(|&(t, _)| !p.level(t).is_marginal()).map(|(_, v)| v);
+        let v = p.vtree().leaf_bottomup().find(|&(t, _)| !p.stored_level(t).is_marginal()).map(|(_, v)| v);
         let formed = |r: Result<Tdd, OperationError>, checked: bool| if checked { r.inspect(check_form) } else { r };
         macro_rules! both {
             ($label:expr, $call:expr, $cmp:expr) => {{
@@ -893,7 +893,7 @@ fn count_through_readers(f: &Tdd, t: VtreeIdx, side: crate::diagram::EncodedChil
     if side == ZERO.into() {
         return BigUint::ZERO;
     }
-    let level = f.level(t);
+    let level = f.stored_level(t);
     let slot = match level.child_decoder().child(side) {
         ChildRef::Value(ValueRef::Inline(n)) => return n.into(),
         ChildRef::Value(ValueRef::Slot(i)) | ChildRef::Node(crate::diagram::NodeIdx(i)) => i,
@@ -945,9 +945,9 @@ fn every_level_reader_on_a_counted_diagram_reads_as_its_expansion() {
                 plain.expand_pair_counts(eng.limits()).unwrap();
                 cases += 1;
                 for t in counted.vtree().bottomup() {
-                    let level = counted.level(t);
-                    assert!(std::ptr::eq(level, &counted.levels()[t.idx()]) && std::ptr::eq(level, counted.level_view(t).level()), "{what}");
-                    let expansion: &TddLevel = plain.level(t);
+                    let level = counted.level(t).unwrap();
+                    assert!(std::ptr::eq(level, &counted.levels().unwrap()[t.idx()]) && std::ptr::eq(level, counted.level_view(t).unwrap().level()), "{what}");
+                    let expansion: &TddLevel = plain.level(t).unwrap();
                     if level.is_marginal() || counted.vtree().node(t).is_leaf() {
                         continue;
                     }
@@ -983,8 +983,8 @@ fn every_level_reader_on_a_counted_diagram_reads_as_its_expansion() {
                     }
                     let mut builder = Tdd::builder(&eng, &vtree).unwrap();
                     for t in counted.vtree().bottomup() {
-                        let copied = builder.replace_level(&eng, t, counted.level_view(t));
-                        match (counted.level(t).pair_counts_column().is_some(), vtree.counted()) {
+                        let copied = builder.replace_level(&eng, t, counted.level_view(t).unwrap());
+                        match (counted.level(t).unwrap().pair_counts_column().is_some(), vtree.counted()) {
                             (true, false) => {
                                 refused += 1;
                                 assert!(matches!(copied, Err(OperationError::InvalidDiagram(TddBuildError::CountedLevelOffHome { level })) if level == t), "{what}: {copied:?}");

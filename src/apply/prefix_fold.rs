@@ -912,7 +912,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
         self.lim.try_resize(&mut self.totals, m + 1, Vec::new())?;
         let width = match vtree.node(root).is_leaf() {
             true => LEAF_WIDTH,
-            false => values.level(root).slot_count(),
+            false => values.stored_level(root).slot_count(),
         };
         let mut memo: FxHashMap<(u32, u32), std::rc::Rc<Vec<u64>>> = FxHashMap::default();
         let mut at_root = Vec::new();
@@ -947,7 +947,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
         self.totals[m] = at_root;
         for j in (0..m).rev() {
             let d = self.layout.chain[j];
-            let level = values.level(d);
+            let level = values.stored_level(d);
             let mut here = Vec::new();
             self.lim.reserve(&mut here, level.slot_count())?;
             for n in 0..level.slot_count() {
@@ -990,7 +990,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
         }
         let (l, r) = vtree.children(t);
         let mut out = Vec::new();
-        for pair in values.level(t).pairs_iter_of_idx(n as usize) {
+        for pair in values.stored_level(t).pairs_iter_of_idx(n as usize) {
             let left = self.models(l, pair.left.raw(), memo)?;
             let right = self.models(r, pair.right.raw(), memo)?;
             self.gate.poll((left.len() * right.len()) as u64)?;
@@ -1053,7 +1053,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
                     let nodes = here.sets[side].get(state[side]);
                     scratch.clear();
                     for &n in nodes {
-                        for pair in ops[side].level(u).pairs_iter_of_idx(n as usize) {
+                        for pair in ops[side].stored_level(u).pairs_iter_of_idx(n as usize) {
                             self.gate.poll(1)?;
                             let (key, next) = match right {
                                 true => (pair.left.raw(), pair.right.raw()),
@@ -1184,7 +1184,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
             // The pairs of `values` there, by their left child.
             b_pairs.clear();
             for &nb in &reach[1][k] {
-                for pair in ops[1].level(t).pairs_iter_of_idx(nb as usize) {
+                for pair in ops[1].stored_level(t).pairs_iter_of_idx(nb as usize) {
                     self.gate.poll(1)?;
                     lim.try_push(&mut b_pairs, [pair.left.raw(), pair.right.raw(), nb])?;
                 }
@@ -1192,7 +1192,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
             b_pairs.sort_unstable();
             for &na in &reach[0][k] {
                 found.clear();
-                for pair in ops[0].level(t).pairs_iter_of_idx(na as usize) {
+                for pair in ops[0].stored_level(t).pairs_iter_of_idx(na as usize) {
                     let (l, r) = (pair.left.raw(), pair.right.raw());
                     // The products on the left, each with its other node.
                     lefts.clear();
@@ -1353,7 +1353,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
                 nodes.sort_unstable();
                 nodes.dedup();
                 for &node in &nodes {
-                    for pair in ops[s].level(order[k]).pairs_iter_of_idx(node as usize) {
+                    for pair in ops[s].stored_level(order[k]).pairs_iter_of_idx(node as usize) {
                         self.gate.poll(1)?;
                         if let Some(c) = cl {
                             lim.try_push(&mut reach[c], pair.left.raw())?;
@@ -1421,7 +1421,7 @@ impl<'a, M: FoldMonoid> Fold<'a, M> {
                 let [zero, one] = &mut halves[side];
                 zero.clear();
                 one.clear();
-                let level = ops[side].level(d);
+                let level = ops[side].stored_level(d);
                 for &node in self.levels[at].sets[side].get(state[side]) {
                     for pair in level.pairs_iter_of_idx(node as usize) {
                         self.gate.poll(1)?;

@@ -103,7 +103,7 @@ fn marginal_slot_donor(eng: &Engine) -> (Tdd, VtreeIdx) {
     // `finish` refuses as a repeated pair; only the summed level is kept.
     let mut donor = unsafe { builder.finish_unchecked(TddNodeId { vtree: root, local: output }) };
     crate::test_helpers::marginalize_under(eng, &mut donor, &[source]).unwrap();
-    let mut counts = donor.level(source).marginal_counts().unwrap().to_vec();
+    let mut counts = donor.stored_level(source).marginal_counts().unwrap().to_vec();
     counts.sort_unstable();
     assert_eq!(counts, [1u128 << 31, 1u128 << 32]);
     (donor, source)
@@ -129,7 +129,7 @@ pub fn marginal_boundary(second: LeafLabel) -> (Tdd, [VtreeIdx; 4]) {
     let eng = Engine::new();
     let mut builder = Tdd::builder(&eng, &vtree).unwrap();
     let (donor, source) = marginal_slot_donor(&eng);
-    builder.replace_level(&eng, m, donor.level_view(source)).unwrap();
+    builder.replace_level(&eng, m, donor.stored_level_view(source)).unwrap();
     let n1 = builder.push(&eng, v4, &[ChildPair::new(POS_LEAF_IDX, slot_side(0))]).unwrap();
     let n2 = builder.push(&eng, v4, &[ChildPair::new(NodeIdx(second as u32), slot_side(1))]).unwrap();
     let s0 = builder.push(&eng, v5, &[ChildPair::new(POS_LEAF_IDX, ONE_LEAF_IDX)]).unwrap();
@@ -153,8 +153,8 @@ pub fn slot_side(slot: u32) -> EncodedChildRef {
 pub fn sum_out_leaf(eng: &Engine, vtree: &Arc<Vtree>, builder: &mut TddBuilder, leaf: VtreeIdx) {
     let mut donor = eng.cube(&crate::vtree::Home::unchecked(&Arc::new(Vtree::clone(vtree))), std::iter::empty::<i32>()).unwrap();
     crate::test_helpers::marginalize_under(eng, &mut donor, &[leaf]).unwrap();
-    assert_eq!(donor.level(leaf).marginal_counts(), Some([].as_slice()));
-    builder.replace_level(eng, leaf, donor.level_view(leaf)).unwrap();
+    assert_eq!(donor.stored_level(leaf).marginal_counts(), Some([].as_slice()));
+    builder.replace_level(eng, leaf, donor.stored_level_view(leaf)).unwrap();
 }
 
 /// Seeded diagrams over a number of variables drawn from `vars`: each drawn

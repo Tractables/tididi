@@ -304,7 +304,7 @@ fn a_kept_move_rebuilds_the_pairs_its_probe_counted() {
         }
         kept += 1;
         for (m, &pairs) in members.iter().zip(&counted) {
-            let levels = m.levels();
+            let levels = m.levels().unwrap();
             assert_eq!(levels[mv.rotation.pivot.idx()].live_pairs() + levels[promoted.idx()].live_pairs(), pairs, "{mv:?}");
         }
     }

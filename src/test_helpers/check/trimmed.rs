@@ -13,18 +13,18 @@ pub fn reachable_true_labels(tdd: &Tdd) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if vtree.node(vtree.root()).is_leaf() {
-        return Ok((tdd.output().local == ONE_LEAF_IDX && !tdd.level(vtree.root()).is_marginal()).then(|| "the output names its leaf as One".to_string()));
+        return Ok((tdd.output().local == ONE_LEAF_IDX && !tdd.stored_level(vtree.root()).is_marginal()).then(|| "the output names its leaf as One".to_string()));
     }
     let reach = tdd.reachable_nodes();
     let mut first = None;
     for t in vtree.bottomup() {
         let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         if level.is_marginal() {
             continue;
         }
         for (child, is_left) in [(left, true), (right, false)] {
-            if !vtree.node(child).is_leaf() || tdd.level(child).is_marginal() {
+            if !vtree.node(child).is_leaf() || tdd.stored_level(child).is_marginal() {
                 continue;
             }
             let (mut one, mut other) = (false, false);
@@ -82,14 +82,14 @@ pub fn check_trimmed(tdd: &Tdd, minimized: bool) -> Result<(), String> {
     }
     for t in vtree.bottomup() {
         let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         if level.is_marginal() {
             continue;
         }
         for j in 0..level.slot_count() {
             for pair in level.pairs_iter_of_idx(j) {
                 for (child, side) in [(left, pair.left), (right, pair.right)] {
-                    if vtree.node(child).is_var_leaf() && !tdd.level(child).is_marginal() && side.raw() == ONE_LEAF_IDX.0 {
+                    if vtree.node(child).is_var_leaf() && !tdd.stored_level(child).is_marginal() && side.raw() == ONE_LEAF_IDX.0 {
                         return Err(format!("node {j} of level {} names leaf {} as One", t.0, child.0));
                     }
                 }
@@ -122,9 +122,9 @@ fn regions(tdd: &Tdd) -> Result<(), String> {
     let vtree = tdd.vtree();
     let home = tdd.home();
     for t in vtree.bottomup() {
-        let summed_leaf = vtree.node(t).is_var_leaf() && tdd.level(t).is_marginal();
-        if tdd.level(t).is_marginal() != vtree.node(t).is_region() && !summed_leaf {
-            return Err(format!("level {} is summed out {}, a region {}", t.0, tdd.level(t).is_marginal(), vtree.node(t).is_region()));
+        let summed_leaf = vtree.node(t).is_var_leaf() && tdd.stored_level(t).is_marginal();
+        if tdd.stored_level(t).is_marginal() != vtree.node(t).is_region() && !summed_leaf {
+            return Err(format!("level {} is summed out {}, a region {}", t.0, tdd.stored_level(t).is_marginal(), vtree.node(t).is_region()));
         }
     }
     let mut spans: Vec<(u32, u32)> = vtree.regions().flat_map(|t| vtree.region_at(t).1.to_vec()).collect();
@@ -227,7 +227,7 @@ pub fn check_padded_support(tdd: &Tdd) -> Result<(), String> {
             None => tdd.output().local == ONE_LEAF_IDX,
             Some(p) => {
                 let VtreeNode::Internal { left, .. } = *vtree.node(p) else { unreachable!("a parent is internal") };
-                let level = tdd.level(p);
+                let level = tdd.stored_level(p);
                 let mut sides = (0..level.slot_count()).flat_map(|j| level.pairs_iter_of_idx(j)).map(|pair| if t == left { pair.left } else { pair.right });
                 sides.next().is_some_and(|side| side.raw() == ONE_LEAF_IDX.0)
             }
@@ -245,7 +245,7 @@ fn every_node_reached(tdd: &Tdd) -> Result<(), String> {
     let vtree = tdd.vtree();
     let reach = tdd.reachable_nodes();
     for t in vtree.bottomup() {
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         if vtree.node(t).is_leaf() || level.is_marginal() {
             continue;
         }
@@ -265,7 +265,7 @@ fn full_twin_side(tdd: &Tdd) -> Result<(), String> {
     let reach = tdd.reachable_nodes();
     for t in vtree.bottomup() {
         let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         for (child, is_left) in [(left, true), (right, false)] {
             if !vtree.node(child).is_leaf() {
                 continue;

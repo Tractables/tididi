@@ -289,12 +289,12 @@ fn threshold(
     let width = if key_leaf {
         LEAF_WIDTH
     } else {
-        tdd.level(key).nodes().len()
+        tdd.stored_level(key).nodes().len()
     };
     let mut sum = Vec::new();
     lim.try_resize(&mut sum, width, 0u64)?;
     for &n in &reached {
-        let pairs = tdd.level(parent).pairs_iter_of_idx(n.idx());
+        let pairs = tdd.stored_level(parent).pairs_iter_of_idx(n.idx());
         gate.poll(pairs.len() as u64)?;
         for pair in pairs {
             let (k, s) = match key_left {
@@ -332,7 +332,7 @@ fn threshold(
 
     // One node holding the pairs of every chosen node, over the levels
     // below `key`.
-    let level = tdd.level(key);
+    let level = tdd.stored_level(key);
     let mut pairs: Vec<ChildPair> = Vec::new();
     for (k, &total) in sum.iter().enumerate() {
         if total >= m {
@@ -355,7 +355,7 @@ fn threshold(
         }
         if s != key {
             gate.poll(1)?;
-            let view = LevelView::unweighted(tdd.level(s)).expect("a structural diagram");
+            let view = LevelView::unweighted(tdd.stored_level(s)).expect("a structural diagram");
             assembly.replace_level(eng, d, view)?;
         }
         let ((sl, sr), (dl, dr)) = (vtree.children(s), into.children(d));
@@ -393,12 +393,12 @@ fn reached_at_parent(
         let mut seen = Vec::new();
         let width = match vtree.node(below).is_leaf() {
             true => LEAF_WIDTH,
-            false => tdd.level(below).nodes().len(),
+            false => tdd.stored_level(below).nodes().len(),
         };
         lim.try_resize(&mut seen, width, false)?;
         let mut next = Vec::new();
         for &n in &reached {
-            let pairs = tdd.level(above).pairs_iter_of_idx(n.idx());
+            let pairs = tdd.stored_level(above).pairs_iter_of_idx(n.idx());
             gate.poll(pairs.len() as u64)?;
             for pair in pairs {
                 let c = structural.node(if left { pair.left } else { pair.right });
@@ -440,7 +440,7 @@ fn capped_counts(eng: &Engine, tdd: &Tdd, t: VtreeIdx, m: u64) -> Result<Vec<u64
                     counts[l.idx()].take().expect("a child first"),
                     counts[r.idx()].take().expect("a child first"),
                 );
-                let level = tdd.level(s);
+                let level = tdd.stored_level(s);
                 let mut out = Vec::new();
                 lim.try_resize(&mut out, level.nodes().len(), 0)?;
                 for (n, pairs) in level.internal_inputs_iter() {

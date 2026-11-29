@@ -382,6 +382,36 @@ fn structure_entries_name_a_table() {
     assert_eq!(eng.or(t.clone(), t).unwrap_err(), crate::OperationError::TableLevel(root));
 }
 
+/// The public level readers refuse a table level, which holds no nodes,
+/// and read every other level as stored; after expansion every level
+/// reads.
+#[test]
+fn level_readers_refuse_a_table_level() {
+    let eng = Engine::new();
+    let (_, _, t) = clause_table(&eng, 12);
+    let root = t.table_roots()[0];
+    assert_eq!(t.levels().unwrap_err(), crate::OperationError::TableLevel(root));
+    let mut tables = 0;
+    for u in t.vtree().bottomup() {
+        let stored = t.stored_level(u);
+        match stored.is_table() {
+            true => {
+                tables += 1;
+                assert_eq!(t.level(u).unwrap_err(), crate::OperationError::TableLevel(u));
+                assert_eq!(t.level_view(u).unwrap_err(), crate::OperationError::TableLevel(u));
+            }
+            false => {
+                assert!(std::ptr::eq(t.level(u).unwrap(), stored));
+                assert!(std::ptr::eq(t.level_view(u).unwrap().level(), stored));
+            }
+        }
+    }
+    assert!(tables > 0);
+    let plain = eng.expand_tables(t.clone()).unwrap();
+    assert_eq!(plain.levels().unwrap().len(), plain.vtree().num_nodes());
+    assert!(plain.vtree().bottomup().all(|u| plain.level(u).is_ok()));
+}
+
 /// A table over a node whose leaves are all summed, made by a
 /// conjunction that puts two summed leaves under a new node; the table
 /// is expanded for an operand with a leaf under it that the diagram

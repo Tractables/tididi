@@ -40,20 +40,20 @@ pub fn validate_vtree_structure(tdd: &Tdd) -> Result<(), String> {
     }
 
     for (t, _var) in vtree.leaf_bottomup() {
-        if !tdd.level(t).nodes().is_empty() {
+        if !tdd.stored_level(t).nodes().is_empty() {
             return Err(format!(
                 "vtree leaf {:?} has non-empty nodes vec (len {}) — \
                  leaf levels should be implicit",
-                t, tdd.level(t).nodes().len()
+                t, tdd.stored_level(t).nodes().len()
             ));
         }
     }
     for (t, left, right) in vtree.internal_bottomup() {
         let left_width = super::checked_width(tdd, left);
         let right_width = super::checked_width(tdd, right);
-        let level = tdd.level(t);
-        let left_view = tdd.level(left).child_decoder();
-        let right_view = tdd.level(right).child_decoder();
+        let level = tdd.stored_level(t);
+        let left_view = tdd.stored_level(left).child_decoder();
+        let right_view = tdd.stored_level(right).child_decoder();
 
         for (i, node) in level.nodes().iter().enumerate() {
             for (j, pair) in level.pairs_iter_of(&node).enumerate() {
@@ -119,7 +119,7 @@ pub fn check_no_false_nodes_in_levels(tdd: &Tdd) -> Result<(), String> {
         if tdd.vtree.node(t).is_leaf() {
             continue;
         }
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         for (i, node) in level.nodes().iter().enumerate() {
             if level.pairs_iter_of(&node).next().is_none() {
                 return Err(format!(

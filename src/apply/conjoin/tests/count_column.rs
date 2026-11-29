@@ -239,12 +239,12 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
                 let at: Vec<VtreeIdx> = targets
                     .iter()
                     .copied()
-                    .filter(|&t| f.level(t).pair_counts_column().is_some() || g.level(t).pair_counts_column().is_some())
+                    .filter(|&t| f.stored_level(t).pair_counts_column().is_some() || g.stored_level(t).pair_counts_column().is_some())
                     .collect();
                 for k in [1u128, 2] {
                     let (mut h, mut j) = (f.clone(), g.clone());
                     for &t in &at {
-                        let o = if f.level(t).pair_counts_column().is_some() { &mut h } else { &mut j };
+                        let o = if f.stored_level(t).pair_counts_column().is_some() { &mut h } else { &mut j };
                         scale_pair_counts_at(o, eng.limits(), k, |s| s == t).unwrap();
                     }
                     // As in `fold_summed_products`: a scaled operand can leave
@@ -541,7 +541,7 @@ pub(crate) fn conjunction_expands(f: &Tdd, g: &Tdd) -> bool {
     use crate::apply::conjoin::counted;
     use crate::apply::conjoin::setup::VtreeMask;
     let unread = |f: &Tdd, g: &Tdd| {
-        f.vtree().internal_bottomup_slice().iter().any(|&t| f.level(t).pair_counts_column().is_some() && counted::unread_at(f, g, VtreeMask::new(None), t).is_some())
+        f.vtree().internal_bottomup_slice().iter().any(|&t| f.stored_level(t).pair_counts_column().is_some() && counted::unread_at(f, g, VtreeMask::new(None), t).is_some())
     };
     unread(f, g) || unread(g, f)
 }
@@ -1178,7 +1178,7 @@ fn fold_summed_products(mode: u64, runs: &mut (usize, usize)) {
             // where a level written as copies refused a wide one.
             let counts = |k: u128, at: VtreeIdx| -> Option<[BigUint; 2]> {
                 let (mut h, mut j) = (f.clone(), g.clone());
-                let o = if f.level(at).pair_counts_column().is_some() { &mut h } else { &mut j };
+                let o = if f.stored_level(at).pair_counts_column().is_some() { &mut h } else { &mut j };
                 scale_pair_counts_at(o, eng.limits(), k, |t| t == at).unwrap();
                 let refused = |e: &OperationError| k >= 1 << 31 && *e == OperationError::WideCoefficient;
                 let a = match eng.and_model_count(h.clone(), j.clone(), summing(&vtree, &targets)) {
@@ -1209,7 +1209,7 @@ fn fold_summed_products(mode: u64, runs: &mut (usize, usize)) {
                 continue;
             }
             for &at in &targets {
-                if f.level(at).pair_counts_column().is_none() && g.level(at).pair_counts_column().is_none() {
+                if f.stored_level(at).pair_counts_column().is_none() && g.stored_level(at).pair_counts_column().is_none() {
                     continue;
                 }
                 let Some(two) = caught(2, at) else { continue };

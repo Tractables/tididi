@@ -113,7 +113,7 @@ impl Tdd {
     /// // The output is the first node of its level, and its first pair
     /// // names the first node of each child level.
     /// assert_eq!(g.output().local, NodeIdx(0));
-    /// let first = g.level(vtree.root()).node_pairs(0).next().expect("a pair").0;
+    /// let first = g.level(vtree.root())?.node_pairs(0).next().expect("a pair").0;
     /// let child = |side| ChildDecoder::structural().child(side);
     /// assert_eq!(child(first.left), ChildRef::Node(NodeIdx(0)));
     /// assert_eq!(child(first.right), ChildRef::Node(NodeIdx(0)));
@@ -198,7 +198,7 @@ fn copy(eng: &Engine, f: &Tdd, numbering: &Numbering) -> Result<Tdd, OperationEr
     for (i, source) in f.levels.iter().enumerate() {
         let t = VtreeIdx(i as u32);
         if source.is_marginal() {
-            out.replace_level(eng, t, f.level_view(t))?;
+            out.replace_level(eng, t, f.stored_level_view(t))?;
         }
     }
     let structural = ChildDecoder::structural();

@@ -342,7 +342,7 @@ fn with_region(eng: &Engine, home: &Home) -> (Tdd, VtreeIdx) {
     let mut f = eng.and_clause(eng.clause(&crate::vtree::Home::new(std::sync::Arc::clone(&own)), [1, -2, 3]).unwrap(), &[2, -3]).unwrap();
     eng.marginalize(&mut f, |v| v.0 <= 2).unwrap();
     let region = f.vtree().regions().next().expect("variables 1 and 2 are summed into a region");
-    assert!(f.level(region).is_marginal());
+    assert!(f.stored_level(region).is_marginal());
     (f, region)
 }
 

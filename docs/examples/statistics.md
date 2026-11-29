@@ -32,7 +32,8 @@ let exclusive = xor(x1.clone(), x2)?;
 
 At each level, `pair_count_at(i)` reads how many pairs node `i` stores off
 the node itself, without decoding its children; a leaf level or a
-marginalized level holds no nodes.
+marginalized level holds no nodes, and `level` refuses a table level
+(`OperationError::TableLevel`), which holds its counts in a table.
 
 The helper returns `(root, 0)` if there are no stored nodes and keeps the
 first maximum on ties. Its vtree node is a node of the projection;
@@ -40,10 +41,10 @@ first maximum on ties. Its vtree node is a node of the projection;
 vtree it stands for.
 
 ```rust,ignore,{class=tested-example}
-fn widest_node(circuit: &Tdd) -> (VtreeIdx, usize) {
+fn widest_node(circuit: &Tdd) -> Result<(VtreeIdx, usize), tididi::OperationError> {
     let mut best = (circuit.vtree().root(), 0usize);
     for v in circuit.vtree().bottomup() {
-        let level = circuit.level(v);
+        let level = circuit.level(v)?;
         for i in 0..level.nodes().len() {
             let n = level.pair_count_at(i);
             if n > best.1 {
@@ -51,10 +52,10 @@ fn widest_node(circuit: &Tdd) -> (VtreeIdx, usize) {
             }
         }
     }
-    best
+    Ok(best)
 }
 
-let (level, pairs) = widest_node(&exclusive);
+let (level, pairs) = widest_node(&exclusive)?;
 println!("Widest XOR node: {pairs} pairs at vtree node {}", exclusive.vtree().home_node(level).idx());
 ```
 
@@ -68,7 +69,7 @@ For comparison, a single positive literal is decided by its variable's leaf
 alone, so it stores no internal node:
 
 ```rust,ignore,{class=tested-example}
-println!("Widest literal node: {} pairs", widest_node(&x1).1);
+println!("Widest literal node: {} pairs", widest_node(&x1)?.1);
 ```
 
 Output:

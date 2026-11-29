@@ -36,7 +36,7 @@ use crate::vtree::VtreeIdx;
 /// out: an operand placed beside another operand's region names `One` there,
 /// slot 0 of a level with no slots.
 fn checked_width(tdd: &Tdd, t: VtreeIdx) -> usize {
-    if tdd.vtree.node(t).is_region() && !tdd.level(t).is_marginal() {
+    if tdd.vtree.node(t).is_region() && !tdd.stored_level(t).is_marginal() {
         LEAF_WIDTH
     } else {
         tdd.reference_slot_count(t)

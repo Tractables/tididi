@@ -162,7 +162,7 @@ impl Engine {
         }
         let width = match source.node(at).is_leaf() {
             true => LEAF_WIDTH,
-            false => tdd.level(at).nodes().len(),
+            false => tdd.stored_level(at).nodes().len(),
         };
         if tags.len() != width {
             return Err(TagError::Tags(format!(
@@ -195,7 +195,7 @@ impl Engine {
                 && !source.node(s).is_leaf()
             {
                 gate.poll(1)?;
-                let view = LevelView::unweighted(tdd.level(s)).expect("a structural diagram");
+                let view = LevelView::unweighted(tdd.stored_level(s)).expect("a structural diagram");
                 assembly.replace_level(self, d, view)?;
             }
         }

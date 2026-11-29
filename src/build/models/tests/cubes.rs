@@ -56,7 +56,7 @@ fn check(vtree: &crate::vtree::Home, vars: &[VarId], cubes: &[Cube], what: &str)
     assert_eq!(built.model_count().unwrap(), oracle.model_count().unwrap(), "{what}");
     // Both store each level's nodes by their least pairs, so the levels
     // are the same node for node.
-    for (t, (x, y)) in built.levels().iter().zip(oracle.levels()).enumerate() {
+    for (t, (x, y)) in built.levels().unwrap().iter().zip(oracle.levels().unwrap()).enumerate() {
         assert_eq!(x.nodes().len(), y.nodes().len(), "{what}: level {t}'s nodes");
         for i in 0..x.nodes().len() {
             assert_eq!(x.pairs_vec(i), y.pairs_vec(i), "{what}: level {t}, node {i}");

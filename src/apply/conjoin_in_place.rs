@@ -101,7 +101,7 @@ pub(super) fn true_nodes(lim: &Limits, g: &Tdd) -> Result<Vec<Option<u32>>, Oper
         let (Some(tl), Some(tr)) = (top[l.idx()], top[r.idx()]) else {
             continue;
         };
-        let level = g.level(t);
+        let level = g.stored_level(t);
         top[t.idx()] = (0..level.node_count()).find_map(|i| {
             let mut pairs = level.pairs_iter_of_idx(i);
             let first = pairs.next()?;
@@ -286,7 +286,7 @@ fn block_products(
     grown: &mut [bool],
 ) -> Result<Vec<u32>, OperationError> {
     let vtree = g.vtree();
-    let whole = |u: VtreeIdx| top[u.idx()].filter(|_| g.level(u).node_count() == 1);
+    let whole = |u: VtreeIdx| top[u.idx()].filter(|_| g.stored_level(u).node_count() == 1);
     let order = internal_subtree_order(lim, vtree, t, |u| whole(u).is_some())?;
     let mut split: Vec<Option<Split>> = charged(lim, vtree.num_nodes(), || None)?;
     let mut gate = lim.gate();
@@ -308,7 +308,7 @@ fn block_products(
         };
         let (sl, sr) = (side(&mut split, l), side(&mut split, r));
         // `g`'s pairs at `u` by their sides; at `t`, `b`'s alone.
-        let gl = g.level(u);
+        let gl = g.stored_level(u);
         let mut table: FxHashMap<u64, u32> = FxHashMap::default();
         lim.reserve_map(&mut table, gl.live_pairs())?;
         for i in 0..gl.node_count() {
@@ -679,7 +679,7 @@ fn classify_g_roles(
             role[t.idx()] = Role::Branch(b);
             continue;
         }
-        let level = g.level(t);
+        let level = g.stored_level(t);
         let mut pairs = level.pairs_iter_of_idx(b as usize);
         let first = pairs.next().expect("a stored node has a pair");
         if pairs.next().is_some() {

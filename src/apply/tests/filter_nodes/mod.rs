@@ -240,7 +240,7 @@ fn weighted_operands_keep_their_weights_on_every_outcome() {
     let root = f.output();
     let mut rejected = None;
     let outcome = eng.filter_nodes(&f, |id| {
-        assert!(!f.level(id.vtree).is_marginal());
+        assert!(!f.stored_level(id.vtree).is_marginal());
         if id != root && rejected.is_none() { rejected = Some(id); false } else { true }
     }).unwrap();
     assert!(rejected.is_some());

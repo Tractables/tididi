@@ -326,7 +326,7 @@ impl TddLevel {
     /// let vtree = Home::new(Vtree::balanced(2));
     /// let f = Tdd::clause(&vtree, [1, 2])?;
     /// let out = f.output();
-    /// let root = f.level(out.vtree);
+    /// let root = f.level(out.vtree)?;
     /// let copies: u128 = root.node_pairs(out.local.idx()).map(|(_, k)| k.to_u128().unwrap()).sum();
     /// assert_eq!(copies, root.pair_copies() as u128); // the root level holds only the output
     /// # Ok::<(), tididi::OperationError>(())
@@ -351,7 +351,7 @@ impl TddLevel {
     /// let vtree = Home::new(Vtree::balanced(2));
     /// let f = Tdd::clause(&vtree, [1, 2])?;
     /// let out = f.output();
-    /// let root = f.level(out.vtree);
+    /// let root = f.level(out.vtree)?;
     /// let slices = root.pair_slices().expect("a stored level of a plain home");
     /// let pairs: Vec<_> = root.node_pairs(out.local.idx()).map(|(p, _)| p).collect();
     /// assert_eq!(slices.node(out.local.idx()), &pairs[..]);

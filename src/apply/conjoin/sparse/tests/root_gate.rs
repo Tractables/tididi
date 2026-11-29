@@ -131,7 +131,7 @@ fn a_one_cell_root_over_long_pair_lists_takes_the_sparse_route() {
     let g = rectangles(&eng, &vtree, bits, 32, 16);
     let (f, g) = on_one(&eng, f, g);
     let root = f.vtree().root();
-    assert_eq!((f.level(root).node_count(), g.level(root).node_count()), (1, 1), "one node at each root");
+    assert_eq!((f.stored_level(root).node_count(), g.stored_level(root).node_count()), (1, 1), "one node at each root");
     let conjoin = |route: SparseRoute| {
         let _installed = eng.limits().scope(LimitConfig::none().with_sparse_route(route));
         crate::apply::conjoin::tests::routes_taken(|| eng.and(f.clone(), g.clone()).unwrap())

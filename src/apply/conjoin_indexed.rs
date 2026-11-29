@@ -196,7 +196,7 @@ impl Walk<'_> {
             }
             let (l, r) = self.vtree.children(t);
             let f = self.f;
-            let level = f.level(t);
+            let level = f.stored_level(t);
             let (mut ls, mut rs) = (Vec::new(), Vec::new());
             for &x in &reach[t.idx()] {
                 let pairs = level.pairs_iter_of_idx(x as usize);
@@ -360,7 +360,7 @@ impl Walk<'_> {
         );
         let leafy = self.vtree.node(l).is_leaf() || self.vtree.node(r).is_leaf();
         let f = self.f;
-        let level = f.level(t);
+        let level = f.stored_level(t);
         let mut hits: Vec<Hit> = Vec::new();
         let (mut lbuf, mut rbuf) = (SmallVec::new(), SmallVec::new());
         for &a in nodes {
@@ -503,7 +503,7 @@ impl Walk<'_> {
                     let mut mine = std::mem::take(&mut copies[t.idx()]);
                     mine.sort_unstable();
                     mine.dedup();
-                    let level = self.g.level(t);
+                    let level = self.g.stored_level(t);
                     for &y in &mine {
                         self.work.copies += 1;
                         let pairs = level.pairs_iter_of_idx(y as usize);
@@ -554,7 +554,7 @@ impl Plan {
         match self.levels[t.idx()].as_ref().expect("a planned level") {
             Level::True => {
                 let y = self.copies[t.idx()][k];
-                buf.extend(g.level(t).pairs_iter_of_idx(y as usize).map(|p| {
+                buf.extend(g.stored_level(t).pairs_iter_of_idx(y as usize).map(|p| {
                     ChildPair::new(
                         NodeIdx(self.rank(l, p.left.raw())),
                         NodeIdx(self.rank(r, p.right.raw())),

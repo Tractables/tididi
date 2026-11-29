@@ -18,7 +18,7 @@ fn test_minimize_constant_one() {
     assert_canonical(&tdd);
     // Internal levels each hold one node; leaf levels stay implicit.
     for (t, _left, _right) in vtree.internal_bottomup() {
-        assert_eq!(tdd.level(t).slot_count(), 1);
+        assert_eq!(tdd.stored_level(t).slot_count(), 1);
     }
 }
 

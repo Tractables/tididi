@@ -196,7 +196,7 @@ fn number_reachable_slots(
             let t = VtreeIdx(t as u32);
             let width = match vtree.node(t).is_leaf() {
                 true => crate::diagram::LEAF_WIDTH,
-                false => tdd.level(t).slot_count(),
+                false => tdd.stored_level(t).slot_count(),
             };
             let mut map = Vec::new();
             lim.try_resize(&mut map, width, NONE)?;
@@ -208,7 +208,7 @@ fn number_reachable_slots(
     for t in vtree.bottomup().rev() {
         gate.poll(1)?;
         let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-        let level = tdd.level(t);
+        let level = tdd.stored_level(t);
         let [here, left_map, right_map] = gid
             .get_disjoint_mut([t.idx(), left.idx(), right.idx()])
             .expect("three distinct vtree nodes in range");
@@ -225,7 +225,7 @@ fn number_reachable_slots(
     let mut total_pairs = 0usize;
     for t in vtree.bottomup() {
         if !vtree.node(t).is_leaf() {
-            let level = tdd.level(t);
+            let level = tdd.stored_level(t);
             for (i, &mark) in gid[t.idx()].iter().enumerate() {
                 if mark != NONE {
                     total_pairs += level.pair_count_at(i);
@@ -386,7 +386,7 @@ impl Engine {
                     table.push_leaf_level(lim, t, var, role[var.0 as usize], &mut gid[t.idx()])?;
                 }
                 VtreeNode::Internal { left, right, .. } => {
-                    let level = tdd.level(t);
+                    let level = tdd.stored_level(t);
                     let [here, left_map, right_map] = gid
                         .get_disjoint_mut([t.idx(), left.idx(), right.idx()])
                         .expect("three distinct vtree nodes in range");

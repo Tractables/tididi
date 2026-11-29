@@ -89,7 +89,7 @@ fn render_vtree(vtree: &Vtree, tdd: Option<&Tdd>) -> String {
     let mut pairs_per_node = vec![0usize; vtree.num_nodes()];
     if let Some(tdd) = tdd {
         for (t, _left, _right) in vtree.internal_bottomup() {
-            pairs_per_node[t.idx()] = tdd.level(t).live_pairs();
+            pairs_per_node[t.idx()] = tdd.stored_level(t).live_pairs();
         }
     }
     let max_pairs = pairs_per_node.iter().copied().max().unwrap_or(0);
@@ -234,7 +234,7 @@ fn emit_leaf_nodes(dot: &mut String, f: &Tdd, reachable: &[Vec<bool>], t: VtreeI
 
 /// The stored nodes of an internal level, labelled `<vtree>:<local>`.
 fn emit_internal_nodes(dot: &mut String, f: &Tdd, reachable: &[Vec<bool>], t: VtreeIdx) {
-    for (node, _slot) in f.level(t).nodes_iter() {
+    for (node, _slot) in f.stored_level(t).nodes_iter() {
         let i = node.idx();
         if !reachable[t.idx()][i] {
             continue;
@@ -254,9 +254,9 @@ fn output_emphasis(f: &Tdd, t: VtreeIdx, i: usize) -> &'static str {
 /// so drawing it as a point keeps its two sides visually one thing.
 fn emit_pair_edges(dot: &mut String, f: &Tdd, reachable: &[Vec<bool>]) {
     for (t, left_vtree, right_vtree) in f.vtree.internal_bottomup() {
-        let level = f.level(t);
-        let left_view = f.level(left_vtree).child_decoder();
-        let right_view = f.level(right_vtree).child_decoder();
+        let level = f.stored_level(t);
+        let left_view = f.stored_level(left_vtree).child_decoder();
+        let right_view = f.stored_level(right_vtree).child_decoder();
         for (node, slot) in level.nodes_iter() {
             let i = node.idx();
             if !reachable[t.idx()][i] {
