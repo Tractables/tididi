@@ -162,6 +162,16 @@ fn settling_a_scale_keeps_the_values() {
     far.settle_scale();
     assert_eq!(far.iter().map(bits).collect::<Vec<_>>(), before);
     assert_eq!(scale(&far), Some(0));
+    // Columns of 32 floats or more take the vector pass.
+    let long: Vec<f64> = (0..40).map(|i| if i % 5 == 0 { 0.0 } else { f64::from(i) * 2f64.powi(-650) }).collect();
+    for (tail, settled) in [(1.0, Some(-7 - 649)), (2f64.powi(700), Some(-7))] {
+        let mut col = FloatCol::zeros(&eng, 0).unwrap();
+        col.narrow_under(-7).unwrap().extend(long.iter().copied().chain([tail]));
+        let before: Vec<_> = col.iter().map(bits).collect();
+        col.settle_scale();
+        assert_eq!(col.iter().map(bits).collect::<Vec<_>>(), before);
+        assert_eq!(scale(&col), settled);
+    }
 }
 
 #[test]

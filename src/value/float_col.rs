@@ -1,6 +1,9 @@
 //! The column a scaled-float sum-out folds into.
 
 use crate::diagram::ScaledFloat;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::isa::Avx2;
+use crate::isa::avx2_fn;
 use crate::limits::OperationError;
 use crate::Engine;
 
@@ -49,6 +52,51 @@ impl FloatSlice<'_> {
             FloatSlice::Wide(vals) => vals[i],
         }
     }
+}
+
+/// Add `k` to the exponent of every nonzero float of `vals` where each
+/// stays a normal float, by [`shift_each`] compiled with [`avx2_fn`]'s
+/// features for 32 floats or more where the processor has them; `false`,
+/// the floats unchanged, otherwise.
+fn shift_exponents(vals: &mut [f64], k: i64) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if vals.len() >= 32
+        && let Some(avx2) = Avx2::detect()
+    {
+        // Safety: an `Avx2` exists only where the processor has the
+        // features `avx2_shift` enables.
+        return unsafe { avx2_shift(avx2, vals, k) };
+    }
+    shift_each(vals, k)
+}
+
+avx2_fn! {
+    /// [`shift_each`] compiled with [`avx2_fn`]'s features.
+    #[inline(never)]
+    fn avx2_shift(_: Avx2, vals: &mut [f64], k: i64) -> bool {
+        shift_each(vals, k)
+    }
+}
+
+/// [`shift_exponents`] with no branch a float: one pass that checks every
+/// shifted exponent, and one that shifts.
+#[inline(always)]
+fn shift_each(vals: &mut [f64], k: i64) -> bool {
+    let mut out = 0u64;
+    for &x in vals.iter() {
+        let bits = x.to_bits();
+        let field = ((bits >> 52) & 0x7ff) as i64 + k;
+        out |= u64::from(bits << 1 != 0) & u64::from(!(1..=2046).contains(&field));
+    }
+    if out != 0 {
+        return false;
+    }
+    let step = (k as u64) << 52;
+    for x in vals.iter_mut() {
+        let bits = x.to_bits();
+        *x = f64::from_bits(bits.wrapping_add(step * u64::from(bits << 1 != 0)));
+    }
+    true
 }
 
 impl FloatCol {
@@ -121,24 +169,17 @@ impl FloatCol {
     /// stays a normal float under it; otherwise leave the column as it is.
     /// The values stay the same.
     pub(crate) fn settle_scale(&mut self) {
-        const EXPONENT: u64 = 0x7ff << 52;
         let Repr::Narrow { vals, scale: Some(at) } = &mut self.repr else {
             return;
         };
-        let biased = |x: f64| ((x.to_bits() & EXPONENT) >> 52) as i64;
         let Some(&first) = vals.iter().find(|&&x| x != 0.0) else {
             return;
         };
         // A mantissa in [0.5, 1) has the biased exponent 1022.
-        let d = biased(first) - 1022;
-        let normal = |e: i64| (1..=2046).contains(&e);
-        if d == 0 || !vals.iter().all(|&x| x == 0.0 || normal(biased(x)) && normal(biased(x) - d)) {
-            return;
+        let d = ((first.to_bits() >> 52) & 0x7ff) as i64 - 1022;
+        if d != 0 && shift_exponents(vals, -d) {
+            *at += d;
         }
-        for x in vals.iter_mut().filter(|x| **x != 0.0) {
-            *x = f64::from_bits(x.to_bits().wrapping_sub((d as u64) << 52));
-        }
-        *at += d;
     }
 
     /// The values in slot order.
