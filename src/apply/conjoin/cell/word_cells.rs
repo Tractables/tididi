@@ -770,6 +770,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
                     units,
                     width,
                     (0..width).map(|j| (j, w.col_len(j))),
+                    &mut a.poll_ends,
                 )?;
             }
             RowMode::Sorted => {
@@ -792,6 +793,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
                     units,
                     width,
                     (0..width).map(|j| (j, w.col_len(j))),
+                    &mut a.poll_ends,
                 )?;
             }
             RowMode::Cells if units >= poll.due_in() => {
@@ -811,7 +813,7 @@ pub(super) fn rows_by_words<const SLAB: bool, L: ChildLookup, R: ChildLookup, S:
                     } else {
                         let n2 = a.w.col_len(j);
                         if n2 != 0 {
-                            poll_cell_as_walked(&mut poll, ctx, j, f_pairs, n2)?;
+                            poll_cell_as_walked(&mut poll, ctx, j, f_pairs, n2, &mut a.poll_ends)?;
                         }
                     }
                 }
@@ -876,6 +878,8 @@ struct ByWords<'w, S, const SLAB: bool> {
     written: usize,
     cursor: usize,
     runs_row: usize,
+    /// The current row's runs, for the polls of its cells' walks.
+    poll_ends: RowRunEnds,
 }
 
 /// How a row of a level read by vectors is read: by its cells' walks; by
@@ -1111,6 +1115,7 @@ impl<'w, S: PairSink, const SLAB: bool> ByWords<'w, S, SLAB> {
             written: 0,
             cursor: 0,
             runs_row: usize::MAX,
+            poll_ends: RowRunEnds::default(),
         })
     }
 
@@ -1147,6 +1152,7 @@ impl<'w, S: PairSink, const SLAB: bool> ByWords<'w, S, SLAB> {
         right: &R,
     ) -> Result<RowMode, OperationError> {
         self.finish();
+        self.poll_ends.reset();
         self.sink.row(i);
         self.row = i;
         self.mode = RowMode::Walk;
@@ -1630,7 +1636,7 @@ impl<L: ChildLookup, R: ChildLookup, S: PairSink, const SLAB: bool> CellAction<L
             a.node_idx[a.row_base + a.j] = NO_PRODUCT;
             return Ok(());
         }
-        poll_cell_as_walked(a.gate, a.ctx, a.j, a.f_pairs, n2)?;
+        poll_cell_as_walked(a.gate, a.ctx, a.j, a.f_pairs, n2, &mut self.poll_ends)?;
         match self.mode {
             RowMode::Bits if self.w.col_live[a.j / 64] >> (a.j % 64) & 1 != 0 => self.emit_bits(
                 eng,

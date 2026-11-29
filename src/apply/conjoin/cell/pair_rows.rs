@@ -176,7 +176,8 @@ fn poll_entered_due<'a>(
         s &= s - 1;
         Some((j, col_pairs.map_or(1, |n| usize::from(n[j]))))
     });
-    poll_row_in_cells(&mut gate, ctx, f_pairs, units, width, cells)?;
+    let ends = &mut RowRunEnds::default();
+    poll_row_in_cells(&mut gate, ctx, f_pairs, units, width, cells, ends)?;
     Ok(gate)
 }
 

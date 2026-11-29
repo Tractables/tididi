@@ -159,6 +159,30 @@ impl PollGate<'_> {
         self.poll_times(1, units)
     }
 
+    /// A poll a run of `work` units an item, where `ends` are the runs' end
+    /// items in ascending order, the first run starting at item 0: the clock is
+    /// charged the same amounts and cancellation tested at the same points as
+    /// those polls would. A search over `ends` finds each poll that comes due,
+    /// and the polls between two of them are added in one.
+    pub(crate) fn poll_runs(&mut self, work: u64, ends: &[u32]) -> Result<(), OperationError> {
+        if work == 0 {
+            return ends.iter().try_for_each(|_| self.poll(0));
+        }
+        let (mut base, mut next) = (0u64, 0usize);
+        while next < ends.len() {
+            let need = base + self.due_in().div_ceil(work);
+            let k = next + ends[next..].partition_point(|&e| u64::from(e) < need);
+            let Some(&end) = ends.get(k) else {
+                self.add_short((u64::from(ends[ends.len() - 1]) - base) * work);
+                return Ok(());
+            };
+            self.poll((u64::from(end) - base) * work)?;
+            base = u64::from(end);
+            next = k + 1;
+        }
+        Ok(())
+    }
+
     /// [`poll`](Self::poll) `work` units `times` times over: the clock is
     /// charged the same amounts and cancellation tested at the same points
     /// as those polls would, in a step per charge. For a loop that charges

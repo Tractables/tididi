@@ -511,7 +511,8 @@ pub(crate) fn column_pairs<'a>(
 /// run of f pairs sharing a left child. The clock then reads what the
 /// walk's does at the poll that comes due, so that a stop falls at the
 /// same work. For a route that charges a cell's candidates without
-/// walking it.
+/// walking it. `ends` holds the row's runs of f pairs sharing a left
+/// child once a grouped cell of the row asked for them.
 #[inline(always)]
 pub(crate) fn poll_cell_as_walked(
     gate: &mut PollGate,
@@ -519,13 +520,14 @@ pub(crate) fn poll_cell_as_walked(
     j: usize,
     f_pairs: &[ChildPair],
     n2: usize,
+    ends: &mut RowRunEnds,
 ) -> Result<(), OperationError> {
     let n1 = f_pairs.len();
     let units = (n1 * n2) as u64;
     if units < gate.due_in() || n1 == 1 || n2 <= 1 {
         return gate.poll(units);
     }
-    poll_cell_in_pieces(gate, ctx, j, f_pairs, n2)
+    poll_cell_in_pieces(gate, ctx, j, f_pairs, n2, ends)
 }
 
 /// [`poll_cell_as_walked`] for a cell the gate comes due inside.
@@ -537,22 +539,49 @@ fn poll_cell_in_pieces(
     j: usize,
     f_pairs: &[ChildPair],
     n2: usize,
+    ends: &mut RowRunEnds,
 ) -> Result<(), OperationError> {
     let n1 = f_pairs.len();
     if n1 >= GROUPED_MIN_PAIRS && ctx.right_cols.and_then(|cols| cols.runs(j)).is_some() {
-        let mut start = 0;
-        while start < n1 {
-            let left = f_pairs[start].left;
-            let end = f_pairs[start..]
-                .iter()
-                .position(|p| p.left != left)
-                .map_or(n1, |k| start + k);
-            gate.poll(((end - start) * n2) as u64)?;
-            start = end;
-        }
-        return Ok(());
+        let ends = ends.of(gate.limits(), f_pairs)?;
+        return gate.poll_runs(n2 as u64, ends);
     }
     gate.poll_times(n2 as u64, n1 as u64)
+}
+
+/// The ends of a row's runs of f pairs sharing a left child, read once a
+/// row: [`reset`](Self::reset) when the row changes.
+#[derive(Default)]
+pub(crate) struct RowRunEnds {
+    read: bool,
+    ends: Vec<u32>,
+}
+
+impl RowRunEnds {
+    /// The next row's runs are not read yet.
+    #[inline(always)]
+    pub(crate) fn reset(&mut self) {
+        self.read = false;
+    }
+
+    fn of(
+        &mut self,
+        lim: &crate::limits::Limits,
+        f_pairs: &[ChildPair],
+    ) -> Result<&[u32], OperationError> {
+        if !self.read {
+            self.read = true;
+            self.ends.clear();
+            lim.reserve_exact(&mut self.ends, f_pairs.len())?;
+            for k in 1..f_pairs.len() {
+                if f_pairs[k].left != f_pairs[k - 1].left {
+                    self.ends.push(k as u32);
+                }
+            }
+            self.ends.push(f_pairs.len() as u32);
+        }
+        Ok(&self.ends)
+    }
 }
 
 /// Poll `gate` for a row of the row loop over a level without masks or
@@ -569,11 +598,12 @@ pub(crate) fn poll_row_as_walked(
     units: u64,
     width: usize,
     cells: impl Iterator<Item = (usize, usize)>,
+    ends: &mut RowRunEnds,
 ) -> Result<(), OperationError> {
     if units < gate.due_in() {
         return gate.poll(units);
     }
-    poll_row_in_cells(gate, ctx, f_pairs, units, width, cells)
+    poll_row_in_cells(gate, ctx, f_pairs, units, width, cells, ends)
 }
 
 /// [`poll_row_as_walked`] for a row the gate comes due inside: the
@@ -588,11 +618,12 @@ pub(crate) fn poll_row_in_cells(
     units: u64,
     width: usize,
     cells: impl Iterator<Item = (usize, usize)>,
+    ends: &mut RowRunEnds,
 ) -> Result<(), OperationError> {
     let mut polled = 0u64;
     for (j, n2) in cells {
         if n2 != 0 {
-            poll_cell_as_walked(gate, ctx, j, f_pairs, n2)?;
+            poll_cell_as_walked(gate, ctx, j, f_pairs, n2, ends)?;
             polled += (f_pairs.len() * n2) as u64;
         }
     }

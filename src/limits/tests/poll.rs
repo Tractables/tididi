@@ -137,6 +137,43 @@ fn poll_times_charges_and_stops_as_repeated_polls_do() {
     }
 }
 
+/// `poll_runs` is a poll a run: the same charges at the same points, the
+/// same stop, the same residue for the drop.
+#[test]
+fn poll_runs_charges_and_stops_as_a_poll_a_run_does() {
+    let runs: [&[u32]; 6] = [
+        &[],
+        &[1],
+        &[3],
+        &[1, 2, 3, 4],
+        &[2, 3, 7, 8, 15],
+        &[5, 6, 13, 20, 21, 30],
+    ];
+    for stride in [0, 1, 4, 7, 16] {
+        for held in [0, 2, 5] {
+            for work in [0, 1, 2, 3, 5] {
+                for ends in runs {
+                    for stop_at in [1, 6, 9, 20, 1000] {
+                        let each = |g: &mut PollGate<'_>| {
+                            let mut start = 0;
+                            ends.iter().try_for_each(|&e| {
+                                let units = u64::from(e - start) * work;
+                                start = e;
+                                g.poll(units)
+                            })
+                        };
+                        assert_eq!(
+                            run_gated_poll(stride, held, stop_at, |g| g.poll_runs(work, ends)),
+                            run_gated_poll(stride, held, stop_at, each),
+                            "stride {stride}, held {held}, work {work}, ends {ends:?}, stop at {stop_at}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A deadline already past when it is installed stops the first poll, and
 /// every poll after it: installing reads the clock afresh, and a reading past
 /// the deadline answers every test it stands in for.
