@@ -10,7 +10,9 @@ mod marginal;
 mod nodes;
 mod pairs;
 mod pair_counts;
+mod table;
 pub use pair_counts::Coefficient;
+pub(crate) use table::{push_count, table_value, table_word, TableLane, TableState, TABLE_WIDE};
 pub(crate) use pair_counts::{collect_pairs, count_of, repeats_a_pair, CountColumn, PairCount, RunMut, SlideRun, Stop, StructuralReads, WIDE};
 pub use count_overflow::CountOverflow;
 pub use implicit::{described, redescribed, stored_moved, Digit, ImplicitLevel, FLOOR};
@@ -103,6 +105,9 @@ pub(crate) enum LevelState {
     Counts(CountBox),
     /// Semiring weights, one per slot ([`WeightBox`]).
     Weights(WeightBox),
+    /// A vector of counts per slot over the variable leaves under a table
+    /// root; no slots at an own node under one ([`table`]).
+    Tables(table::TableBox),
 }
 
 impl LevelState {
@@ -450,6 +455,7 @@ impl TddLevel {
         match &self.state {
             LevelState::Counts(c) => c.counts.len(),
             LevelState::Weights(w) => w.width as usize,
+            LevelState::Tables(t) => t.slots as usize,
             LevelState::Structural(_) => self.node_count(),
         }
     }
@@ -513,6 +519,7 @@ impl TddLevel {
         match &self.state {
             LevelState::Counts(c) => c.retired,
             LevelState::Weights(w) => w.retired,
+            LevelState::Tables(t) => t.retired,
             LevelState::Structural(_) => 0,
         }
     }
@@ -524,6 +531,7 @@ impl TddLevel {
         match &mut self.state {
             LevelState::Counts(c) => c.retired = c.retired.saturating_add(n),
             LevelState::Weights(w) => w.retired = w.retired.saturating_add(n),
+            LevelState::Tables(t) => t.retired = t.retired.saturating_add(n),
             LevelState::Structural(_) => {}
         }
     }
@@ -590,7 +598,7 @@ impl TddLevel {
     /// True if this level has dropped its structure for per-node values,
     /// under either arithmetic.
     pub fn is_marginal(&self) -> bool {
-        !matches!(self.state, LevelState::Structural(_))
+        matches!(self.state, LevelState::Counts(_) | LevelState::Weights(_))
     }
 
     /// True if this level is marginal with weight values
@@ -620,7 +628,7 @@ impl TddLevel {
 
     #[inline(never)]
     fn shrink_large_arrays(&mut self) {
-        if matches!(self.state, LevelState::Counts(_)) {
+        if matches!(self.state, LevelState::Counts(_) | LevelState::Tables(_)) {
             return;
         }
         // cap > (32 / 8) * len  ⟺  8 * cap > 32 * len  ⟺  cap > 4 * len
@@ -835,6 +843,12 @@ impl TddLevel {
                 values.extend(w.values.iter().cloned());
                 LevelState::Weights(WeightBox::new(WeightState { values, ..**w }))
             }
+            LevelState::Tables(t) => LevelState::Tables(table::TableBox::new(table::TableState {
+                words: copy_reserved(lim, &t.words, 0)?,
+                slots: t.slots,
+                wide: t.wide.clone(),
+                retired: t.retired,
+            })),
             other => other.clone(),
         };
         // Implied nodes are charged as stored ones copied at their count.

@@ -147,7 +147,14 @@ impl<'a> Reduction<'a> {
         }
         #[cfg(debug_assertions)]
         self.assert_marginal_flags(&marginal_before, "prune");
+        self.tabulate()?;
+        #[cfg(debug_assertions)]
+        let c0 = self.tdd.has_tables().then(|| self.tdd.model_count());
+        #[cfg(debug_assertions)]
+        let check = |tdd: &Tdd, at: &str| if let Some(c) = &c0 { assert_eq!(c, &tdd.model_count(), "{at} changed a count with tables"); };
         self.contract()?;
+        #[cfg(debug_assertions)]
+        check(self.tdd, "contract");
         #[cfg(debug_assertions)]
         self.assert_marginal_flags(&marginal_before, "contract+leaf");
         let scanned = match policy {
@@ -159,8 +166,15 @@ impl<'a> Reduction<'a> {
         // A content-twin scan ends with the slot prune. Without one, the slots
         // that prune and contraction orphaned at the boundary stores are still
         // there.
+        #[cfg(debug_assertions)]
+        check(self.tdd, "scan");
         if !scanned && self.marginal() {
             self.prune_slots()?;
+        }
+        #[cfg(debug_assertions)]
+        check(self.tdd, "prune_slots");
+        if self.eng.limits().table_regions().is_some() || self.tdd.has_tables() {
+            crate::diagram::tdd::tables::prune_table_slots(self.eng.limits(), self.tdd)?;
         }
         let structural = !self.marginal();
         for level in &mut self.tdd.levels {
@@ -171,6 +185,8 @@ impl<'a> Reduction<'a> {
         if !structural && self.tdd.vtree().counted() && self.tdd.weight_table().is_none() {
             self.tdd.collect_unrecorded_pair_counts(self.eng)?;
         }
+        #[cfg(debug_assertions)]
+        check(self.tdd, "collect");
         // The passes above are the fixpoint of everything a worklist can ask
         // for. What the lists still hold is what the passes' own rewrites
         // pushed after the sweep had taken its list, plus content-twin
@@ -260,6 +276,22 @@ impl<'a> Reduction<'a> {
             level.shrink_arrays();
         }
         self.finish(true)
+    }
+
+    /// The tabulation pass, where table levels are set
+    /// ([`crate::limits::TableRegions`]): after the prune, so no dead node is
+    /// tabulated, and before the passes, which skip table levels.
+    fn tabulate(&mut self) -> Result<(), OperationError> {
+        let Some(knob) = self.eng.limits().table_regions() else { return Ok(()) };
+        if !self.marginal() {
+            return Ok(());
+        }
+        if !crate::diagram::tdd::tables::tables_allowed(self.tdd) {
+            return Err(OperationError::TablesUnsupported);
+        }
+        let done = crate::diagram::tdd::tables::tabulate(self.eng, self.tdd, knob)?;
+        self.eng.limits().record_tabulated(done.roots as u64, done.pairs, done.words);
+        Ok(())
     }
 
     fn marginal(&mut self) -> bool {
@@ -391,7 +423,7 @@ mod oracle {
         let mut vars = Vec::new();
         for t in vtree.bottomup() {
             let VtreeNode::Internal { left, right, .. } = *vtree.node(t) else { continue };
-            if tdd.levels[t.idx()].is_marginal() {
+            if tdd.levels[t.idx()].has_no_pairs() {
                 continue;
             }
             for (c, side) in [(left, ChildSide::Left), (right, ChildSide::Right)] {

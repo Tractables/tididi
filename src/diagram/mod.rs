@@ -171,7 +171,7 @@ mod level;
 mod pair_index;
 mod pool;
 mod semiring;
-mod tdd;
+pub(crate) mod tdd;
 mod weights;
 
 // primitives

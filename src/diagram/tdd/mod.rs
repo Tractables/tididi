@@ -12,6 +12,7 @@ mod reach;
 mod operations;
 mod renumber;
 mod state;
+pub(crate) mod tables;
 
 pub(crate) use state::{Dirty, Known, LevelCounts, LooseLevels, Pass};
 
@@ -475,7 +476,7 @@ impl Tdd {
     /// Whether `idx` is an internal level that still holds structure: the
     /// only kind of level whose nodes a walk descends into.
     pub(crate) fn is_structural_internal(&self, idx: VtreeIdx) -> bool {
-        !self.vtree.node(idx).is_leaf() && !self.levels[idx.idx()].is_marginal()
+        !self.vtree.node(idx).is_leaf() && !self.levels[idx.idx()].has_no_pairs()
     }
 
     /// The largest [`TddLevel::slot_count`] over all levels; 0 for ⊥.

@@ -52,6 +52,16 @@ pub enum OperationError {
     LevelNotInVtree(crate::vtree::VtreeIdx),
     /// The operation needs structure at a level that has already been summed out.
     MarginalLevel(crate::vtree::VtreeIdx),
+    /// The operation reads nodes at a table level
+    /// ([`TableRegions`](crate::limits::TableRegions)) of a borrowed
+    /// operand; [`Engine::expand_tables`](crate::Engine::expand_tables)
+    /// gives a diagram it takes.
+    TableLevel(crate::vtree::VtreeIdx),
+    /// Table levels are set on the engine
+    /// ([`LimitConfig::with_table_regions`](crate::limits::LimitConfig::with_table_regions))
+    /// and the reduced diagram has a summed-out level but is weighted or not
+    /// on a counted home.
+    TablesUnsupported,
     /// The sum ([`add`](crate::add)) of two diagrams with no summed-out level
     /// that share a model: the sum counts that model twice, and only a
     /// summed-out level holds a count above one.
@@ -165,6 +175,8 @@ impl std::fmt::Display for OperationError {
             OperationError::IncompatibleWeights => f.write_str("operands require compatible literal weights and arithmetic; stored integer counts cannot be reweighted"),
             OperationError::LevelNotInVtree(level) => write!(f, "level {} is outside the vtree", level.idx()),
             OperationError::MarginalLevel(level) => write!(f, "operation requires structural data at marginal level {}", level.idx()),
+            OperationError::TableLevel(level) => write!(f, "operation reads nodes at table level {}; expand the tables first", level.idx()),
+            OperationError::TablesUnsupported => write!(f, "table levels need an unweighted diagram on a counted home"),
             OperationError::SharedModel => f.write_str("the operands share a model, whose count of two needs a summed-out level to hold it"),
             OperationError::OverBudget => f.write_str("memory allocation refused by the byte budget or the allocator"),
             OperationError::IndexOverflow => f.write_str("an intermediate structure outgrew the 32-bit index that addresses it"),

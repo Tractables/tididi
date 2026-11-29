@@ -1344,6 +1344,9 @@ impl crate::diagram::Tdd {
     /// [`expand_pair_counts`](super::TddLevel::expand_pair_counts) at every
     /// level, at the entry of an operation that reads no coefficients.
     pub(crate) fn expand_pair_counts(&mut self, lim: &Limits) -> Result<(), OperationError> {
+        if self.has_tables() {
+            crate::diagram::tdd::tables::expand_tables_in(lim, self)?;
+        }
         if !self.has_pair_counts() {
             return Ok(());
         }
@@ -1357,7 +1360,7 @@ impl crate::diagram::Tdd {
     /// `f` with every coefficient written as copies, cloned only where it
     /// has some: the entry of an operation that reads none.
     pub(crate) fn uncounted<'a>(lim: &Limits, f: std::borrow::Cow<'a, Self>) -> Result<std::borrow::Cow<'a, Self>, OperationError> {
-        if !f.has_pair_counts() {
+        if !f.has_pair_counts() && !f.has_tables() {
             return Ok(f);
         }
         let mut f = f.into_owned();

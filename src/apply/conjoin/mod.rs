@@ -839,7 +839,9 @@ impl crate::Engine {
     /// [`OperationError::OutputCap`] when an installed limit refuses the work.
     pub fn and<'f, 'g>(&self, f: impl Into<Cow<'f, Tdd>>, g: impl Into<Cow<'g, Tdd>>) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        conjoin_either(self, f.into(), g.into())
+        let f = crate::diagram::tdd::tables::expanded(self.limits(), f.into())?;
+        let g = crate::diagram::tdd::tables::expanded(self.limits(), g.into())?;
+        conjoin_either(self, f, g)
     }
 
     /// Run [`Engine::and`], giving both operands back unchanged when it is
@@ -946,7 +948,9 @@ impl crate::Engine {
         summable: impl Fn(VarId) -> bool,
     ) -> Result<Tdd, OperationError> {
         let _op = self.limits().enter()?;
-        marginalizing_where(self, f.into(), g.into(), &summable)
+        let f = crate::diagram::tdd::tables::expanded(self.limits(), f.into())?;
+        let g = crate::diagram::tdd::tables::expanded(self.limits(), g.into())?;
+        marginalizing_where(self, f, g, &summable)
     }
 
     /// Count the models of `f ∧ g` without keeping the conjunction.

@@ -177,6 +177,8 @@ pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result
 /// summed-out level that is not a region is refused.
 pub(crate) fn marginalize(eng: &Engine, f: &mut Tdd, summable: &dyn Fn(VarId) -> bool) -> Result<(), OperationError> {
     let _op = eng.limits().enter()?;
+    // Until the fold reads tables, a summing pass meets none.
+    crate::diagram::tdd::tables::expand_tables_in(eng.limits(), f)?;
     if let Some(home) = f.vtree.home() {
         if !f.has_marginal_level() {
             trim(eng, f, &home, None, &[])?;

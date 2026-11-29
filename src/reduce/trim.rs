@@ -305,6 +305,16 @@ impl Shape {
                 shape.adds[t.idx()] = true;
                 continue;
             }
+            // A table root and the own nodes under it keep their subtree.
+            if level.is_table() {
+                shape.kept[t.idx()] = shape.kept[left.idx()] + shape.kept[right.idx()];
+                shape.leaves[t.idx()] = shape.leaves[left.idx()] + shape.leaves[right.idx()];
+                if summed {
+                    shape.adds[t.idx()] = shape.adds[left.idx()] || shape.adds[right.idx()];
+                }
+                shape.kind[t.idx()] = Kind::Both;
+                continue;
+            }
             let first = level.counted_pairs_of_idx(0).next().expect("a node holds a pair").0;
             let marginal = |c: VtreeIdx| summed && f.levels[c.idx()].is_marginal();
             let over_values = |c: VtreeIdx| marginal(c) || shape.values.get(c.idx()).is_some_and(|v| !v.is_empty());

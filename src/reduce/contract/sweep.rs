@@ -94,7 +94,7 @@ fn contract_child(
     // redexes, and fusion merges them by summing through the seeded slot map,
     // which keeps slot-count uniqueness (invariant 10). Summing counts here
     // would not, so a marginal child is left to fusion.
-    if tdd.levels[t1.idx()].is_marginal() {
+    if tdd.levels[t1.idx()].has_no_pairs() {
         return Ok(Contracted::Nothing);
     }
     if tdd.levels[t1.idx()].slot_count() <= 1 {
@@ -669,7 +669,7 @@ fn list_changed_children(
             reach, reach_bits, ..
         } = &mut *scratch;
         reach[side as usize].clear();
-        if listed.is_ok() && !tdd.vtree.node(t1).is_leaf() && !tdd.levels[t1.idx()].is_marginal() {
+        if listed.is_ok() && !tdd.vtree.node(t1).is_leaf() && !tdd.levels[t1.idx()].has_no_pairs() {
             listed = named_by(
                 eng.limits(),
                 tdd,
@@ -845,7 +845,7 @@ fn debug_assert_no_twins(
 ) -> Result<(), OperationError> {
     let level = &tdd.levels[child.idx()];
     if tdd.vtree.node(child).is_leaf()
-        || level.is_marginal()
+        || level.has_no_pairs()
         || level.slot_count() <= 1
         || !tdd.levels[parent.idx()].has_multi_pair()
     {

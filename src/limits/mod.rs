@@ -117,6 +117,53 @@ impl Default for SparseRoute {
     }
 }
 
+/// Table levels: a reduction stores a count subtree with at most `cap`
+/// live variables as one vector of counts per node, where that is smaller
+/// than its pairs; a conjunction keeps a table while its live variables
+/// stay at most `keep`. Only on unweighted diagrams on a counted home
+/// ([`Home::counted`](crate::vtree::Home::counted)); a reduction of any
+/// other diagram with a summed-out level refuses it
+/// ([`OperationError::TablesUnsupported`]). Changes the work and the
+/// representation, never a count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableRegions {
+    /// The most live variables a subtree may have to become a table.
+    pub cap: u32,
+    /// The most live variables a table keeps through a conjunction.
+    pub keep: u32,
+}
+
+impl TableRegions {
+    /// Tables of at most `cap` live variables, kept up to `keep`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cap` is 0 or above 16, or `keep` is below `cap` or above 16.
+    #[must_use]
+    pub const fn new(cap: u32, keep: u32) -> TableRegions {
+        assert!(cap >= 1 && cap <= 16 && keep >= cap && keep <= 16, "table caps out of range");
+        TableRegions { cap, keep }
+    }
+}
+
+/// What table levels cost and saved on an engine since it was made
+/// ([`Limits::table_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableStats {
+    /// Subtrees made tables.
+    pub roots: u64,
+    /// Pairs those subtrees held.
+    pub tabulated_pairs: u64,
+    /// Words their tables stored.
+    pub tabulated_words: u64,
+    /// Tables expanded back to pairs.
+    pub expansions: u64,
+    /// Words those tables held.
+    pub expanded_words: u64,
+}
+
 /// Resource limits and callbacks to install together on an engine.
 ///
 /// Start with [`LimitConfig::none`], set the bounds needed by the application,
@@ -149,6 +196,7 @@ pub struct LimitConfig {
     memory_hooks: MemoryHooks,
     conjunction_progress: bool,
     sparse_route: SparseRoute,
+    table_regions: Option<TableRegions>,
 }
 
 impl LimitConfig {
@@ -286,6 +334,13 @@ impl LimitConfig {
         self
     }
 
+    /// Set or clear table levels ([`TableRegions`]); none by default.
+    #[must_use]
+    pub fn with_table_regions(mut self, tables: Option<TableRegions>) -> LimitConfig {
+        self.table_regions = tables;
+        self
+    }
+
     /// Set when conjunction levels take the sparse route.
     #[must_use]
     pub fn with_sparse_route(mut self, route: SparseRoute) -> LimitConfig {
@@ -352,6 +407,13 @@ impl LimitConfig {
     pub fn sparse_route(&self) -> SparseRoute {
         self.sparse_route
     }
+
+    /// The table levels set, if any.
+    #[must_use]
+    #[inline]
+    pub fn table_regions(&self) -> Option<TableRegions> {
+        self.table_regions
+    }
 }
 
 /// Active resource limits and work measurements for one engine.
@@ -382,6 +444,8 @@ pub struct Limits {
     conjunction_progress: Cell<bool>,
     conjunction: Cell<Option<ConjunctionProgress>>,
     sparse_route: Cell<SparseRoute>,
+    table_regions: Cell<Option<TableRegions>>,
+    table_stats: Cell<TableStats>,
     memory_hooks: RefCell<MemoryHooks>,
     /// Whether `memory_hooks` holds hooks, set with it: a reservation with
     /// none reads this flag and leaves the `RefCell` alone.
@@ -450,6 +514,8 @@ impl Limits {
             conjunction_progress: Cell::new(false),
             conjunction: Cell::new(None),
             sparse_route: Cell::new(SparseRoute::DEFAULT),
+            table_regions: Cell::new(None),
+            table_stats: Cell::new(TableStats { roots: 0, tabulated_pairs: 0, tabulated_words: 0, expansions: 0, expanded_words: 0 }),
             memory_hooks: RefCell::new(MemoryHooks::NONE),
             hooked: Cell::new(false),
             vas_limit: Cell::new(None),
@@ -478,6 +544,32 @@ impl Limits {
         self.sparse_route.get()
     }
 
+    /// The table levels set ([`LimitConfig::with_table_regions`]).
+    pub(crate) fn table_regions(&self) -> Option<TableRegions> {
+        self.table_regions.get()
+    }
+
+    /// What table levels did on this engine so far.
+    #[must_use]
+    pub fn table_stats(&self) -> TableStats {
+        self.table_stats.get()
+    }
+
+    pub(crate) fn record_tabulated(&self, roots: u64, pairs: u64, words: u64) {
+        let mut s = self.table_stats.get();
+        s.roots += roots;
+        s.tabulated_pairs += pairs;
+        s.tabulated_words += words;
+        self.table_stats.set(s);
+    }
+
+    pub(crate) fn record_expanded(&self, roots: u64, words: u64) {
+        let mut s = self.table_stats.get();
+        s.expansions += roots;
+        s.expanded_words += words;
+        self.table_stats.set(s);
+    }
+
     /// Snapshot the active configuration.
     #[must_use]
     pub fn armed(&self) -> LimitConfig {
@@ -489,6 +581,7 @@ impl Limits {
             memory_hooks: self.memory_hooks.borrow().clone(),
             conjunction_progress: self.conjunction_progress.get(),
             sparse_route: self.sparse_route.get(),
+            table_regions: self.table_regions.get(),
         }
     }
 
@@ -534,6 +627,7 @@ impl Limits {
         self.stop_callback.replace(set.stop_callback);
         self.conjunction_progress.set(set.conjunction_progress);
         self.sparse_route.set(set.sparse_route);
+        self.table_regions.set(set.table_regions);
         self.hooked.set(!set.memory_hooks.is_none());
         self.memory_hooks.replace(set.memory_hooks);
         self.vas_limit.set(None);

@@ -36,12 +36,12 @@ pub(crate) fn content_twin_scan_levels(tdd: &Tdd) -> Vec<VtreeIdx> {
         .iter()
         .copied()
         .filter(|&v| {
-            !tdd.levels[v.idx()].is_marginal()
+            !tdd.levels[v.idx()].has_no_pairs()
                 && tdd
                     .vtree
                     .node(v)
                     .parent()
-                    .is_none_or(|p| !tdd.levels[p.idx()].is_marginal())
+                    .is_none_or(|p| !tdd.levels[p.idx()].has_no_pairs())
         })
         .collect()
 }

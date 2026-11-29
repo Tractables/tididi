@@ -1310,7 +1310,7 @@ pub(super) fn build_level_dense(
         }
     }
 
-    // Per-level tail: stream commit, live_counts, grid tag, shrink,
+    // Per-level tail: stream commit, `live_counts`, grid tag, shrink,
     // pass-through flags, and the close of a level of the plain routes. See
     // `finalize_level`.
     // A counted level closes after its coefficients are put on.

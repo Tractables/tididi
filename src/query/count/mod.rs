@@ -282,6 +282,16 @@ impl Engine {
         let mut computed: Vec<Option<CountVec>> = Vec::new();
         self.limits().reserve_exact(&mut computed, n)?;
         computed.resize_with(n, || None);
+        // A table root's column is its slots' word sums; the walk does not
+        // descend under a column it has.
+        for t in tdd.table_roots() {
+            let a = crate::diagram::tdd::tables::live_under(tdd, t);
+            let mut col = CountVec::try_with_width(self, tdd.levels[t.idx()].slot_count())?;
+            for (i, v) in crate::diagram::tdd::tables::slot_sums(tdd, t, a).enumerate() {
+                col.set(self, i, v)?;
+            }
+            computed[t.idx()] = Some(col);
+        }
         let marginal = |i: usize| tdd.levels[i].is_marginal();
         let root = tdd.output.vtree;
         let input = FoldInput { vtree: &tdd.vtree, levels: &tdd.levels, store: &() };
@@ -307,7 +317,7 @@ impl Engine {
                 return self.model_count_from_kept(tdd, counts);
             }
         }
-        if tdd.has_pair_counts() {
+        if tdd.has_pair_counts() || tdd.has_tables() {
             return self.counted_model_count(tdd);
         }
         // The shared counter fold with no pin storage, releasing each child
