@@ -152,30 +152,47 @@ where
     }
     let cell_start = sink.begin();
     let kills = left.kills() || right.kills();
+        // The candidate closures here are inlined by force: left to the
+        // inliner, this one went out of line once the row loop grew a path
+        // that no level of the program took (3.5% more instructions).
     if ITER_F {
         // N×1: the row changes per pair, so each lookup resolves its own.
         let (c, d) = (g_pairs[0].left.0, g_pairs[0].right.0);
         let node_idx = &*node_idx;
-        push_kept(eng, sink, f_pairs, kills, |p1| {
-            let lc = left.get_viewed(node_idx, p1.left.0, c);
-            if left.kills() && lc == NO_PRODUCT {
-                return (lc, lc);
-            }
-            (lc, right.get_viewed(node_idx, p1.right.0, d))
-        })?;
+        push_kept(
+            eng,
+            sink,
+            f_pairs,
+            kills,
+            #[inline(always)]
+            |p1| {
+                let lc = left.get_viewed(node_idx, p1.left.0, c);
+                if left.kills() && lc == NO_PRODUCT {
+                    return (lc, lc);
+                }
+                (lc, right.get_viewed(node_idx, p1.right.0, d))
+            },
+        )?;
     } else {
         // 1×N: one f pair fixes both child rows for the whole sweep.
         let p1 = &f_pairs[0];
         let lrow = left.row(p1.left.0);
         let rrow = right.row(p1.right.0);
         let node_idx = &*node_idx;
-        push_kept(eng, sink, g_pairs, kills, |p2| {
-            let lc = left.get_in_view(node_idx, lrow, p2.left.0);
-            if left.kills() && lc == NO_PRODUCT {
-                return (lc, lc);
-            }
-            (lc, right.get_in_view(node_idx, rrow, p2.right.0))
-        })?;
+        push_kept(
+            eng,
+            sink,
+            g_pairs,
+            kills,
+            #[inline(always)]
+            |p2| {
+                let lc = left.get_in_view(node_idx, lrow, p2.left.0);
+                if left.kills() && lc == NO_PRODUCT {
+                    return (lc, lc);
+                }
+                (lc, right.get_in_view(node_idx, rrow, p2.right.0))
+            },
+        )?;
     }
     sink.end(eng, node_idx, grid_pos, cell_start)?;
     Ok(())
@@ -298,13 +315,20 @@ where
             let lrow = left.row(p1.left.0);
             let rrow = right.row(p1.right.0);
             let node_idx = &*node_idx;
-            push_kept(eng, sink, g_pairs, kills, |p2| {
-                let lc = left.get_in_view(node_idx, lrow, p2.left.0);
-                if left.kills() && lc == NO_PRODUCT {
-                    return (lc, lc);
-                }
-                (lc, right.get_in_view(node_idx, rrow, p2.right.0))
-            })?;
+            push_kept(
+                eng,
+                sink,
+                g_pairs,
+                kills,
+                #[inline(always)]
+                |p2| {
+                    let lc = left.get_in_view(node_idx, lrow, p2.left.0);
+                    if left.kills() && lc == NO_PRODUCT {
+                        return (lc, lc);
+                    }
+                    (lc, right.get_in_view(node_idx, rrow, p2.right.0))
+                },
+            )?;
         }
     }
     sink.end(eng, node_idx, grid_pos, cell_start)?;
