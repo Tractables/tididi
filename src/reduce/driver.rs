@@ -147,16 +147,23 @@ impl<'a> Reduction<'a> {
         }
         #[cfg(debug_assertions)]
         self.assert_marginal_flags(&marginal_before, "prune");
-        self.tabulate()?;
+        let keyed = if self.eng.limits().function_merge() && self.marginal() {
+            #[cfg(debug_assertions)]
+            let c = self.tdd.has_tables().then(|| self.tdd.model_count());
+            let keyed = super::function_merge::merge_functions(self.eng, self.tdd)?;
+            #[cfg(debug_assertions)]
+            if let Some(c) = c {
+                assert_eq!(c, self.tdd.model_count(), "function merge changed a count with tables");
+            }
+            keyed
+        } else {
+            Vec::new()
+        };
+        self.tabulate(&keyed)?;
         #[cfg(debug_assertions)]
         let c0 = self.tdd.has_tables().then(|| self.tdd.model_count());
         #[cfg(debug_assertions)]
         let check = |tdd: &Tdd, at: &str| if let Some(c) = &c0 { assert_eq!(c, &tdd.model_count(), "{at} changed a count with tables"); };
-        if self.eng.limits().function_merge() && self.marginal() {
-            super::function_merge::merge_functions(self.eng, self.tdd)?;
-            #[cfg(debug_assertions)]
-            check(self.tdd, "function merge");
-        }
         self.contract()?;
         #[cfg(debug_assertions)]
         check(self.tdd, "contract");
@@ -287,8 +294,9 @@ impl<'a> Reduction<'a> {
 
     /// The tabulation pass, where table levels are set
     /// ([`crate::limits::TableRegions`]): after the prune, so no dead node is
-    /// tabulated, and before the passes, which skip table levels.
-    fn tabulate(&mut self) -> Result<(), OperationError> {
+    /// tabulated, and before the passes, which skip table levels. It leaves
+    /// the subtrees under the function merge's `keyed` roots as pairs.
+    fn tabulate(&mut self, keyed: &[VtreeIdx]) -> Result<(), OperationError> {
         let Some(knob) = self.eng.limits().table_regions() else { return Ok(()) };
         if !self.marginal() {
             return Ok(());
@@ -297,7 +305,7 @@ impl<'a> Reduction<'a> {
             return Err(OperationError::TablesUnsupported);
         }
         let start = self.eng.limits().table_clock();
-        let done = crate::diagram::tdd::tables::tabulate(self.eng, self.tdd, knob)?;
+        let done = crate::diagram::tdd::tables::tabulate(self.eng, self.tdd, knob, keyed)?;
         self.eng.limits().record_table_ticks(start, crate::limits::TableWork::Tabulation);
         self.eng.limits().note_tables(|s| {
             s.roots += done.roots;

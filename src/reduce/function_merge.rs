@@ -31,7 +31,12 @@ const SCRATCH_FACTOR: u64 = 4;
 /// The most pairs at and under a root. Keying a larger subtree cost more
 /// than its merges saved on every model-counting benchmark measured, from
 /// 0.17 to 0.57 of a run.
-const MAX_PAIRS: u64 = 1 << 20;
+pub(crate) const MAX_PAIRS: u64 = 1 << 20;
+
+/// Root vectors of at most this many words are keyed even when they
+/// outnumber the subtree's pairs: measured, 2^12 to 2^16 all gained on
+/// model counting, 2^14 the most.
+const FLOOR_WORDS: u64 = 1 << 14;
 
 /// What one level contributes to a vector at its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,7 +107,8 @@ fn forced() -> bool {
 /// not the vtree root nor the output's, with a summed-out level under it,
 /// 1 to [`MAX_LIVE`] live variables, at least two nodes, at most
 /// [`MAX_PAIRS`] pairs at and under it, root vectors fewer words than those
-/// pairs, no level's vectors above [`SCRATCH_FACTOR`] times them, and no
+/// pairs or at most [`FLOOR_WORDS`], no level's vectors above
+/// [`SCRATCH_FACTOR`] times them, and no
 /// table level at or under it: a table's nodes are read as words, not pairs.
 fn choose_roots(tdd: &Tdd, a: &[u32]) -> Vec<VtreeIdx> {
     let vtree = &tdd.vtree;
@@ -131,7 +137,7 @@ fn choose_roots(tdd: &Tdd, a: &[u32]) -> Vec<VtreeIdx> {
                     && (1..=MAX_LIVE).contains(&a[i])
                     && summed[i]
                     && level.slot_count() >= 2
-                    && (force || (stay <= MAX_PAIRS && below <= stay.saturating_mul(SCRATCH_FACTOR) && tab < stay));
+                    && (force || (stay <= MAX_PAIRS && below <= stay.saturating_mul(SCRATCH_FACTOR) && (tab < stay || tab <= FLOOR_WORDS)));
                 size[i] = stay;
                 scratch[i] = below.max(tab);
             }
@@ -617,16 +623,17 @@ fn classes<E: Entry>(lim: &Limits, v: &[E], width: usize) -> Result<(Vec<u32>, u
 
 /// The function merge of a full reduction, after the prune: key the roots
 /// [`choose_roots`] picks, merge each root's nodes with equal vectors, and
-/// prune what the merges orphaned. True if any node was merged.
-pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<bool, OperationError> {
+/// prune what the merges orphaned. Returns the roots keyed.
+pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<Vec<VtreeIdx>, OperationError> {
     if tdd.weight_table().is_some() || !tdd.vtree.counted() {
         return Err(OperationError::FunctionMergeUnsupported);
     }
     if !tdd.has_marginal_level() || tdd.is_zero() || tdd.is_one() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let lim = eng.limits();
     let start = lim.merge_clock();
+    let mut keyed: Vec<VtreeIdx> = Vec::new();
     let a = live_counts(tdd);
     let roots = choose_roots(tdd, &a);
     let mut merged: Vec<VtreeIdx> = Vec::new();
@@ -652,6 +659,7 @@ pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<bool, Opera
                 continue;
             }
         };
+        keyed.push(t);
         let n = rep.len() as u64;
         lim.record_function_merge(|s| {
             s.roots += 1;
@@ -677,7 +685,7 @@ pub(super) fn merge_functions(eng: &Engine, tdd: &mut Tdd) -> Result<bool, Opera
             s.ticks += end.saturating_sub(start);
         }
     });
-    Ok(!merged.is_empty())
+    Ok(keyed)
 }
 
 /// The checker of the tests: the functions at the merge roots, recomputed

@@ -13,6 +13,7 @@ mod function_merge;
 #[cfg(any(test, feature = "testing"))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use function_merge::force_function_merge;
+pub(crate) use function_merge::MAX_PAIRS as FUNCTION_MERGE_MAX_PAIRS;
 mod trim;
 pub(crate) use driver::restore_marginal_invariants;
 pub(crate) use trim::{close_constant, keeps_every_leaf, settle, trim, trim_summed};

@@ -210,7 +210,7 @@ fn refused_table_work_is_skipped() {
         if !super::tables_allowed(&s) {
             continue;
         }
-        tabulated += sweep_table_pass(&eng, &s, &|t| super::tabulate(&eng, t, knob).map(|_| ()));
+        tabulated += sweep_table_pass(&eng, &s, &|t| super::tabulate(&eng, t, knob, &[]).map(|_| ()));
         eng.reduce(&mut s, crate::reduce::ReductionPlan::default()).unwrap();
         if !s.has_tables() {
             continue;
@@ -410,14 +410,41 @@ fn a_looser_gain_keeps_the_tables() {
             continue;
         }
         let a = super::live_counts(&s);
-        let four = super::choose_roots(&s, TableRegions::new(8, 10), &a);
-        let one = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 1), &a);
+        let four = super::choose_roots(&s, TableRegions::new(8, 10), &a, &[]);
+        let one = super::choose_roots(&s, TableRegions::new(8, 10).with_cut(4, 1), &a, &[]);
         let covered = |t: crate::vtree::VtreeIdx| one.iter().any(|&u| u == t || super::is_under(&s.vtree, t, u));
         assert!(four.iter().all(|&t| covered(t)), "seed {seed}");
         strict += four.len();
         loose += one.len();
     }
     assert!(loose >= strict, "{loose} roots at gain 1, {strict} at gain 4");
+}
+
+/// A keyed root of a small diagram keeps every table root off itself,
+/// its subtree and its ancestors; the other roots stay.
+#[test]
+fn keyed_roots_stay_pairs() {
+    let mut kept = 0;
+    for seed in 0..40 {
+        let eng = Engine::new();
+        let (_, f, summed, _) = case(&eng, seed);
+        let mut s = f.clone();
+        eng.marginalize(&mut s, |v| summed.contains(&v)).unwrap();
+        if !super::tables_allowed(&s) || !s.has_marginal_level() {
+            continue;
+        }
+        let a = super::live_counts(&s);
+        let knob = TableRegions::new(8, 10).with_cut(4, 1);
+        let all = super::choose_roots(&s, knob, &a, &[]);
+        let Some(&k) = all.first() else { continue };
+        assert!(s.pair_count() as u64 <= crate::reduce::FUNCTION_MERGE_MAX_PAIRS);
+        let rest = super::choose_roots(&s, knob, &a, &[k]);
+        let near = |t: crate::vtree::VtreeIdx| t == k || super::is_under(&s.vtree, t, k) || super::is_under(&s.vtree, k, t);
+        assert!(rest.iter().all(|&t| !near(t)), "seed {seed}");
+        assert_eq!(rest, all.iter().copied().filter(|&t| t != k).collect::<Vec<_>>(), "seed {seed}");
+        kept += 1;
+    }
+    assert!(kept > 5, "{kept} cases");
 }
 
 /// The counters: slots after interning at most the nodes before it; an

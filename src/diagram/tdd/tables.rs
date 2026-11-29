@@ -99,8 +99,9 @@ fn forced() -> bool {
 }
 
 /// The table roots the cut chooses (design 2.1): bottom-up from level
-/// headers, the topmost own node that the cut's factors of `knob` allow.
-fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32]) -> Vec<VtreeIdx> {
+/// headers, the topmost own node that the cut's factors of `knob` allow,
+/// with `keyed` as [`tabulate`] says.
+fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32], keyed: &[VtreeIdx]) -> Vec<VtreeIdx> {
     let (cap, scratch_factor, gain) = (knob.cap, u64::from(knob.scratch), u64::from(knob.gain));
     let vtree = &tdd.vtree;
     let n = vtree.num_nodes();
@@ -112,6 +113,12 @@ fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32]) -> Vec<VtreeIdx> {
     let mut summed = vec![false; n];
     let mut ok = vec![false; n];
     let mut has_table = vec![false; n];
+    let mut is_keyed = vec![false; n];
+    for &t in keyed {
+        is_keyed[t.idx()] = true;
+    }
+    // Whether a keyed root lies at or under the node within the merge's reach.
+    let mut kept = vec![false; n];
     for t in vtree.bottomup() {
         let i = t.idx();
         let level = &tdd.levels[i];
@@ -133,7 +140,9 @@ fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32]) -> Vec<VtreeIdx> {
                 let below = scratch[l].max(scratch[r]);
                 summed[i] = summed[l] || summed[r];
                 has_table[i] = has_table[l] || has_table[r];
-                ok[i] = (1..=cap).contains(&a[i])
+                kept[i] = is_keyed[i] || ((kept[l] || kept[r]) && stay <= crate::reduce::FUNCTION_MERGE_MAX_PAIRS);
+                ok[i] = !kept[i]
+                    && (1..=cap).contains(&a[i])
                     && summed[i]
                     && level.slot_count() > 0
                     && (force || (below <= stay.saturating_mul(scratch_factor) && tab.saturating_mul(gain) < stay));
@@ -151,7 +160,7 @@ fn choose_roots(tdd: &Tdd, knob: TableRegions, a: &[u32]) -> Vec<VtreeIdx> {
             roots.push(t);
             continue;
         }
-        if kind(tdd, t) != Kind::Structural {
+        if kind(tdd, t) != Kind::Structural || is_keyed[t.idx()] {
             continue;
         }
         let (l, r) = vtree.children(t);
@@ -971,14 +980,19 @@ pub(crate) struct Tabulated {
 /// The tabulation pass of the reduction driver: convert the subtrees the
 /// cut chooses. A subtree whose entries pass `u128` or that holds a node
 /// denoting zero is left as it is.
-pub(crate) fn tabulate(eng: &Engine, tdd: &mut Tdd, knob: TableRegions) -> Result<Tabulated, OperationError> {
+///
+/// No table root is chosen at or under a root of `keyed`, nor above one
+/// unless its subtree holds more than the function merge's most pairs:
+/// measured on model counting, a merged subtree costs less kept as pairs
+/// than as a table, and a region too large for the merge gains from one.
+pub(crate) fn tabulate(eng: &Engine, tdd: &mut Tdd, knob: TableRegions, keyed: &[VtreeIdx]) -> Result<Tabulated, OperationError> {
     let mut done = Tabulated::default();
     if !tdd.has_marginal_level() || tdd.is_zero() || tdd.is_one() {
         return Ok(done);
     }
     let lim = eng.limits();
     let a = live_counts(tdd);
-    for t in choose_roots(tdd, knob, &a) {
+    for t in choose_roots(tdd, knob, &a, keyed) {
         // A table is optional: a refused reservation skips it, and every
         // fallible step comes before the root's first write.
         match tabulate_root(tdd, lim, t, &a, &mut done) {
