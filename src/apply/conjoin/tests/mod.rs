@@ -30,6 +30,7 @@ pub(super) mod region;
 mod restoring;
 mod self_conjunction;
 mod single_rows;
+mod spine;
 mod stops;
 mod stream_slots;
 mod view;
@@ -87,6 +88,39 @@ pub(super) fn builds_past_cap<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn note_refused_past_cap() {
     REFUSED_PAST_CAP.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
+    /// Whether every sweep on this thread that sums a level takes a spine
+    /// whatever its grids hold ([`spine_on`]).
+    static SPINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The sweeps on this thread that took a spine, and their spines'
+    /// levels ([`spines`]).
+    static SPINES: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// [`SPINE`], or `TIDIDI_TEST_SPINE=1`, which runs the whole suite with it.
+pub(super) fn spine_forced() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SPINE.with(std::cell::Cell::get) || *ENV.get_or_init(|| std::env::var("TIDIDI_TEST_SPINE").is_ok_and(|v| v == "1"))
+}
+
+/// Run `f` with a spine on every sweep that sums a level and has one.
+pub(super) fn spine_on<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&SPINE, f)
+}
+
+pub(super) fn note_spine(levels: usize) {
+    SPINES.with(|c| {
+        let [n, l] = c.get();
+        c.set([n + 1, l + levels as u64]);
+    });
+}
+
+/// The sweeps on this thread that took a spine so far, and their spines'
+/// levels.
+pub(super) fn spines() -> [u64; 2] {
+    SPINES.with(std::cell::Cell::get)
 }
 
 /// The levels on this thread refused before they were built for passing

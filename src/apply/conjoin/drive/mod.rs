@@ -36,6 +36,7 @@ pub(super) mod compose;
 mod level;
 mod owed;
 mod region;
+mod spine;
 use crate::apply::conjoin::held::Held;
 use level::{
     LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
@@ -97,9 +98,14 @@ fn sweep_levels(
     // their regions before the sweep, and their nodes are counted as if they
     // were built in their places bottom-up.
     let mut output_nodes = 0u64;
-    let mut next = cone.built.first().copied();
-    let mut k = 0;
-    while let Some(t) = next {
+    let spine = spine::choose(eng, run, f, g, sweep)?;
+    let mut order = spine::Order::new(cone.built.len(), &spine);
+    let mut next = order.next().map(|k| (k, cone.built[k]));
+    // The free levels counted are those under the highest level built so
+    // far, where the spine's order builds a level under one it built.
+    let mut highest = 0;
+    while let Some((k, t)) = next {
+        highest = highest.max(k);
         let (left, right) = vtree.children(t);
         if progress {
             // The level's place among all internal levels, from 1.
@@ -110,7 +116,7 @@ fn sweep_levels(
         // cap, tracked across every route independently of sparse-grid density.
         // A free level has no work, so the check at the next level built
         // stands for the checks at the free levels before it.
-        let before = output_nodes + cone.free_before(k);
+        let before = output_nodes + cone.free_before(highest);
         lim.level_done(before)?;
         build_level(eng, run, f, g, sweep, (t, left, right), before)?;
         lim.level_settled(run.levels[t.idx()].live_pairs() as u64);
@@ -120,10 +126,9 @@ fn sweep_levels(
             return Ok(());
         }
         output_nodes += nodes as u64;
-        k += 1;
-        next = match cone.built.get(k) {
-            Some(&t) => Some(t),
-            None if cone.chain => reach_parent(eng, run, f, g, vtree, t)?,
+        next = match order.next() {
+            Some(k) => Some((k, cone.built[k])),
+            None if cone.chain => reach_parent(eng, run, f, g, vtree, t)?.map(|t| (k + 1, t)),
             None => None,
         };
     }

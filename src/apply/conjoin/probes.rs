@@ -303,6 +303,16 @@ pub(super) fn note_refused_past_cap() {}
 
 #[cfg(not(test))]
 #[inline(always)]
+pub(super) fn spine_forced() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn note_spine(_levels: usize) {}
+
+#[cfg(not(test))]
+#[inline(always)]
 pub(super) fn note_closed_in_sweep(_holes: bool) {}
 
 #[cfg(not(test))]
