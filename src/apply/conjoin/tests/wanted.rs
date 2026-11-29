@@ -85,3 +85,54 @@ fn a_spine_folded_on_its_wanted_cells_counts_what_the_whole_fold_counts() {
     assert!(proper > proper_before, "no wanted set was a proper subset");
     assert!(folded > folded_before, "no level was folded on its wanted cells");
 }
+
+/// The bits of the value of `f` and `g` with `targets` summed out, on the
+/// forced spine folded on its wanted cells, each streamed float level
+/// summed the way `rows` says.
+fn wanted_bits(f: &Tdd, g: &Tdd, targets: &[VtreeIdx], rows: FloatRows) -> String {
+    FLOAT_ROWS.with(|m| m.set(rows));
+    let out = wanted_on(|| spine_on(|| marginalize(f, g, targets)));
+    FLOAT_ROWS.with(|m| m.set(FloatRows::Sum));
+    format!("{:?}", out.weighted_value().unwrap())
+}
+
+/// Wanted rows summed a row at a time, rows of one f pair and rows
+/// against one-pair columns, give the value their cells give one at a
+/// time, bit for bit: sparse random functions whose nodes under the root
+/// conflict, in scaled floats. A `g` of a few models has levels whose
+/// every node holds one pair.
+#[test]
+fn wanted_rows_sum_what_their_cells_sum_bit_for_bit() {
+    let mut rng = Lcg::new(0x3a7e_d012);
+    let [one_before, more_before] = WANTED_ROWS.with(std::cell::Cell::get);
+    for (n, one_in) in [(10u32, (3, 3)), (10, (7, 7)), (10, (3, 200)), (12, (4, 4)), (12, (4, 600))] {
+        let vars: Vec<VarId> = (1..=n).map(VarId).collect();
+        for (name, vtree) in bare_roots(vtree_shapes(n)) {
+            let values: Vec<_> = (0..vtree.num_vars())
+                .map(|_| LiteralWeights {
+                    negative: rat(1 + rng.below(7) as i64, 8),
+                    positive: rat(1 + rng.below(5) as i64, 6),
+                })
+                .collect();
+            let weights = Weights::new(RationalWeights::from_literals(&values), Arithmetic::ScaledFloat);
+            let on = Arc::new(Vtree::clone(&vtree).with_weights(weights).unwrap());
+            let mut operand = |one_in| {
+                let models: Vec<u64> = (0..1u64 << n).filter(|_| rng.below(one_in) == 0).collect();
+                let t = Tdd::from_models(&crate::vtree::Home::unchecked(&vtree), &vars, &models).unwrap();
+                Tdd::from_levels_unchecked(Arc::clone(&on), t.levels.to_vec(), t.output)
+            };
+            let (f, g) = (operand(one_in.0), operand(one_in.1));
+            let root = vtree.root();
+            let below_root: Vec<VtreeIdx> =
+                vtree.bottomup().filter(|&v| !vtree.node(v).is_leaf() && v != root).collect();
+            let want = wanted_bits(&f, &g, &below_root, FloatRows::Cells);
+            for rows in [FloatRows::Sum, FloatRows::Eager] {
+                let got = wanted_bits(&f, &g, &below_root, rows);
+                assert_eq!(got, want, "{name}, {n} variables, 1 in {one_in:?}, {rows:?}");
+            }
+        }
+    }
+    let [one, more] = WANTED_ROWS.with(std::cell::Cell::get);
+    assert!(one > one_before, "no wanted row of one f pair was summed a row at a time");
+    assert!(more > more_before, "no wanted row was summed against one-pair columns");
+}

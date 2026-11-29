@@ -138,6 +138,20 @@ pub(super) trait CellAction<L: ChildLookup, R: ChildLookup> {
         Ok(0)
     }
 
+    /// The cells of a row of a level folded on its wanted cells, at the
+    /// rising columns `cols`, as [`cell`](Self::cell) would write them,
+    /// for an action with a loop of its own for them: whether it wrote
+    /// them, leaving every one to [`cell`](Self::cell) if not.
+    #[inline(always)]
+    fn wanted_row(
+        &mut self,
+        _eng: &Engine,
+        _row: WholeRow<'_, '_, L, R>,
+        _cols: &[u32],
+    ) -> Result<bool, OperationError> {
+        Ok(false)
+    }
+
     /// Whether the row loop offers the action [`whole_rows`](Self::whole_rows):
     /// a flag apart from [`whole_row`](Self::whole_row)'s, as [`Emit`] offered
     /// it compiles to a slower row loop (see the row loop's `f_pairs`).
@@ -353,8 +367,11 @@ where
         open_row(slab, base, base + f_width * g_width);
     }
     // A level folded on its wanted cells: each row's wanted columns, after
-    // the culls; no whole row is offered.
+    // the culls, offered to the action as a wanted row.
     if let Some(wanted) = ctx.wanted {
+        let mut cols = eng.scratch.apply.row_slots.checkout(eng);
+        cols.clear();
+        lim.reserve(&mut cols, g_width)?;
         for i in 0..f_width {
             let row_base = ctx.output_grid_base + if A::DENSE_SLAB { i * g_width } else { 0 };
             if !whole_grid && !extend_slab(slab, row_base, row_base + g_width) {
@@ -376,6 +393,7 @@ where
                 false => (0, u128::MAX),
             };
             let mut walked = 0u64;
+            cols.clear();
             for (w, &word) in mask.iter().enumerate() {
                 let mut live = word;
                 walked += u64::from(live.count_ones());
@@ -385,10 +403,28 @@ where
                     if (!cull_left || left_alive_mask & ctx.sides.left.reach[j] != 0)
                         && (!cull_right || right_alive_mask & ctx.sides.right.reach[j] != 0)
                     {
+                        cols.push(j as u32);
+                    }
+                }
+            }
+            if !cols.is_empty() {
+                let row = WholeRow {
+                    row_base,
+                    f_pairs,
+                    ctx,
+                    g_level,
+                    g_pairs_scratch: &mut *g_pairs_scratch,
+                    node_idx: &mut slab[..],
+                    left,
+                    right,
+                    gate: &mut poll,
+                };
+                if !action.wanted_row(eng, row, &cols)? {
+                    for &j in cols.iter() {
                         action.cell(
                             eng,
                             CellArgs {
-                                j,
+                                j: j as usize,
                                 i,
                                 row_base,
                                 f_pairs,

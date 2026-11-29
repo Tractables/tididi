@@ -196,6 +196,9 @@ thread_local! {
     /// this thread has summed.
     pub(crate) static BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static LANE_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The wanted rows this thread has summed a row at a time, of one f
+    /// pair and of more ([`note_wanted_row`]).
+    pub(crate) static WANTED_ROWS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The streamed float levels this thread has summed off the
     /// description of their pairs ([`note_described_sums`]).
     pub(crate) static DESCRIBED_SUMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -237,6 +240,16 @@ pub(crate) fn note_row_read(run: bool) {
 /// Count a block of f pairs summed on this thread.
 pub(crate) fn note_block() {
     BLOCKS.with(|b| b.set(b.get() + 1));
+}
+
+/// Count a wanted row summed a row at a time on this thread, of one f
+/// pair where `one`.
+pub(crate) fn note_wanted_row(one: bool) {
+    WANTED_ROWS.with(|b| {
+        let mut n = b.get();
+        n[usize::from(!one)] += 1;
+        b.set(n);
+    });
 }
 
 /// Count a block of rows summed on this thread.

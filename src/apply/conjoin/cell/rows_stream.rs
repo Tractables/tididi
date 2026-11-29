@@ -20,6 +20,7 @@ use std::mem::MaybeUninit;
 #[cfg(test)]
 use crate::apply::conjoin::tests::{
     cells_only, eager, note_block, note_described_sums, note_lanes, note_row_read,
+    note_wanted_row,
 };
 
 #[cfg(not(test))]
@@ -41,6 +42,10 @@ fn note_block() {}
 #[cfg(not(test))]
 #[inline(always)]
 fn note_lanes() {}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_wanted_row(_one: bool) {}
 
 #[cfg(not(test))]
 #[inline(always)]
@@ -167,13 +172,14 @@ fn run_sum_rows<I: Isa, S: RowSum, L: ChildLookup, R: ChildLookup>(
         pools.sum_flags.checkout(eng),
         pools.row_slots.checkout(eng),
     );
-    let mut next = pools.cell_pairs.checkout(eng);
+    let (mut next, mut picked) = (pools.cell_pairs.checkout(eng), pools.cell_pairs.checkout(eng));
     let bufs = SumBuffers {
         ones: &mut ones,
         floats: &mut floats,
         flags: &mut flags,
         slots: &mut slots,
         next: &mut next,
+        picked: &mut picked,
     };
     let mut action = sum_rows(
         isa,
@@ -2349,6 +2355,8 @@ struct SumRows<'o, S, I> {
     pairs: usize,
     values: Option<ValueRows<'o>>,
     peek: Peek<'o>,
+    /// The one pairs of a wanted row's columns.
+    picked: &'o mut Vec<ChildPair>,
 }
 
 /// The pooled buffers a [`SumRows`] holds: its one-pair columns, its
@@ -2360,6 +2368,7 @@ struct SumBuffers<'o> {
     flags: &'o mut Vec<u8>,
     slots: &'o mut Vec<u32>,
     next: &'o mut Vec<ChildPair>,
+    picked: &'o mut Vec<ChildPair>,
 }
 
 /// The level's rows as [`sum_row`] reads those after a row: the f pairs
@@ -2461,8 +2470,13 @@ fn sum_rows<'o, 'r: 'o, I: Isa, S: RowSum, L: ChildLookup, R: ChildLookup>(
         flags,
         slots,
         next,
+        picked,
     } = bufs;
     let (ones, pairs, bound) = read_columns(eng, rows, ones, scratch)?;
+    picked.clear();
+    if rows.ctx.wanted.is_some() {
+        eng.limits().reserve(picked, ones.len())?;
+    }
     // A level summed a word of cells at a time takes blocks of rows from
     // `WORD_LANE_COLUMN_PAIRS` pairs a column, another from `LANE_COLUMN_PAIRS`.
     let lane_pairs = if S::WORDS {
@@ -2492,6 +2506,7 @@ fn sum_rows<'o, 'r: 'o, I: Isa, S: RowSum, L: ChildLookup, R: ChildLookup>(
         pairs,
         values,
         peek,
+        picked,
     })
 }
 
@@ -2523,7 +2538,33 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
         if S::WORDS {
             return isa.word_row(sum, at, eng, row);
         }
-        sum_row(isa, sum, at, eng, row)
+        let every = Span(0, row.ctx.g_width);
+        sum_row(isa, sum, at, eng, row, every)
+    }
+
+    #[inline(always)]
+    fn wanted_row(
+        &mut self,
+        eng: &Engine,
+        row: WholeRow<'_, '_, L, R>,
+        cols: &[u32],
+    ) -> Result<bool, OperationError> {
+        self.picked.clear();
+        if row.f_pairs.len() > 1 && !self.ones.is_empty() {
+            self.picked.extend(cols.iter().map(|&j| self.ones[j as usize]));
+        }
+        let cols = Picked {
+            cols,
+            ones: &self.picked[..],
+        };
+        let (sum, isa, values) = (&mut self.sum, self.isa, self.values.as_mut());
+        let at = ((self.ones, self.pairs), values, &mut self.peek);
+        let one = row.f_pairs.len() == 1;
+        let summed = sum_row(isa, sum, at, eng, row, cols)? != 0;
+        if summed {
+            note_wanted_row(one);
+        }
+        Ok(summed)
     }
 }
 
@@ -2647,7 +2688,8 @@ impl Isa for Base {
         eng: &Engine,
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
-        sum_row(self, sum, at, eng, row)
+        let every = Span(0, row.ctx.g_width);
+        sum_row(self, sum, at, eng, row, every)
     }
 
     #[inline(never)]
@@ -2784,7 +2826,8 @@ avx2_fn! {
         eng: &Engine,
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
-        sum_row(isa, sum, at, eng, row)
+        let every = Span(0, row.ctx.g_width);
+        sum_row(isa, sum, at, eng, row, every)
     }
 }
 
@@ -2838,6 +2881,74 @@ avx2_fn! {
 
 /// The columns [`ones_row`] sums at a time.
 const SUM_COLUMNS: usize = 128;
+
+/// The columns of a row a loop of [`sum_row`] sums, the `x`th at column
+/// [`col`](Self::col)`(x)`.
+trait Columns<'c>: Copy {
+    /// Whether the columns follow each other.
+    const RUN: bool;
+    fn len(self) -> usize;
+    fn col(self, x: usize) -> usize;
+    /// The columns from the `x`th.
+    fn from(self, x: usize) -> Self;
+    /// The one pair of each column, out of the level's `every`.
+    fn ones(self, every: &'c [ChildPair]) -> &'c [ChildPair];
+}
+
+/// The columns `.0..` up to `.1`.
+#[derive(Clone, Copy)]
+struct Span(usize, usize);
+
+impl<'c> Columns<'c> for Span {
+    const RUN: bool = true;
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.1 - self.0
+    }
+    #[inline(always)]
+    fn col(self, x: usize) -> usize {
+        self.0 + x
+    }
+    #[inline(always)]
+    fn from(self, x: usize) -> Self {
+        Span(self.0 + x, self.1)
+    }
+    #[inline(always)]
+    fn ones(self, every: &'c [ChildPair]) -> &'c [ChildPair] {
+        &every[self.0..self.1]
+    }
+}
+
+/// A wanted row's columns `cols` and, where the level has one-pair
+/// columns and the row more than one f pair, their pairs `ones`.
+#[derive(Clone, Copy)]
+struct Picked<'c> {
+    cols: &'c [u32],
+    ones: &'c [ChildPair],
+}
+
+impl<'c> Columns<'c> for Picked<'c> {
+    const RUN: bool = false;
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.cols.len()
+    }
+    #[inline(always)]
+    fn col(self, x: usize) -> usize {
+        self.cols[x] as usize
+    }
+    #[inline(always)]
+    fn from(self, x: usize) -> Self {
+        Picked {
+            cols: &self.cols[x..],
+            ones: &self.ones[x.min(self.ones.len())..],
+        }
+    }
+    #[inline(always)]
+    fn ones(self, _: &'c [ChildPair]) -> &'c [ChildPair] {
+        self.ones
+    }
+}
 
 /// Charge `units` to `gate` as one poll would, counting down `due` from
 /// `due_at`, the gate's `due_in` when the count began.
@@ -2918,11 +3029,11 @@ trait CellSum<S> {
 /// [`HELD_COLUMNS`] at a time ([`hold_cell`]) on a level of
 /// [`RowSum::WORDS`], each alone ([`finish_cell`]) on any other.
 #[inline(always)]
-fn row_cells<const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
     eng: &Engine,
     ones: &[ChildPair],
-    row: WholeRow<'_, '_, L, R>,
+    (row, cols): (WholeRow<'_, '_, L, R>, C),
     mut cell: impl CellSum<S>,
 ) -> Result<usize, OperationError> {
     let WholeRow {
@@ -2936,10 +3047,11 @@ fn row_cells<const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum>(
         right,
         gate,
     } = row;
-    let width = ctx.g_width;
+    let width = cols.len();
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
-    if !S::WORDS {
-        for j in 0..width {
+    if !S::WORDS || !C::RUN {
+        for x in 0..width {
+            let j = cols.col(x);
             let g = pairs_at::<ONES>(ones, ctx, g_level, j, g_pairs_scratch);
             if g.is_empty() {
                 node_idx[row_base + j] = NO_PRODUCT;
@@ -2959,6 +3071,7 @@ fn row_cells<const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum>(
         gate.add_short(due_at - due);
         return Ok(width);
     }
+    debug_assert_eq!(width, ctx.g_width);
     let mut held = [0.0f64; HELD_COLUMNS];
     for c0 in (0..width).step_by(HELD_COLUMNS) {
         let mut held_live = 0u64;
@@ -2995,20 +3108,21 @@ fn row_cells<const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum>(
 /// ([`hold_cell`]) on a level of [`RowSum::WORDS`], each cell alone
 /// ([`finish_cell`]) on any other.
 #[inline(always)]
-fn flush_ones_block<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn flush_ones_block<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
     eng: &Engine,
-    (node_idx, row_base): (&mut [u32], usize),
+    (node_idx, row_base, cols): (&mut [u32], usize, C),
     (f_pairs, block): (&[ChildPair], &[ChildPair]),
     (sums, flags): (&[f64], &[u8]),
     (left, right): (&L, &R),
     (gate, due_at, due): (&mut crate::limits::PollGate<'_>, &mut u64, &mut u64),
 ) -> Result<(), OperationError> {
     let k = f_pairs.len() as u64;
-    if !S::WORDS {
+    if !S::WORDS || !C::RUN {
         for (x, q) in block.iter().enumerate() {
+            let pos = row_base + cols.col(x);
             if q.left.0 == DEAD_COLUMN {
-                node_idx[row_base + x] = NO_PRODUCT;
+                node_idx[pos] = NO_PRODUCT;
                 continue;
             }
             charge(gate, due_at, due, k)?;
@@ -3016,7 +3130,7 @@ fn flush_ones_block<L: ChildLookup, R: ChildLookup, S: RowSum>(
             finish_cell(
                 sum,
                 eng,
-                (node_idx, row_base + x),
+                (node_idx, pos),
                 (acc, fl & LIVE != 0, fl & INEXACT == 0),
                 (f_pairs, std::slice::from_ref(q)),
                 (left, right),
@@ -3029,8 +3143,8 @@ fn flush_ones_block<L: ChildLookup, R: ChildLookup, S: RowSum>(
     let mut c0 = 0;
     while c0 < block.len() {
         let end = block.len().min(c0 + HELD_COLUMNS);
-        let (base, cols) = (row_base + c0, c0..end);
-        let (block, sums, flags) = (&block[cols.clone()], &sums[cols.clone()], &flags[cols]);
+        let (base, run) = (row_base + cols.col(c0), c0..end);
+        let (block, sums, flags) = (&block[run.clone()], &sums[run.clone()], &flags[run]);
         c0 = end;
         let mut live = 0u64;
         for (x, q) in block.iter().enumerate() {
@@ -3071,19 +3185,27 @@ fn flush_ones_block<L: ChildLookup, R: ChildLookup, S: RowSum>(
 /// them up to [`LANES`] at a time ([`block_rows`]), on a level with room
 /// for their sums. A cell a checked sum cannot hold goes through its cell
 /// sink, its pairs in the same order. Any other row is left to the cells
-/// (0 columns written).
+/// (0 columns written). The row's columns are `cols`; a wanted row's
+/// ([`Picked`]) sums no block of rows.
 #[inline(always)]
-fn sum_row<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     isa: I,
     sum: &mut S,
-    ((ones, pairs), values, peek): RowAt<'_, '_, '_>,
+    ((ones, pairs), values, peek): RowAt<'c, '_, '_>,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
+    cols: C,
 ) -> Result<usize, OperationError> {
+    // The pairs of the columns summed, a wanted row's in proportion.
+    let pairs = if C::RUN {
+        pairs
+    } else {
+        pairs * cols.len() / row.ctx.g_width
+    };
     if row.f_pairs.len() == 1 {
         let p1 = row.f_pairs[0];
         if let Some(vr) = values {
-            if !vr.ahead.sums.is_empty() {
+            if C::RUN && !vr.ahead.sums.is_empty() {
                 let width = row.ctx.g_width;
                 let i = (row.row_base - row.ctx.output_grid_base) / width;
                 if let Some(k) = vr.ahead.take(i, p1) {
@@ -3106,7 +3228,7 @@ fn sum_row<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
             if vr.left.cost(p1.left.0) + vr.right.cost(p1.right.0) > VALUE_ROW_READS * pairs
                 && !eager()
             {
-                return one_pair_row(sum, eng, row);
+                return one_pair_row(sum, eng, row, cols);
             }
             vr.left.unpin();
             vr.right.unpin();
@@ -3116,32 +3238,34 @@ fn sum_row<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
             let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
             return by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
                 by_flag!(!ones.is_empty(), |ONES| {
-                    one_pair_row_values::<TRACK, CHECK, ONES, _, _, _>(sum, ones, l, r, eng, row)
+                    one_pair_row_values::<TRACK, CHECK, ONES, _, _, _, _>(sum, ones, l, r, eng, row, cols)
                 })
             }));
         }
-        return one_pair_row(sum, eng, row);
+        return one_pair_row(sum, eng, row, cols);
     }
     if ones.is_empty() {
         return Ok(0);
     }
+    let ones = cols.ones(ones);
     match values {
-        Some(vr) => ones_row_values(sum, ones, vr, eng, row),
-        None => ones_row(sum, ones, eng, row),
+        Some(vr) => ones_row_values(sum, (ones, cols), vr, eng, row),
+        None => ones_row(sum, (ones, cols), eng, row),
     }
 }
 
 /// [`sum_row`] on a row of one f pair, its products read off the grids.
 #[inline(always)]
-fn one_pair_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn one_pair_row<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
+    cols: C,
 ) -> Result<usize, OperationError> {
     let (left, right) = (row.left, row.right);
     let p1 = row.f_pairs[0];
     let (lrow, rrow) = (left.row(p1.left.0), right.row(p1.right.0));
-    row_cells::<false, _, _, _>(sum, eng, &[], row, GridCell((left, right), (lrow, rrow)))
+    row_cells::<false, _, _, _, _>(sum, eng, &[], (row, cols), GridCell((left, right), (lrow, rrow)))
 }
 
 /// [`grid_sum`] as a [`CellSum`].
@@ -3189,12 +3313,14 @@ fn grid_sum<L: ChildLookup, R: ChildLookup, S: RowSum>(
 /// pairs are read off `ones` ([`pairs_at`]).
 #[inline(always)]
 fn one_pair_row_values<
+    'c,
     const TRACK: bool,
     const CHECK: bool,
     const ONES: bool,
     L: ChildLookup,
     R: ChildLookup,
     S: RowSum,
+    C: Columns<'c>,
 >(
     sum: &mut S,
     ones: &[ChildPair],
@@ -3202,8 +3328,9 @@ fn one_pair_row_values<
     r: RowFloats<'_>,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
+    cols: C,
 ) -> Result<usize, OperationError> {
-    row_cells::<ONES, _, _, _>(sum, eng, ones, row, ValueCell::<TRACK, CHECK>(l, r))
+    row_cells::<ONES, _, _, _, _>(sum, eng, ones, (row, cols), ValueCell::<TRACK, CHECK>(l, r))
 }
 
 /// [`value_sum`] as a [`CellSum`].
@@ -3448,7 +3575,8 @@ fn lane_values<
         rows: (m, sums, flags),
         width: row.ctx.g_width,
     };
-    row_cells::<false, _, _, _>(sum, eng, &[], row, cell)
+    let every = Span(0, row.ctx.g_width);
+    row_cells::<false, _, _, _, _>(sum, eng, &[], (row, every), cell)
 }
 
 /// [`lane_sum`] as a [`CellSum`], `w` the pairs of the block summed so far.
@@ -3516,7 +3644,8 @@ fn ahead_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
 ) -> Result<usize, OperationError> {
-    row_cells::<false, _, _, _>(sum, eng, &[], row, AheadCell(sums, flags))
+    let every = Span(0, row.ctx.g_width);
+    row_cells::<false, _, _, _, _>(sum, eng, &[], (row, every), AheadCell(sums, flags))
 }
 
 /// A row's cell sums and flags summed ahead, as a [`CellSum`].
@@ -3532,23 +3661,22 @@ impl<S: RowSum> CellSum<S> for AheadCell<'_> {
 /// [`sum_row`] on a row of f pairs against one-pair columns, its products
 /// read off the grids, [`SUM_COLUMNS`] columns at a time.
 #[inline(always)]
-fn ones_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn ones_row<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
-    ones: &[ChildPair],
+    (ones, cols): (&[ChildPair], C),
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
 ) -> Result<usize, OperationError> {
     let WholeRow {
         row_base,
         f_pairs,
-        ctx,
         node_idx,
         left,
         right,
         gate,
         ..
     } = row;
-    let width = ctx.g_width;
+    let width = cols.len();
     debug_assert_eq!(ones.len(), width);
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
     // Not zeroed whole: a row is often a few columns wide, where clearing
@@ -3573,7 +3701,7 @@ fn ones_row<L: ChildLookup, R: ChildLookup, S: RowSum>(
         flush_ones_block(
             sum,
             eng,
-            (node_idx, row_base + j0),
+            (node_idx, row_base, cols.from(j0)),
             (f_pairs, block),
             (&*sums, &*flags),
             (left, right),
@@ -3602,9 +3730,9 @@ fn filled<T: Copy>(cells: &mut [MaybeUninit<T>], v: T) -> &mut [T] {
 /// [`BLOCK`] of such f pairs at a time on a level with a side's rows for
 /// them.
 #[inline(always)]
-fn ones_row_values<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn ones_row_values<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
-    ones: &[ChildPair],
+    (ones, cols): (&[ChildPair], C),
     vr: &mut ValueRows<'_>,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
@@ -3612,14 +3740,13 @@ fn ones_row_values<L: ChildLookup, R: ChildLookup, S: RowSum>(
     let WholeRow {
         row_base,
         f_pairs,
-        ctx,
         node_idx,
         left,
         right,
         gate,
         ..
     } = row;
-    let width = ctx.g_width;
+    let width = cols.len();
     let k = f_pairs.len();
     debug_assert_eq!(ones.len(), width);
     let ValueRows {
@@ -3679,7 +3806,7 @@ fn ones_row_values<L: ChildLookup, R: ChildLookup, S: RowSum>(
     flush_ones_block(
         sum,
         eng,
-        (node_idx, row_base),
+        (node_idx, row_base, cols),
         (f_pairs, ones),
         (sums, flags),
         (left, right),
