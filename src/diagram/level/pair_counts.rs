@@ -1274,8 +1274,9 @@ impl super::TddLevel {
     ///
     /// # Errors
     ///
-    /// `Err(OperationError::OverBudget)` when an allocation is refused; the
-    /// level is then unchanged.
+    /// `Err(OperationError::OverBudget)` when an allocation is refused or a
+    /// coefficient is at or above [`WIDE`] (2^31 copies); the level is then
+    /// unchanged.
     pub(crate) fn expand_pair_counts(&mut self, lim: &Limits) -> Result<(), OperationError> {
         if self.pairs.counts().is_none() {
             return Ok(());
@@ -1289,7 +1290,8 @@ impl super::TddLevel {
     ///
     /// # Errors
     ///
-    /// `Err(OperationError::OverBudget)` when an allocation is refused.
+    /// `Err(OperationError::OverBudget)` when an allocation is refused or a
+    /// coefficient is at or above [`WIDE`] (2^31 copies).
     pub(crate) fn expanded(&self, lim: &Limits) -> Result<Self, OperationError> {
         #[cfg(test)]
         crate::reduce::tests::count_column::note_expanded();
