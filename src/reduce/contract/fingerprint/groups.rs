@@ -267,11 +267,11 @@ fn sort_by_counting(lim: &Limits, piece: &mut [u64], tables: &mut SortCounts) ->
         occupied[cell / 8] |= 1 << (cell % 8);
     }
     let mut at = 0;
-    for (word, bytes) in occupied[..8 * cells.div_ceil(64)].chunks_exact_mut(8).enumerate() {
+    for (word, bytes) in occupied[..8 * cells.div_ceil(64)].as_chunks_mut::<8>().0.iter_mut().enumerate() {
         // Byte `i`, bit `j` of the word is cell `8 * i + j` of it.
-        let mut bits = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let mut bits = u64::from_le_bytes(*bytes);
         if bits != 0 {
-            bytes.fill(0);
+            *bytes = [0; 8];
         }
         while bits != 0 {
             let cell = word * 64 + bits.trailing_zeros() as usize;

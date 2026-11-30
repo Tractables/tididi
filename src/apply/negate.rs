@@ -1129,7 +1129,7 @@ impl<'a> Cover<'a> {
         // Eight cells a word: a marked cell's byte is 1, so the low bit of
         // each byte of the word's complement is set where a cell is missing.
         const MARKED: u64 = 0x0101_0101_0101_0101;
-        let word = |chunk: &[u8]| u64::from_le_bytes(chunk.try_into().expect("a chunk of eight"));
+        let word = |chunk: &[u8; 8]| u64::from_le_bytes(*chunk);
         let mut word_into = |at: usize, word: u64| -> Result<(), OperationError> {
             let mut missing = !word & MARKED;
             while missing != 0 {
@@ -1141,9 +1141,10 @@ impl<'a> Cover<'a> {
         // Four words at a time, which a cover nearly every cell of which is
         // marked passes with one test: four words of marked cells have
         // every byte 1.
-        let mut groups = self.marked[..self.len].chunks_exact(32);
-        for (g, group) in groups.by_ref().enumerate() {
-            let words: [u64; 4] = std::array::from_fn(|k| word(&group[8 * k..8 * k + 8]));
+        let (groups, rest) = self.marked[..self.len].as_chunks::<32>();
+        for (g, group) in groups.iter().enumerate() {
+            let eights = group.as_chunks::<8>().0;
+            let words: [u64; 4] = std::array::from_fn(|k| word(&eights[k]));
             if words[0] & words[1] & words[2] & words[3] == MARKED {
                 continue;
             }
@@ -1151,15 +1152,14 @@ impl<'a> Cover<'a> {
                 word_into(32 * g + 8 * k, w)?;
             }
         }
-        let rest = groups.remainder();
         let start = self.len - rest.len();
-        let (body, tail) = rest.split_at(rest.len() & !7);
-        for (k, chunk) in body.chunks_exact(8).enumerate() {
+        let (body, tail) = rest.as_chunks::<8>();
+        for (k, chunk) in body.iter().enumerate() {
             word_into(start + 8 * k, word(chunk))?;
         }
         for (i, &byte) in tail.iter().enumerate() {
             if byte == 0 {
-                push(start + body.len() + i)?;
+                push(start + 8 * body.len() + i)?;
             }
         }
         Ok(())

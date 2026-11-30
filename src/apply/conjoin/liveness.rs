@@ -166,9 +166,8 @@ pub(super) fn build_live_cols_bitmask(
 fn alive_bits(lim: &crate::limits::Limits, grid: &[u32], bits: &mut Vec<u64>) -> Result<(), OperationError> {
     bits.clear();
     lim.reserve_exact(bits, grid.len() / 64 + 2)?;
-    let words = grid.chunks_exact(64);
-    let tail = words.remainder();
-    bits.extend(words.map(|cells| alive_word(cells.try_into().expect("a chunk of 64 cells"))));
+    let (words, tail) = grid.as_chunks::<64>();
+    bits.extend(words.iter().map(alive_word));
     if !tail.is_empty() {
         bits.push(tail.iter().rev().fold(0, |word, &v| word << 1 | u64::from(v != NO_PRODUCT)));
     }
@@ -183,7 +182,7 @@ fn alive_bits(lim: &crate::limits::Limits, grid: &[u32], bits: &mut Vec<u64>) ->
 #[inline(always)]
 fn alive_word(cells: &[u32; 64]) -> u64 {
     let mut word = 0u64;
-    for (k, half) in cells.chunks_exact(32).enumerate() {
+    for (k, half) in cells.as_chunks::<32>().0.iter().enumerate() {
         let bits = half.iter().enumerate().fold(0u32, |bits, (b, &v)| bits | u32::from(v != NO_PRODUCT) << b);
         word |= u64::from(bits) << (32 * k);
     }

@@ -3730,7 +3730,7 @@ fn emit_mixed(
     let n = owners.len();
     if let [a, b, ..] = *owners
         && matches!(n, 2 | 4 | 6 | 8)
-        && owners.chunks_exact(2).all(|c| c[0] == a && c[1] == b)
+        && owners.as_chunks::<2>().0.iter().all(|&[x, y]| x == a && y == b)
     {
         return emit_alternating(eng, out, a, b, n);
     }

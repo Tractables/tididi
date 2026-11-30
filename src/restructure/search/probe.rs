@@ -440,7 +440,7 @@ impl<'a> Preimages<'a> {
     pub(super) fn keep_rebuilt(self, diagrams: &mut [&mut Tdd]) -> Transient<'a, Vec<Preimage<'a>>> {
         let Preimages { mut headers, levels, .. } = self;
         debug_assert_eq!(levels.len(), 2 * headers.len());
-        for ((i, header), pair) in headers.drain(..).zip(levels.chunks_exact(2)) {
+        for ((i, header), pair) in headers.drain(..).zip(levels.as_chunks::<2>().0) {
             header.keep(diagrams[i], &[pair[0].node, pair[1].node]);
         }
         levels

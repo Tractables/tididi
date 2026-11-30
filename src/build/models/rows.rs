@@ -156,8 +156,7 @@ const BYTE_TABLE_MIN_ROWS: usize = 1 << 10;
 
 /// Append `rows`, `W` words each, re-encoded through `table` onto `packed`.
 fn reencode_rows<const W: usize>(table: &[u64], rows: &[u64], packed: &mut Vec<u64>) {
-    for row in rows.chunks_exact(W) {
-        let row: &[u64; W] = row.try_into().expect("a chunk is a row");
+    for row in rows.as_chunks::<W>().0 {
         packed.extend_from_slice(&Layout::reencode_row::<W>(table, row));
     }
 }

@@ -2026,10 +2026,10 @@ fn mark_staged<const LEFT: bool, const RIGHT: bool, const LB: bool, const RB: bo
 /// OR the byte marks of `bytes`, each 0 or 1, into `block`, bit `i` of word
 /// `w` from byte `64 w + i`.
 fn pack_bytes(bytes: &[u8], block: &mut [u64]) {
-    for (word, chunk) in block.iter_mut().zip(bytes.chunks_exact(64)) {
+    for (word, chunk) in block.iter_mut().zip(bytes.as_chunks::<64>().0) {
         let mut bits = 0u64;
-        for (k, eight) in chunk.chunks_exact(8).enumerate() {
-            let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+        for (k, &eight) in chunk.as_chunks::<8>().0.iter().enumerate() {
+            let x = u64::from_le_bytes(eight);
             // Byte `j` of `x` lands on bit `56 + j` of the product, and no
             // two of its terms meet, so nothing carries into the top byte.
             bits |= (x.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * k);

@@ -1289,8 +1289,8 @@ impl<'a> Walk<'a> {
             if at.top {
                 self.reach(on, off, (None, None), &mut next)?;
             }
-            for b in 0..at.nodes.len() {
-                if !at.nodes[b] {
+            for (b, &reached) in at.nodes.iter().enumerate() {
+                if !reached {
                     continue;
                 }
                 for q in care.levels[v.idx()].pairs_iter_of_idx(b) {
