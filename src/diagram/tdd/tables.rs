@@ -209,7 +209,7 @@ impl<'a> Scalars<'a> {
 fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option<(TableState, Vec<u32>)>, OperationError> {
     let order = subtree_levels(tdd, t);
     let mut wide = None;
-    let (words, nodes) = match tabulate_in::<u64>(tdd, lim, &order, t, a)? {
+    let (words, nodes) = match tabulate_in::<u64>(tdd, lim, &order, t, a, None)? {
         Tabulation::Done(Tabled { vecs: mut v, nodes }) => {
             for x in v.iter_mut().filter(|x| **x >= TABLE_WIDE) {
                 *x = table_word(lim, &mut wide, Count::from_u128(u128::from(*x)))?;
@@ -217,7 +217,7 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
             (v, nodes)
         }
         Tabulation::Refused(_) => return Ok(None),
-        Tabulation::Wide => match tabulate_in::<u128>(tdd, lim, &order, t, a)? {
+        Tabulation::Wide(resume) => match tabulate_in::<u128>(tdd, lim, &order, t, a, resume)? {
             Tabulation::Done(Tabled { vecs: v, nodes }) => {
                 let mut words: Vec<u64> = Vec::new();
                 lim.reserve_exact(&mut words, v.len())?;
@@ -226,7 +226,7 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
                 }
                 (words, nodes)
             }
-            Tabulation::Refused(_) | Tabulation::Wide => return Ok(None),
+            Tabulation::Refused(_) | Tabulation::Wide(_) => return Ok(None),
         },
     };
     let n = (words.len() >> a[t.idx()]) as u32;
@@ -240,13 +240,13 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
 /// `t`: per node of `t`, the index of its vector among the distinct ones,
 /// numbered in order of first appearance.
 pub(crate) fn distinct_rows(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeIdx, a: &[u32]) -> Result<Result<Vec<u32>, Refusal>, OperationError> {
-    let nodes = match tabulate_in::<u64>(tdd, lim, order, t, a)? {
+    let nodes = match tabulate_in::<u64>(tdd, lim, order, t, a, None)? {
         Tabulation::Done(tab) => tab.nodes,
         Tabulation::Refused(why) => return Ok(Err(why)),
-        Tabulation::Wide => match tabulate_in::<u128>(tdd, lim, order, t, a)? {
+        Tabulation::Wide(resume) => match tabulate_in::<u128>(tdd, lim, order, t, a, resume)? {
             Tabulation::Done(tab) => tab.nodes,
             Tabulation::Refused(why) => return Ok(Err(why)),
-            Tabulation::Wide => return Ok(Err(Refusal::Overflow)),
+            Tabulation::Wide(_) => return Ok(Err(Refusal::Overflow)),
         },
     };
     let mut rows: Vec<u32> = Vec::new();
@@ -281,9 +281,43 @@ pub(crate) fn subtree_levels(tdd: &Tdd, t: VtreeIdx) -> Vec<VtreeIdx> {
 
 enum Tabulation<E> {
     Done(Tabled<E>),
-    /// Some value needs more than the entry type.
-    Wide,
+    /// Some value needs more than the entry type: from `u64`, where a
+    /// `u128` pass starts.
+    Wide(Option<Resume<u128>>),
     Refused(Refusal),
+}
+
+/// Where a `u128` pass takes over from a `u64` one: at `order[at]`, the
+/// first level a value of which passed `u64`, with the levels under it
+/// already tabulated and not yet read, widened.
+struct Resume<E> {
+    at: usize,
+    tabled: Vec<Option<Tabled<E>>>,
+}
+
+impl Resume<u128> {
+    fn of<E: Entry>(lim: &Limits, at: usize, tabled: &[Option<Tabled<E>>]) -> Result<Option<Self>, OperationError> {
+        if !E::NARROWER {
+            return Ok(None);
+        }
+        let mut wide: Vec<Option<Tabled<u128>>> = Vec::new();
+        lim.reserve_exact(&mut wide, tabled.len())?;
+        for t in tabled {
+            wide.push(match t {
+                Some(t) => {
+                    let mut vecs: Vec<u128> = Vec::new();
+                    lim.reserve_exact(&mut vecs, t.vecs.len())?;
+                    vecs.extend(t.vecs.iter().map(|&x| x.wide()));
+                    let mut nodes: Vec<Node> = Vec::new();
+                    lim.reserve_exact(&mut nodes, t.nodes.len())?;
+                    nodes.extend_from_slice(&t.nodes);
+                    Some(Tabled { vecs, nodes })
+                }
+                None => None,
+            });
+        }
+        Ok(Some(Resume { at, tabled: wide }))
+    }
 }
 
 /// Why a tabulation was refused.
@@ -366,6 +400,9 @@ trait Entry: Copy + Default + PartialEq {
     /// vectorizes where a 64-bit one does not.
     fn nmul(self, b: Self) -> Self;
     fn bits(self) -> u64;
+    fn wide(self) -> u128;
+    /// Narrower than `u128`, so a pass past it is taken over ([`Resume`]).
+    const NARROWER: bool;
 }
 
 impl Entry for u64 {
@@ -375,6 +412,10 @@ impl Entry for u64 {
     }
     const END: f64 = 18446744073709551616.0;
     const ONE: u64 = 1;
+    const NARROWER: bool = true;
+    fn wide(self) -> u128 {
+        u128::from(self)
+    }
     #[inline(always)]
     fn nmul(self, b: u64) -> u64 {
         u64::from(self as u32) * u64::from(b as u32)
@@ -406,6 +447,10 @@ impl Entry for u128 {
     }
     const END: f64 = 340282366920938463463374607431768211456.0;
     const ONE: u128 = 1;
+    const NARROWER: bool = false;
+    fn wide(self) -> u128 {
+        self
+    }
     #[inline(always)]
     fn nmul(self, b: u128) -> u128 {
         self.wrapping_mul(b)
@@ -836,24 +881,39 @@ impl RowSet {
 /// and bound together. Once a value needs more than `E`, the pass goes on
 /// with the bounds alone and ends `Wide`, unless they refuse: an entry past
 /// `u128` is often certain only near the root, and the bounds find it at a
-/// fraction of a tabulation's cost.
-fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeIdx, a: &[u32]) -> Result<Tabulation<E>, OperationError> {
+/// fraction of a tabulation's cost. A pass that takes over from a narrower
+/// one starts at `start`'s level, with the levels under it tabulated.
+fn tabulate_in<E: Entry>(
+    tdd: &Tdd,
+    lim: &Limits,
+    order: &[VtreeIdx],
+    t: VtreeIdx,
+    a: &[u32],
+    start: Option<Resume<E>>,
+) -> Result<Tabulation<E>, OperationError> {
     let mut products = true;
+    let mut resume = None;
     let vtree = &tdd.vtree;
     let n = vtree.num_nodes();
-    let mut tabled: Vec<Option<Tabled<E>>> = Vec::new();
-    lim.reserve_exact(&mut tabled, n)?;
-    tabled.resize_with(n, || None);
+    let (first, mut tabled) = match start {
+        Some(r) => (r.at, r.tabled),
+        None => {
+            let mut tabled: Vec<Option<Tabled<E>>> = Vec::new();
+            lim.reserve_exact(&mut tabled, n)?;
+            tabled.resize_with(n, || None);
+            (0, tabled)
+        }
+    };
     let pairs: u64 = order.iter().map(|u| tdd.levels[u.idx()].live_pairs() as u64).sum();
     let trusted = pairs < 1 << 31;
     let leaves: [E; 6] = std::array::from_fn(|k| E::of(leaf_vector(LeafLabel::from_idx(k / 2))[k % 2]).expect("0 and 1 fit"));
     let leaf_nodes: [Node; 3] = std::array::from_fn(|i| Node { bound: Bound::exact(&leaf_vector(LeafLabel::from_idx(i))), row: i as u32 });
     let mut scratch = Scratch::default();
-    for &u in order {
+    for (i, &u) in order.iter().enumerate().skip(first) {
         let (l, r) = vtree.children(u);
         for c in [l, r] {
             if kind(tdd, c) == Kind::Root && tabled[c.idx()].is_none() {
-                let Some(tab) = read_table::<E>(tdd, lim, c, a[c.idx()])? else { return Ok(Tabulation::Wide) };
+                let Some(tab) = read_table::<E>(tdd, lim, c, a[c.idx()])? else { return Ok(Tabulation::Wide(Resume::of(lim, i, &tabled)?)) };
                 tabled[c.idx()] = Some(tab);
             }
         }
@@ -877,6 +937,9 @@ fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeId
         if let Some(why) = refused {
             return Ok(Tabulation::Refused(why));
         }
+        if !products && resume.is_none() {
+            resume = Resume::of(lim, i, &tabled)?;
+        }
         // The children's vectors are read by this level alone.
         for c in [l, r] {
             tabled[c.idx()] = None;
@@ -884,7 +947,7 @@ fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeId
         tabled[u.idx()] = Some(out);
     }
     if !products {
-        return Ok(Tabulation::Wide);
+        return Ok(Tabulation::Wide(resume));
     }
     Ok(Tabulation::Done(tabled[t.idx()].take().expect("the root is tabulated")))
 }
