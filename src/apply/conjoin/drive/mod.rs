@@ -37,7 +37,7 @@ mod level;
 mod owed;
 mod region;
 mod spine;
-mod wanted;
+pub(super) mod wanted;
 use crate::apply::conjoin::held::Held;
 use level::{
     LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
