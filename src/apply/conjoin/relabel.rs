@@ -24,6 +24,7 @@ use crate::apply::conjoin::held::Held;
 use crate::diagram::{ChildSide, EncodedChildRef, ImplicitLevel};
 use super::identity::publish_identity_level;
 use super::drive::compose::PassedChild;
+use super::drive::wanted::Wanted;
 use super::products::{FNodeIdx, GNodeIdx, Grid, ProductEntry, ProductNodeIdx};
 use super::*;
 
@@ -312,7 +313,8 @@ pub(super) fn take_pass_level(
     g: &mut Held<'_>,
     shape: LevelShape,
     vtree: &crate::vtree::Vtree,
-) -> Result<(), OperationError> {
+    kept: Option<&Wanted>,
+) -> Result<Option<usize>, OperationError> {
     let lim = eng.limits();
     let (t, left, right) = (shape.t, shape.left, shape.right);
     let ti = t.idx();
@@ -326,7 +328,10 @@ pub(super) fn take_pass_level(
     if pass_f && g.passes(ti) {
         let pins = Operands { f: pinned, g: g.pinned(ti, co.idx()) };
         let rows = Operands { f: literals, g: g.literals(ti) };
-        return cross_level(eng, run, ti, (wf, wg), passed_left, pins, rows);
+        return cross_level(eng, run, ti, (wf, wg), passed_left, pins, rows, kept).map(Some);
+    }
+    if let Some(wanted) = kept {
+        return kept_pass_level(eng, run, (f, g), shape, vtree, wanted).map(Some);
     }
     let (wp, wo) = if pass_f { (wf, wg) } else { (wg, wf) };
     let identity_p = if pass_f { &run.f_identity } else { &run.g_identity };
@@ -335,7 +340,8 @@ pub(super) fn take_pass_level(
         return match pass_f {
             true => super::identity::apply_identity_fast_path::<false>(eng, shape, g, run),
             false => super::identity::apply_identity_fast_path::<true>(eng, shape, f, run),
-        };
+        }
+        .map(|()| None);
     }
     let carrier_f = !pass_f;
     let fixed = |i: usize| pinned.unwrap_or(i as u32);
@@ -362,7 +368,7 @@ pub(super) fn take_pass_level(
         note_carried_as_operand(run, ti, carrier_f);
         publish_identity_level(run.products, ti, wo);
         run.products.note_complete(ti);
-        return Ok(());
+        return Ok(None);
     }
     let (lists, slab) = (matches!(grid, Some(Grid::Lists)), matches!(grid, Some(Grid::Slab(_))));
     let composed = match grid {
@@ -393,14 +399,14 @@ pub(super) fn take_pass_level(
         && compose_pass(eng, run, shape, (carrier_f, carrier_pairs), composed)?
     {
         note_pass_composed(slab);
-        return Ok(());
+        return Ok(None);
     }
     if lists
         && pinned.is_none()
         && !pass_numbered_forced_off()
         && carry_numbered(eng, run, f, g, shape, carrier_f, passed_left)?
     {
-        return Ok(());
+        return Ok(None);
     }
     let grid = match cp_leaf {
         true => None,
@@ -492,17 +498,147 @@ pub(super) fn take_pass_level(
     gate.flush()?;
     level.shrink_arrays();
     let nodes = level.nodes().len();
+    let pairs = level.pairs.len() + inline;
     if run.plain {
-        let pairs = level.pairs.len() + inline;
         level.leave_live_pairs(pairs);
     }
     match sparse {
         true => {
             note_pass_listed(carrier_f, list.len(), wf * wg);
-            run.products.publish_listed(ti, (wf, wg), list, nodes)
+            run.products.publish_listed(ti, (wf, wg), list, nodes)?;
         }
-        false => run.products.publish_cells(eng, ti, wg, &map, nodes),
+        false => run.products.publish_cells(eng, ti, wg, &map, nodes)?,
     }
+    Ok(Some(pairs))
+}
+
+/// Each set bit of `bits`, rows of `words` words, as its row and column, in
+/// order.
+#[inline(always)]
+fn for_each_cell<E>(bits: &[u64], words: usize, mut visit: impl FnMut(usize, usize) -> Result<(), E>) -> Result<(), E> {
+    for (a, row) in bits.chunks_exact(words.max(1)).enumerate() {
+        for (w, &word) in row.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                visit(a, w * 64 + m.trailing_zeros() as usize)?;
+                m &= m - 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`take_pass_level`] on the cells of `wanted` alone, a node each where
+/// its product is live, published as a product list; the level's pairs are
+/// returned. The passed child holds every cell these read, or its absent
+/// cells are dead. A listed child is read by the carrier's node there and a
+/// search among its passing nodes, not as a grid.
+///
+/// # Errors
+///
+/// As [`take_pass_level`].
+fn kept_pass_level(
+    eng: &Engine,
+    run: &mut ApplyRun,
+    (f, g): (&Held<'_>, &Held<'_>),
+    shape: LevelShape,
+    vtree: &crate::vtree::Vtree,
+    wanted: &Wanted,
+) -> Result<usize, OperationError> {
+    let lim = eng.limits();
+    let (t, left) = (shape.t, shape.left);
+    let ti = t.idx();
+    let (wf, wg) = (shape.f.here, shape.g.here);
+    let pass_f = f.passes(ti);
+    let passing = if pass_f { f } else { g };
+    let passed_left = !passing.is_free(left.idx());
+    let cp = if passed_left { left } else { shape.right };
+    let pinned = passing.pinned(ti, cp.idx());
+    let (wp, wo) = if pass_f { (wf, wg) } else { (wg, wf) };
+    let carrier_f = !pass_f;
+    let fixed = |i: usize| pinned.unwrap_or(i as u32);
+    let c = cp.idx();
+    let widths = (run.f_widths[c], run.g_widths[c]);
+    let grid = match vtree.node(cp).is_leaf() {
+        true => None,
+        false => Some(run.products.grid(c, widths, Operands { f: run.f_identity[c], g: run.g_identity[c] })),
+    };
+    let (si, sk) = if carrier_f { (1, widths.1) } else { (widths.1, 1) };
+    let stride = if carrier_f { widths.0 } else { widths.1 };
+    let pools = &eng.scratch.apply;
+    let mut columns = pools.relabel_left.checkout(eng);
+    let mut inverse = pools.relabel_right.checkout(eng);
+    let mut sorted = None;
+    if let Some(Grid::Lists) = grid {
+        sorted = run.products.invert_columns(eng, c, carrier_f, (pinned, wp), stride, (&mut columns, &mut inverse))?;
+        if sorted.is_none() {
+            run.products.scatter_columns(eng, c, carrier_f, (pinned, wp), stride, &mut columns)?;
+        }
+    }
+    let carrier = if carrier_f { f.level(ti) } else { g.level(ti) };
+    let words = wg.div_ceil(64);
+    let carrier_node = |a: usize, b: usize| if pass_f { b } else { a };
+    let mut scratch = Vec::new();
+    let mut pairs = 0usize;
+    for_each_cell::<OperationError>(wanted.bits(), words, |a, b| {
+        pairs += carrier.pairs_read(carrier_node(a, b), &mut scratch).len();
+        Ok(())
+    })?;
+    let mut list = Vec::new();
+    lim.reserve(&mut list, wanted.cells() as usize)?;
+    let level = &mut run.levels[ti];
+    let pre_pairs_cap = level.pairs.capacity();
+    level.reserve_on(lim, wanted.cells() as usize, pairs + 1)?;
+    lim.charge_output_pairs(level.pairs.capacity().saturating_sub(pre_pairs_cap));
+    let mut rows = PassRows {
+        carrier,
+        width: wo,
+        passing: wp,
+        f_major: pass_f,
+        literals: passing.literals(ti),
+        gate: lim.gate_with(APPLY_POLL_STRIDE),
+        width_cap: lim.level_width_cap(),
+        inline: 0,
+        dropped: false,
+    };
+    let base = move |i: usize| fixed(i) as usize * si;
+    let cols: &[u32] = &columns;
+    let (found, _) = inverse.as_chunks::<2>();
+    let key = |i: usize| if pinned.is_some() { 0 } else { i as u32 };
+    let search = move |y: u32, x: u32| {
+        let row = &found[cols[y as usize] as usize..cols[y as usize + 1] as usize];
+        let at = match sorted {
+            Some(true) => row.binary_search_by_key(&x, |e| e[0]).ok(),
+            _ => row.iter().position(|e| e[0] == x),
+        };
+        at.map_or(NO_PRODUCT, |k| row[k][1])
+    };
+    let cells = (wanted.bits(), words, pass_f);
+    // Safety, for the reads below: a structural reference indexes its child
+    // level, whose width the grid and the columns were built over.
+    match (passed_left, grid) {
+        (true, None) => rows.emit_kept::<true, _>(level, &mut list, cells, |i| { let x = fixed(i) as usize; move |k| CONJOIN_GRID[k as usize][x] })?,
+        (false, None) => rows.emit_kept::<false, _>(level, &mut list, cells, |i| { let x = fixed(i) as usize; move |k| CONJOIN_GRID[k as usize][x] })?,
+        (true, Some(Grid::Cells)) => rows.emit_kept::<true, _>(level, &mut list, cells, |i| { let b = base(i); move |k| (b + k as usize * sk) as u32 })?,
+        (false, Some(Grid::Cells)) => rows.emit_kept::<false, _>(level, &mut list, cells, |i| { let b = base(i); move |k| (b + k as usize * sk) as u32 })?,
+        (true, Some(Grid::Slab(slab))) => rows.emit_kept::<true, _>(level, &mut list, cells, |i| { let b = base(i); move |k| unsafe { *slab.get_unchecked(b + k as usize * sk) } })?,
+        (false, Some(Grid::Slab(slab))) => rows.emit_kept::<false, _>(level, &mut list, cells, |i| { let b = base(i); move |k| unsafe { *slab.get_unchecked(b + k as usize * sk) } })?,
+        (true, Some(Grid::Lists)) if sorted.is_some() => rows.emit_kept::<true, _>(level, &mut list, cells, |i| { let x = key(i); move |y| search(y, x) })?,
+        (false, Some(Grid::Lists)) if sorted.is_some() => rows.emit_kept::<false, _>(level, &mut list, cells, |i| { let x = key(i); move |y| search(y, x) })?,
+        (true, Some(Grid::Lists)) => rows.emit_kept::<true, _>(level, &mut list, cells, |i| { let row = &cols[i * stride..]; move |k| unsafe { *row.get_unchecked(k as usize) } })?,
+        (false, Some(Grid::Lists)) => rows.emit_kept::<false, _>(level, &mut list, cells, |i| { let row = &cols[i * stride..]; move |k| unsafe { *row.get_unchecked(k as usize) } })?,
+    }
+    let (mut gate, inline) = (rows.gate, rows.inline);
+    gate.flush()?;
+    level.shrink_arrays();
+    let nodes = level.nodes().len();
+    let pairs = level.pairs.len() + inline;
+    if run.plain {
+        level.leave_live_pairs(pairs);
+    }
+    run.lists.kept.push(ti);
+    run.products.publish_listed(ti, (wf, wg), list, nodes)?;
+    Ok(pairs)
 }
 
 /// Record that the carrier's level `t` is the output's, pair for pair, with
@@ -1049,6 +1185,33 @@ impl PassRows<'_> {
         Ok(())
     }
 
+    /// The cells `bits` names, rows of `words` words, `f`'s node major, into
+    /// `level` in cell order and each live one's entry into `list`, which
+    /// has room; `passed` as for [`PassRows::emit`], `DEAD`.
+    #[inline(always)]
+    fn emit_kept<const LEFT: bool, P: Fn(u32) -> u32>(
+        &mut self,
+        level: &mut TddLevel,
+        list: &mut Vec<ProductEntry>,
+        (bits, words, f_major): (&[u64], usize, bool),
+        passed: impl Fn(usize) -> P,
+    ) -> Result<(), OperationError> {
+        let carrier = self.carrier;
+        let mut scratch = Vec::new();
+        let mut one = Vec::with_capacity(1);
+        for_each_cell(bits, words, |a, b| {
+            let (i, k) = if f_major { (a, b) } else { (b, a) };
+            let pairs = carrier.pairs_read(k, &mut scratch);
+            self.gate.poll(pairs.len() as u64)?;
+            one.clear();
+            self.cell::<LEFT, true>(level, &mut one, pairs, i, passed(i))?;
+            if one[0] != NO_PRODUCT {
+                list.push(ProductEntry { f_idx: FNodeIdx(a as u32), g_idx: GNodeIdx(b as u32), prod_idx: ProductNodeIdx(one[0]) });
+            }
+            Ok(())
+        })
+    }
+
     /// The passing nodes each carrier pair meets: those `literals` keeps.
     fn meets(&self) -> usize {
         match self.literals {
@@ -1419,6 +1582,7 @@ fn carried<const LEFT: bool>(other: EncodedChildRef, product: u32) -> ChildPair 
 /// where `f_left`: every cell is a node, the one pair of the two nodes,
 /// an operand's output where `pins` names it, but those of a leaf's label
 /// that `rows` leaves out ([`Held::literals`]).
+#[expect(clippy::too_many_arguments)]
 fn cross_level(
     eng: &Engine,
     run: &mut ApplyRun,
@@ -1427,11 +1591,41 @@ fn cross_level(
     f_left: bool,
     pins: Operands<Option<u32>>,
     rows: Operands<Option<u8>>,
-) -> Result<(), OperationError> {
+    kept: Option<&Wanted>,
+) -> Result<usize, OperationError> {
     let lim = eng.limits();
     let cells = wf * wg;
     let read = |rows: Option<u8>, i: u32| rows.is_none_or(|rows| rows >> i & 1 == 1);
     let level = &mut run.levels[ti];
+    let node = |i: u32, j: u32| {
+        let (a, b) = (pins.f.unwrap_or(i), pins.g.unwrap_or(j));
+        let (l, r) = if f_left { (a, b) } else { (b, a) };
+        EncodedNode::inline(ChildPair::new(NodeIdx(l), NodeIdx(r)))
+    };
+    if let Some(wanted) = kept {
+        let n = wanted.cells() as usize;
+        level.reserve_on(lim, n, 0)?;
+        lim.gate().poll_each(n as u64)?;
+        let mut list = Vec::new();
+        lim.reserve(&mut list, n)?;
+        let nodes = level.nodes.stored_mut();
+        for_each_cell::<OperationError>(wanted.bits(), wg.div_ceil(64), |i, j| {
+            let (i, j) = (i as u32, j as u32);
+            if read(rows.f, i) && read(rows.g, j) {
+                list.push(ProductEntry { f_idx: FNodeIdx(i), g_idx: GNodeIdx(j), prod_idx: ProductNodeIdx(nodes.len() as u32) });
+                nodes.push(node(i, j));
+            }
+            Ok(())
+        })?;
+        level.shrink_arrays();
+        let nodes = level.nodes().len();
+        if run.plain {
+            level.leave_live_pairs(nodes);
+        }
+        run.lists.kept.push(ti);
+        run.products.publish_listed(ti, (wf, wg), list, nodes)?;
+        return Ok(nodes);
+    }
     level.reserve_on(lim, cells, 0)?;
     lim.gate().poll_each(cells as u64)?;
     if rows.f.is_none() && rows.g.is_none() {
@@ -1475,7 +1669,8 @@ fn cross_level(
         }
         run.products.record_live(ti, cells);
         run.products.note_complete(ti);
-        return Ok(());
+        return Ok(nodes);
     }
-    run.products.publish_cells(eng, ti, wg, &map, nodes)
+    run.products.publish_cells(eng, ti, wg, &map, nodes)?;
+    Ok(nodes)
 }

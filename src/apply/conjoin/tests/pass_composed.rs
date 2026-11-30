@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::{block_composed_census, block_composed_off, pass_composed_census, pass_composed_off, pass_levels_off};
+use super::{block_composed_census, block_composed_off, kept_off, pass_composed_census, pass_composed_off, pass_levels_off};
 use crate::vtree::rng::Lcg;
 use crate::vtree::{Home, VarId, Vtree};
 use crate::{Engine, Tdd};
@@ -106,6 +106,11 @@ fn homes(n: u32, seeds: u64) -> impl Iterator<Item = (u64, Home, Vec<u32>)> {
 /// costs the same work units.
 #[test]
 fn a_pass_level_over_a_complete_child_is_written_as_its_description() {
+    // A chain built on its wanted cells skips the routes this counts.
+    kept_off(pass_level_written_as_description);
+}
+
+fn pass_level_written_as_description() {
     let eng = Engine::new();
     let mut fired = 0;
     for (seed, home, order) in homes(28, 40) {

@@ -74,6 +74,11 @@ impl Wanted {
         &self.bits
     }
 
+    /// The wanted cells of a proper set.
+    pub(crate) fn cells(&self) -> u64 {
+        self.cells
+    }
+
     fn every(all: u64) -> Self {
         Wanted { bits: Vec::new(), products: all, all, every: true, cells: 0, rows: 0, pairs: 0, pays: false }
     }
@@ -130,8 +135,10 @@ impl Sets {
     /// position `i` is folded, on the sides its fold reads, by a walk of its
     /// own rather than [`mark`]'s.
     #[cfg(debug_assertions)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn assert_reads(
         &self,
+        lim: &crate::limits::Limits,
         run: &ApplyRun,
         f: &Held<'_>,
         g: &Held<'_>,
@@ -149,8 +156,7 @@ impl Sets {
             return;
         }
         let left = sweep.vtree.children(t).0 == c;
-        let side = side_of(run, f, g, sweep, t, c);
-        let slab = run.products.arena.slab();
+        let side = side_of(lim, run, f, g, sweep, t, c).expect("a side within the limits");
         let (fw, gw) = (run.f_widths[t.idx()], run.g_widths[t.idx()]);
         let (fw_c, gw_c) = (run.f_widths[c.idx()], run.g_widths[c.idx()]);
         let (words, words_c) = (gw.div_ceil(64), gw_c.div_ceil(64));
@@ -163,9 +169,7 @@ impl Sets {
             for b in (0..gw).filter(|&b| wanted.every || wanted.row(a, words)[b / 64] >> (b % 64) & 1 == 1) {
                 for (pc, ps) in f.level(t.idx()).pairs_read(a, &mut fs).iter().map(split) {
                     for (qc, qs) in g.level(t.idx()).pairs_read(b, &mut gs).iter().map(split) {
-                        let live = side.as_ref().is_none_or(|s| {
-                            ps >= s.fw || qs >= s.gw || slab.get(s.base + ps * s.gw + qs).is_none_or(|&n| n != NO_PRODUCT)
-                        });
+                        let live = side.as_ref().is_none_or(|s| s.is_live(ps, qs));
                         assert!(
                             !live || pc >= fw_c || qc >= gw_c || child.row(pc, words_c)[qc / 64] >> (qc % 64) & 1 == 1,
                             "spine level {} cell ({a}, {b}) reads cell ({pc}, {qc}) of level {} outside its wanted set",
@@ -318,7 +322,8 @@ pub(super) fn find(
             break;
         }
         let c = steps[i - 1].t;
-        let child = mark(eng, run, f, g, sweep, (step.t, c), &wanted)?;
+        let side = side_of(lim, run, f, g, sweep, step.t, c)?;
+        let child = mark(eng, run, f, g, sweep, (step.t, c), &wanted, side.as_ref())?;
         unrecovered += pass;
         sets.by[i] = Some(step.settle(wanted));
         let below = &steps[i - 1];
@@ -333,35 +338,192 @@ pub(super) fn find(
     Ok(sets)
 }
 
+/// Instructions a cell of a chain level costs built whole: the pass route,
+/// the finish and the meter's census, read on bn_115's pass levels.
+const C_KEPT_CELL: f64 = 30.0;
+
+/// The wanted cells of `chain`'s levels, top-down, `None` where a level is
+/// built whole: the top's are the cells its parent reads beside a live cell
+/// of the chain's sibling, and each level's below are those its wanted
+/// cells read. Found where the cells they spare pay for the marks, and
+/// whatever the price where the chain built whole could carry the pairs in
+/// flight past the armed pair floor.
+///
+/// # Errors
+///
+/// [`OperationError::OverBudget`] when a set cannot be held, and the stop
+/// the pass's work clock polls.
+pub(super) fn find_chain(
+    eng: &Engine,
+    run: &ApplyRun,
+    f: &Held<'_>,
+    g: &Held<'_>,
+    sweep: &Sweep<'_>,
+    chain: &super::spine::Chain,
+) -> Result<Vec<Option<Wanted>>, OperationError> {
+    let lim = eng.limits();
+    let built = run.cone.built;
+    let mut sets = Vec::new();
+    lim.reserve(&mut sets, chain.levels.len())?;
+    sets.extend(chain.levels.iter().map(|_| None));
+    let (t, top) = (built[chain.parent], built[chain.levels[0]]);
+    let s = chain.sibling.and_then(|_| side_level(run, f, g, sweep, t, top));
+    let whole: u64 = chain.levels.iter().map(|&k| {
+        let at = built[k].idx();
+        let (fw, gw) = (run.f_widths[at] as u64, run.g_widths[at] as u64);
+        match (f.passes(at), g.passes(at)) {
+            (true, false) => fw.saturating_mul(g.level(at).pairs_bound() as u64),
+            (false, true) => gw.saturating_mul(f.level(at).pairs_bound() as u64),
+            _ => fw.saturating_mul(gw),
+        }
+    }).fold(0, u64::saturating_add);
+    if !crate::apply::conjoin::wanted_forced() && !lim.pairs_reach_floor(whole) {
+        let live = s.map_or(1.0, |s| live_share(run, s));
+        let lines = (run.f_widths[t.idx()] + run.g_widths[t.idx()] + run.f_widths[top.idx()] + run.g_widths[top.idx()]) as f64;
+        let cells = run.f_widths[top.idx()] as f64 * run.g_widths[top.idx()] as f64;
+        let cost = C_LINE * lines + C_CELL * live * cells;
+        if C_KEPT_CELL * chain.cells as f64 * (1.0 - live) <= 2.0 * cost {
+            return Ok(sets);
+        }
+    }
+    let side = s.map(|s| Side::read(lim, run, s)).transpose()?;
+    let mut wanted = mark(eng, run, f, g, sweep, (t, top), &Wanted::every(0), side.as_ref())?;
+    drop(side);
+    if wanted.every {
+        return Ok(sets);
+    }
+    for i in 0..chain.levels.len() {
+        let u = built[chain.levels[i]];
+        let next = match chain.levels.get(i + 1) {
+            Some(&k) => Some(mark(eng, run, f, g, sweep, (u, built[k]), &wanted, None)?),
+            None => None,
+        };
+        if !wanted.every {
+            sets[i] = Some(wanted);
+        }
+        match next {
+            Some(n) => wanted = n,
+            None => break,
+        }
+    }
+    Ok(sets)
+}
+
 /// The live share of the side of spine level `t` beside its spine child
 /// `c`: its slots over its cells, 1 where it kills nothing.
 fn side_live(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: VtreeIdx, c: VtreeIdx) -> f64 {
-    match side_of(run, f, g, sweep, t, c) {
-        Some(side) => {
-            let cells = (side.fw * side.gw) as f64;
-            (run.levels[side.s.idx()].slot_count() as f64 / cells.max(1.0)).min(1.0)
-        }
+    match side_level(run, f, g, sweep, t, c) {
+        Some(s) => live_share(run, s),
         None => 1.0,
     }
 }
 
-/// Spine level `t`'s side beside spine child `c`, where it can kill a
-/// product: built with a grid that is not complete, not carried through.
-struct Side {
-    s: VtreeIdx,
-    base: usize,
-    fw: usize,
-    gw: usize,
+fn live_share(run: &ApplyRun, s: VtreeIdx) -> f64 {
+    let cells = run.f_widths[s.idx()] as f64 * run.g_widths[s.idx()] as f64;
+    (run.levels[s.idx()].slot_count() as f64 / cells.max(1.0)).min(1.0)
 }
 
-fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: VtreeIdx, c: VtreeIdx) -> Option<Side> {
+/// Level `t`'s side beside child `c`, where it can kill a product: built
+/// with a grid or a product list that is not complete, not carried through.
+/// A cell a list leaves out is dead: a list built on wanted cells leaves out
+/// only cells no product of `t` reads.
+pub(super) struct Side<'r> {
+    fw: usize,
+    gw: usize,
+    cells: SideCells<'r>,
+}
+
+enum SideCells<'r> {
+    Grid(&'r [u32]),
+    /// The live columns of each row, rising, at `starts[row]..starts[row + 1]`.
+    Listed { starts: Vec<u32>, columns: Vec<u32> },
+}
+
+impl Side<'_> {
+    fn read<'r>(lim: &crate::limits::Limits, run: &'r ApplyRun, s: VtreeIdx) -> Result<Side<'r>, OperationError> {
+        let (fw, gw) = (run.f_widths[s.idx()], run.g_widths[s.idx()]);
+        if let Some(base) = run.products.arena.materialized(s.idx()) {
+            let grid = &run.products.arena.slab()[base.idx()..base.idx() + fw * gw];
+            return Ok(Side { fw, gw, cells: SideCells::Grid(grid) });
+        }
+        let list = run.products.list(s.idx());
+        let (mut starts, mut columns) = (Vec::new(), Vec::new());
+        lim.try_resize(&mut starts, fw + 1, 0u32)?;
+        lim.try_resize(&mut columns, list.len(), 0u32)?;
+        for e in list {
+            starts[e.f_idx.idx() + 1] += 1;
+        }
+        for a in 0..fw {
+            starts[a + 1] += starts[a];
+        }
+        let mut at = starts.clone();
+        for e in list {
+            columns[at[e.f_idx.idx()] as usize] = e.g_idx.0;
+            at[e.f_idx.idx()] += 1;
+        }
+        for a in 0..fw {
+            let row = &mut columns[starts[a] as usize..starts[a + 1] as usize];
+            if !row.is_sorted() {
+                row.sort_unstable();
+            }
+        }
+        Ok(Side { fw, gw, cells: SideCells::Listed { starts, columns } })
+    }
+
+    /// Whether side cell `(ps, qs)` is live: every cell past the grid is.
+    #[cfg(debug_assertions)]
+    fn is_live(&self, ps: usize, qs: usize) -> bool {
+        if ps >= self.fw || qs >= self.gw {
+            return true;
+        }
+        match &self.cells {
+            SideCells::Grid(grid) => grid[ps * self.gw + qs] != NO_PRODUCT,
+            SideCells::Listed { starts, columns } => {
+                columns[starts[ps] as usize..starts[ps + 1] as usize].binary_search(&(qs as u32)).is_ok()
+            }
+        }
+    }
+
+    /// Row `ps`'s live cells, a bit each, into `live`, zero on entry; false
+    /// where every cell of the row is live.
+    fn row_live(&self, ps: usize, live: &mut [u64]) -> bool {
+        match &self.cells {
+            SideCells::Grid(grid) => {
+                let row = &grid[ps * self.gw..(ps + 1) * self.gw];
+                if !row.contains(&NO_PRODUCT) {
+                    return false;
+                }
+                for (q, &n) in row.iter().enumerate() {
+                    if n != NO_PRODUCT {
+                        live[q / 64] |= 1 << (q % 64);
+                    }
+                }
+                true
+            }
+            SideCells::Listed { starts, columns } => {
+                let row = &columns[starts[ps] as usize..starts[ps + 1] as usize];
+                if row.len() == self.gw {
+                    return false;
+                }
+                for &q in row {
+                    live[q as usize / 64] |= 1 << (q % 64);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// The side of level `t` beside child `c` that can kill a product, if any.
+fn side_level(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: VtreeIdx, c: VtreeIdx) -> Option<VtreeIdx> {
     let vtree = sweep.vtree;
     let (l, r) = vtree.children(t);
     let s = if c == l { r } else { l };
-    if run.products.is_complete(s.idx()) {
+    if run.products.is_complete(s.idx())
+        || run.products.arena.materialized(s.idx()).is_none() && !run.products.has_list(s.idx())
+    {
         return None;
     }
-    let base = run.products.arena.materialized(s.idx())?.idx();
     let shape = run.shape(t, l, r);
     let here = Operands { f: f.here(shape), g: g.here(shape) };
     let marginal = run.level_marginal(here, shape, sweep.targets);
@@ -370,10 +532,72 @@ fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: Vtr
         true => plan.sides.right.is_passthrough(),
         false => plan.sides.left.is_passthrough(),
     };
-    if carried {
-        return None;
+    (!carried).then_some(s)
+}
+
+/// [`side_level`], read.
+///
+/// # Errors
+///
+/// [`OperationError::OverBudget`] when a listed side's index cannot be held.
+fn side_of<'r>(
+    lim: &crate::limits::Limits,
+    run: &'r ApplyRun,
+    f: &Held<'_>,
+    g: &Held<'_>,
+    sweep: &Sweep<'_>,
+    t: VtreeIdx,
+    c: VtreeIdx,
+) -> Result<Option<Side<'r>>, OperationError> {
+    side_level(run, f, g, sweep, t, c).map(|s| Side::read(lim, run, s)).transpose()
+}
+
+/// How a level's nodes of one operand are read for their pairs: stored, or,
+/// where the operand passes, node `i` as its one pair, `fixed(i)` on the
+/// passed side and nothing a side reads on the other.
+#[derive(Clone, Copy)]
+enum Reads<'a> {
+    Stored(&'a TddLevel),
+    Passing { pinned: Option<u32>, left: bool },
+}
+
+impl<'a> Reads<'a> {
+    fn of(op: &'a Held<'_>, vtree: &crate::vtree::Vtree, t: VtreeIdx) -> Self {
+        let at = t.idx();
+        if !op.passes(at) {
+            return Reads::Stored(op.level(at));
+        }
+        let (l, r) = vtree.children(t);
+        let left = !op.is_free(l.idx());
+        let passed = if left { l } else { r };
+        Reads::Passing { pinned: op.pinned(at, passed.idx()), left }
     }
-    Some(Side { s, base, fw: run.f_widths[s.idx()], gw: run.g_widths[s.idx()] })
+
+    #[inline(always)]
+    fn pairs<'b>(self, i: usize, buf: &'b mut Vec<crate::diagram::ChildPair>) -> &'b [crate::diagram::ChildPair]
+    where
+        'a: 'b,
+    {
+        match self {
+            Reads::Stored(level) => level.pairs_read(i, buf),
+            Reads::Passing { pinned, left } => {
+                let x = NodeIdx(pinned.unwrap_or(i as u32));
+                buf.clear();
+                buf.push(match left {
+                    true => crate::diagram::ChildPair::new(x, NodeIdx(0)),
+                    false => crate::diagram::ChildPair::new(NodeIdx(0), x),
+                });
+                buf
+            }
+        }
+    }
+
+    fn live_pairs(self, width: usize) -> u64 {
+        match self {
+            Reads::Stored(level) => level.live_pairs() as u64,
+            Reads::Passing { .. } => width as u64,
+        }
+    }
 }
 
 /// Spine child `c`'s wanted cells under spine level `t`'s `wanted`.
@@ -383,6 +607,7 @@ fn side_of(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, sweep: &Sweep<'_>, t: Vtr
 /// which cells of side row `ps` are live. They are built once per row class
 /// and side class ([`RowClasses`], [`SideClasses`]) and ORed into child row
 /// `pc`.
+#[expect(clippy::too_many_arguments)]
 fn mark(
     eng: &Engine,
     run: &ApplyRun,
@@ -391,14 +616,14 @@ fn mark(
     sweep: &Sweep<'_>,
     (t, c): (VtreeIdx, VtreeIdx),
     wanted: &Wanted,
+    side: Option<&Side<'_>>,
 ) -> Result<Wanted, OperationError> {
     let lim = eng.limits();
-    let left = sweep.vtree.children(t).0 == c;
-    let (f_t, g_t) = (f.level(t.idx()), g.level(t.idx()));
+    let vtree = sweep.vtree;
+    let left = vtree.children(t).0 == c;
+    let (f_t, g_t) = (Reads::of(f, vtree, t), Reads::of(g, vtree, t));
     let (fw, gw) = (run.f_widths[t.idx()], run.g_widths[t.idx()]);
     let (fw_c, gw_c) = (run.f_widths[c.idx()], run.g_widths[c.idx()]);
-    let side = side_of(run, f, g, sweep, t, c);
-    let slab = run.products.arena.slab();
     let (words, words_c) = (gw.div_ceil(64), gw_c.div_ceil(64));
     let mut bits = Vec::new();
     lim.try_resize(&mut bits, fw_c * words_c, 0u64)?;
@@ -411,7 +636,7 @@ fn mark(
     lim.reserve(&mut starts, gw + 1)?;
     starts.push(0);
     for b in 0..gw {
-        let pairs = g_t.pairs_read(b, &mut scratch);
+        let pairs = g_t.pairs(b, &mut scratch);
         lim.reserve(&mut columns, pairs.len())?;
         for q in pairs {
             let (qc, qs) = match left {
@@ -425,7 +650,7 @@ fn mark(
         starts.push(columns.len());
     }
     let rows = RowClasses::of(lim, wanted, fw, words)?;
-    let mut sides = SideClasses::new(lim, side.as_ref(), slab)?;
+    let mut sides = SideClasses::new(lim, side)?;
     let mut table = Table::new(lim, words_c)?;
     let mut poll = lim.gate_with(super::super::budget::dense_cell_poll_stride());
     let mut gathered: Vec<(u32, u32)> = Vec::new();
@@ -450,7 +675,7 @@ fn mark(
         table.next_class();
         for &a in rows.rows(k) {
             let mut work = 0u64;
-            for p in f_t.pairs_read(a as usize, &mut scratch) {
+            for p in f_t.pairs(a as usize, &mut scratch) {
                 let (pc, ps) = match left {
                     true => (p.left.raw() as usize, p.right.raw() as usize),
                     false => (p.right.raw() as usize, p.left.raw() as usize),
@@ -471,17 +696,17 @@ fn mark(
     poll.flush()?;
     #[cfg(debug_assertions)]
     assert!(
-        bits == walk_marked(wanted, (f_t, fw, words), (fw_c, words_c), left, side.as_ref().map(|s| (slab, s)), (&columns, &starts)),
+        bits == walk_marked(wanted, (f_t, fw, words), (fw_c, words_c), left, side, (&columns, &starts)),
         "spine level {} marks other cells of level {} than the walk of every product",
         t.idx(),
         c.idx(),
     );
     // The products of the cells marked, and of every cell.
-    let (f_c, g_c) = (f.level(c.idx()), g.level(c.idx()));
+    let (f_c, g_c) = (Reads::of(f, vtree, c), Reads::of(g, vtree, c));
     let mut g_len = Vec::new();
     lim.reserve(&mut g_len, gw_c)?;
     for b in 0..gw_c {
-        g_len.push(g_c.pairs_read(b, &mut scratch).len() as u64);
+        g_len.push(g_c.pairs(b, &mut scratch).len() as u64);
     }
     let cells: u64 = bits.iter().map(|w| u64::from(w.count_ones())).sum();
     let (mut products, mut rows, mut pairs) = (0u64, 0u64, 0u64);
@@ -490,7 +715,7 @@ fn mark(
         if row.iter().all(|&w| w == 0) {
             continue;
         }
-        let fl = f_c.pairs_read(a, &mut scratch).len() as u64;
+        let fl = f_c.pairs(a, &mut scratch).len() as u64;
         rows += 1;
         pairs += fl;
         let mut sum = 0u64;
@@ -503,7 +728,7 @@ fn mark(
         }
         products += fl * sum;
     }
-    let all = f_c.live_pairs() as u64 * g_c.live_pairs() as u64;
+    let all = f_c.live_pairs(fw_c) * g_c.live_pairs(gw_c);
     let every = cells == (fw_c * gw_c) as u64;
     if every {
         bits = Vec::new();
@@ -626,7 +851,7 @@ impl<'w> RowClasses<'w> {
 /// class. Class 0 is every cell live: also a row past the side's grid and
 /// every row where there is no side.
 struct SideClasses<'s> {
-    side: Option<(&'s [u32], &'s Side)>,
+    side: Option<&'s Side<'s>>,
     /// Each side row's class, [`NONE`] until a pair names it.
     of: Vec<u32>,
     /// Class `k`'s live cells, a bit a cell, at `(k - 1) * words`.
@@ -636,11 +861,11 @@ struct SideClasses<'s> {
 }
 
 impl<'s> SideClasses<'s> {
-    fn new(lim: &crate::limits::Limits, side: Option<&'s Side>, slab: &'s [u32]) -> Result<Self, OperationError> {
+    fn new(lim: &crate::limits::Limits, side: Option<&'s Side<'s>>) -> Result<Self, OperationError> {
         let mut of = Vec::new();
         lim.try_resize(&mut of, side.map_or(0, |s| s.fw), NONE)?;
         let words = side.map_or(0, |s| s.gw.div_ceil(64));
-        Ok(Self { side: side.map(|s| (slab, s)), of, live: Vec::new(), words, dedup: Dedup::default() })
+        Ok(Self { side, of, live: Vec::new(), words, dedup: Dedup::default() })
     }
 
     #[inline(always)]
@@ -654,18 +879,13 @@ impl<'s> SideClasses<'s> {
 
     #[inline(never)]
     fn classify(&mut self, lim: &crate::limits::Limits, ps: usize) -> Result<u32, OperationError> {
-        let Some((slab, s)) = self.side else {
+        let Some(s) = self.side else {
             return Ok(0);
         };
-        let k = match slab.get(s.base + ps * s.gw..s.base + (ps + 1) * s.gw) {
-            Some(cells) if cells.contains(&NO_PRODUCT) => {
-                let (start, words) = (self.live.len(), self.words);
-                lim.try_resize(&mut self.live, start + words, 0)?;
-                for (q, &n) in cells.iter().enumerate() {
-                    if n != NO_PRODUCT {
-                        self.live[start + q / 64] |= 1 << (q % 64);
-                    }
-                }
+        let (start, words) = (self.live.len(), self.words);
+        lim.try_resize(&mut self.live, start + words, 0)?;
+        let k = match s.row_live(ps, &mut self.live[start..]) {
+            true => {
                 let live = &self.live;
                 let k = self.dedup.find(lim, hash(&live[start..]), |k| live[k * words..(k + 1) * words] == live[start..])?;
                 if k * words != start {
@@ -673,14 +893,17 @@ impl<'s> SideClasses<'s> {
                 }
                 k as u32 + 1
             }
-            _ => 0,
+            false => {
+                self.live.truncate(start);
+                0
+            }
         };
         self.of[ps] = k;
         Ok(k)
     }
 
     fn is_live(&self, k: u32, qs: u32) -> bool {
-        let Some((_, s)) = self.side.filter(|_| k != 0) else {
+        let Some(s) = self.side.filter(|_| k != 0) else {
             return true;
         };
         let qs = qs as usize;
@@ -771,17 +994,17 @@ impl Table {
 #[cfg(debug_assertions)]
 fn walk_marked(
     wanted: &Wanted,
-    (f_t, fw, words): (&TddLevel, usize, usize),
+    (f_t, fw, words): (Reads<'_>, usize, usize),
     (fw_c, words_c): (usize, usize),
     left: bool,
-    side: Option<(&[u32], &Side)>,
+    side: Option<&Side<'_>>,
     (columns, starts): (&[(u32, u32)], &[usize]),
 ) -> Vec<u64> {
     let mut bits = vec![0u64; fw_c * words_c];
     let mut scratch = Vec::new();
     let gw = starts.len() - 1;
     for a in 0..fw {
-        for p in f_t.pairs_read(a, &mut scratch) {
+        for p in f_t.pairs(a, &mut scratch) {
             let (pc, ps) = match left {
                 true => (p.left.raw() as usize, p.right.raw() as usize),
                 false => (p.right.raw() as usize, p.left.raw() as usize),
@@ -789,10 +1012,9 @@ fn walk_marked(
             if pc >= fw_c {
                 continue;
             }
-            let row = side.and_then(|(slab, s)| (ps < s.fw).then(|| slab.get(s.base + ps * s.gw..s.base + (ps + 1) * s.gw)).flatten());
             for b in (0..gw).filter(|&b| wanted.every || wanted.row(a, words)[b / 64] >> (b % 64) & 1 == 1) {
                 for &(qs, qc) in &columns[starts[b]..starts[b + 1]] {
-                    if row.is_none_or(|cells| cells.get(qs as usize).is_none_or(|&n| n != NO_PRODUCT)) {
+                    if side.is_none_or(|s| s.is_live(ps, qs as usize)) {
                         bits[pc * words_c + qc as usize / 64] |= 1u64 << (qc % 64);
                     }
                 }

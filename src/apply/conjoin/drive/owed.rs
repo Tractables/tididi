@@ -141,6 +141,12 @@ pub(super) fn loose_levels(
                 }
                 continue;
             }
+            if run.lists.kept.contains(&p.idx()) {
+                for c in [left, right].into_iter().filter(|&c| internal(c)) {
+                    loose.insert(c.0);
+                }
+                continue;
+            }
             let built = !run.levels[p.idx()].nodes().is_empty();
             let tight_in = |c: VtreeIdx, by: u8, widths: &[usize]| {
                 !loose_in(c, by) || (widths[c.idx()] == 1 && built)
@@ -378,16 +384,16 @@ pub(super) fn split_built(vtree: &Vtree, run: &mut ApplyRun, chain: &[VtreeIdx])
     run.lists.collect_built(run.cone.built, chain);
     let lists = &mut *run.lists;
     for &t in &lists.built {
-        let twin_free = lists
-            .as_operand
-            .binary_search_by_key(&t.idx(), |e| e.0)
-            .is_ok()
-            || lists.pass_levels.binary_search_by_key(&t.idx(), |e| e.0).is_ok_and(|i| {
-                let (_, passed, dropped) = lists.pass_levels[i];
-                let (left, right) = vtree.children(t);
-                !dropped || vtree.node(if passed == left { right } else { left }).is_leaf()
-            })
-            || adds_no_twins(vtree, &run.f_identity[..], &run.g_identity[..], t);
+        // A level built on its wanted cells lost products the proofs above
+        // count on.
+        let twin_free = !lists.kept.contains(&t.idx())
+            && (lists.as_operand.binary_search_by_key(&t.idx(), |e| e.0).is_ok()
+                || lists.pass_levels.binary_search_by_key(&t.idx(), |e| e.0).is_ok_and(|i| {
+                    let (_, passed, dropped) = lists.pass_levels[i];
+                    let (left, right) = vtree.children(t);
+                    !dropped || vtree.node(if passed == left { right } else { left }).is_leaf()
+                })
+                || adds_no_twins(vtree, &run.f_identity[..], &run.g_identity[..], t));
         if twin_free {
             lists.twin_free.push(t);
         } else {

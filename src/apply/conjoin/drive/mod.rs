@@ -37,7 +37,7 @@ mod level;
 mod owed;
 mod region;
 mod spine;
-mod wanted;
+pub(super) mod wanted;
 use crate::apply::conjoin::held::Held;
 use level::{
     LevelBuild, build_level_dense, count_sparse_root, counts_root, run_sparse_level,
@@ -101,7 +101,20 @@ fn sweep_levels(
     let mut output_nodes = 0u64;
     let spine = spine::choose(eng, run, f, g, sweep)?;
     let mut sets = wanted::Sets::default();
-    let mut order = spine::Order::new(cone.built.len(), &spine);
+    let chains = spine::chains(eng, run, f, g, sweep, &spine)?;
+    // Each chain level's chain and place in it, by position; a chain's sets
+    // are found at its bottom's turn, the first of its levels built.
+    let mut in_chain: Vec<(usize, usize, usize)> = Vec::new();
+    let mut chain_sets: Vec<Vec<Option<wanted::Wanted>>> = Vec::new();
+    if !chains.is_empty() {
+        for (ci, chain) in chains.iter().enumerate() {
+            lim.reserve(&mut in_chain, chain.levels.len())?;
+            in_chain.extend(chain.levels.iter().enumerate().map(|(li, &k)| (k, ci, li)));
+            lim.try_push(&mut chain_sets, Vec::new())?;
+        }
+        in_chain.sort_unstable();
+    }
+    let mut order = spine::Order::new(lim, cone.built.len(), &spine, &chains)?;
     let mut next = order.next().map(|k| (k, cone.built[k]));
     // The free levels counted are those under the highest level built so
     // far, where the spine's order builds a level under one it built.
@@ -128,14 +141,33 @@ fn sweep_levels(
         }
         #[cfg(debug_assertions)]
         if let Some(i) = place.filter(|&i| i > 0) {
-            sets.assert_reads(run, f, g, sweep, (t, cone.built[spine[i - 1]]), i);
+            sets.assert_reads(lim, run, f, g, sweep, (t, cone.built[spine[i - 1]]), i);
+        }
+        let kept = match in_chain.binary_search_by_key(&k, |e| e.0) {
+            Ok(x) => {
+                let (_, ci, li) = in_chain[x];
+                if li + 1 == chains[ci].levels.len() {
+                    chain_sets[ci] = wanted::find_chain(eng, run, f, g, sweep, &chains[ci])?;
+                }
+                chain_sets[ci].get_mut(li).and_then(Option::take)
+            }
+            Err(_) => None,
+        };
+        if let Some(w) = &kept {
+            let cells = run.f_widths[t.idx()] as u64 * run.g_widths[t.idx()] as u64;
+            crate::apply::conjoin::note_wanted_kept(w.cells(), cells, f.passes(t.idx()) && g.passes(t.idx()));
         }
         let fold = place.and_then(|i| sets.at(i));
-        let on_wanted = build_level(eng, run, f, g, sweep, (t, left, right), before, fold)?;
+        let (on_wanted, pairs) = build_level(eng, run, f, g, sweep, (t, left, right), before, fold, kept.as_ref())?;
         if let Some(i) = place {
             sets.folded(i, on_wanted);
         }
-        lim.level_settled(run.levels[t.idx()].live_pairs() as u64);
+        debug_assert!(
+            pairs.is_none_or(|p| p == run.levels[t.idx()].live_pairs()),
+            "level {} returned other than its live pairs",
+            t.idx(),
+        );
+        lim.level_settled(pairs.unwrap_or_else(|| run.levels[t.idx()].live_pairs()) as u64);
         let nodes = run.levels[t.idx()].slot_count();
         if nodes == 0 && run.plain && sweep.counted.is_none() {
             run.dead = true;
@@ -269,7 +301,9 @@ fn kept_above(run: &ApplyRun, v: VtreeIdx) -> bool {
 /// check is refused before it is built ([`refuse_past_cap`]).
 ///
 /// `fold` is a spine level's wanted cells; whether the level was folded on
-/// them alone is returned.
+/// them alone is returned, with the level's pairs where its route counted
+/// them. `kept` is a chain level's proper wanted set, which the pass route
+/// builds alone.
 #[expect(clippy::too_many_arguments)]
 fn build_level(
     eng: &Engine,
@@ -280,7 +314,8 @@ fn build_level(
     (t, left, right): (VtreeIdx, VtreeIdx, VtreeIdx),
     before: u64,
     fold: Option<wanted::Fold<'_>>,
-) -> Result<bool, OperationError> {
+    kept: Option<&wanted::Wanted>,
+) -> Result<(bool, Option<usize>), OperationError> {
     let vtree = sweep.vtree;
     let shape = run.shape(t, left, right);
     let (left_idx, right_idx) = (left.idx(), right.idx());
@@ -290,8 +325,11 @@ fn build_level(
         drop_dead_children(f, g, shape);
     }
 
-    let taken = if run.passing && (f.passes(t.idx()) || g.passes(t.idx())) {
-        super::relabel::take_pass_level(eng, run, f, g, shape, vtree)?;
+    let mut pairs = None;
+    let passes = run.passing && (f.passes(t.idx()) || g.passes(t.idx()));
+    assert!(passes || kept.is_none(), "chain level {} does not pass", t.idx());
+    let taken = if passes {
+        pairs = super::relabel::take_pass_level(eng, run, f, g, shape, vtree, kept)?;
         true
     } else {
         take_level_fast_path(eng, run, f, g, shape)? || take_relabel_level(eng, run, f, g, shape, sweep)?
@@ -390,7 +428,7 @@ fn build_level(
     // Release this level's children's grid regions for a later level to
     // reuse, before the next iteration's own reserve fires.
     run.reclaim_child_grids(left_idx, right_idx, f.output().vtree);
-    Ok(on_wanted)
+    Ok((on_wanted, pairs))
 }
 
 /// Whether a level the sparse routes were chosen for, with a marginal child

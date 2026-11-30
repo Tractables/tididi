@@ -221,6 +221,9 @@ pub(super) struct SweepLists {
     /// of their children are named where the operands' are and keep the
     /// operands' distinct contexts (`loose_levels`, `split_built`).
     pub(super) pass_levels: Vec<(usize, VtreeIdx, bool)>,
+    /// The levels built on their wanted cells alone: a cell of a child that
+    /// no wanted cell reads is named by no pair (`loose_levels`).
+    pub(super) kept: Vec<usize>,
     /// The levels the sparse leaf arm joined under a vtree leaf where g's
     /// level held each live product of the other child for every label an
     /// f pair can have ([`apply_sparse_level`](super::sparse::apply_sparse_level)):
@@ -310,6 +313,7 @@ impl SweepLists {
         self.lent.clear();
         self.as_operand.clear();
         self.pass_levels.clear();
+        self.kept.clear();
         self.outer_held.clear();
         self.built.clear();
         self.owed_twins.clear();
@@ -345,6 +349,7 @@ impl SweepLists {
         visit(&mut self.lent);
         visit(&mut self.as_operand);
         visit(&mut self.pass_levels);
+        visit(&mut self.kept);
         visit(&mut self.outer_held);
         visit(&mut self.built);
         visit(&mut self.owed_twins);
