@@ -19,7 +19,7 @@ use std::mem::MaybeUninit;
 // counts the blocks and the levels summed off a description.
 #[cfg(test)]
 use crate::apply::conjoin::tests::{
-    cells_only, eager, note_block, note_described_sums, note_lanes, note_row_read,
+    cells_only, eager, note_block, note_described_sums, note_flush_run, note_lanes, note_row_read,
     note_wanted_row,
 };
 
@@ -54,6 +54,10 @@ fn note_described_sums(_stored: bool) {}
 #[cfg(not(test))]
 #[inline(always)]
 fn note_row_read(_run: bool) {}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_flush_run(_refold: bool, _polled: bool) {}
 
 /// `$body` compiled twice, with the constant `$name` true where `$flag`
 /// holds and false where it does not: a flag a row loop tests per pair is
@@ -102,10 +106,9 @@ pub(crate) fn run_level_rows_stream_count<L: ChildLookup, R: ChildLookup>(
 /// every product a float, [`CheckedSum`] where they read as floats, and
 /// [`FoldSink`] otherwise, compiled for the target and again with
 /// [`avx2_fn`]'s features where the processor has them ([`Isa`]). A level
-/// at least [`EACH_COLUMNS`] wide sums a word of cells at a time
-/// ([`RowSum::WORDS`]) in a copy of the code of its own; a narrower one,
-/// and one that [culls](super::rows::culls) on a side and so never sums a
-/// whole row, runs code without the word setup.
+/// at least [`EACH_COLUMNS`] wide, without wanted cells, that
+/// [culls](super::rows::culls) on neither side ([`RowSum::WORDS`]) runs a
+/// copy of the code of its own.
 fn stream_float_level<L: ChildLookup, R: ChildLookup>(
     eng: &Engine,
     rows: RowLoop<'_>,
@@ -1756,7 +1759,7 @@ const LANES_MIN: usize = 4;
 
 /// The pairs a level's columns hold on average where [`sum_row`] sums
 /// blocks of rows: fewer, and a cell's own work outweighs its pairs'.
-/// [`WORD_LANE_COLUMN_PAIRS`] on a level summed a word of cells at a time.
+/// [`WORD_LANE_COLUMN_PAIRS`] on a level of [`RowSum::WORDS`].
 const LANE_COLUMN_PAIRS: usize = 8;
 const WORD_LANE_COLUMN_PAIRS: usize = 4;
 
@@ -2172,9 +2175,8 @@ trait RowSum {
     /// cell holding such a product is summed through [`cells`](Self::cells)
     /// instead.
     const CHECKED: bool;
-    /// Whether [`sum_row`] holds [`HELD_COLUMNS`] of a row's sums and
-    /// appends them together ([`push_bits`](Self::push_bits)) instead of
-    /// appending each cell as it is summed ([`push`](Self::push)).
+    /// Whether the level's rows are wide enough to take [`Isa::word_row`]
+    /// and blocks of rows from [`WORD_LANE_COLUMN_PAIRS`] pairs a column.
     const WORDS: bool;
     /// The sink of the cells the row loop walks itself.
     type Cells: PairSink;
@@ -2200,25 +2202,18 @@ trait RowSum {
     /// The product of two factors, and whether the float is that product.
     fn times(a: f64, b: f64) -> (f64, bool);
     /// Append the cells `x` of a run of up to [`HELD_COLUMNS`] columns
-    /// from `grid_pos` whose bit `x` of `live` is set, each its sum
-    /// `sums[x]` of products each its float, in column order: as many
-    /// cells as bits set, checked against the slot limit and given room
-    /// as appending them one at a time does.
-    fn push_bits(
+    /// `cols` whose bit `x` of `live` is set, each its sum `sums[x]` of
+    /// products each its float, in column order, the slot of the cell at
+    /// column `cols.col(x)` written at `row_base` plus that column: as many
+    /// cells as bits set, checked against the slot limit and given room as
+    /// appending them one at a time does.
+    fn push_bits<'c, C: Columns<'c>>(
         &mut self,
         eng: &Engine,
         node_idx: &mut [u32],
-        grid_pos: usize,
+        at: (usize, C),
         sums: &[f64],
         live: u64,
-    ) -> Result<(), OperationError>;
-    /// Append a cell's sum `v` of products each its float.
-    fn push(
-        &mut self,
-        eng: &Engine,
-        node_idx: &mut [u32],
-        grid_pos: usize,
-        v: f64,
     ) -> Result<(), OperationError>;
 }
 
@@ -2226,10 +2221,7 @@ trait RowSum {
 /// appends them ([`RowSum::push_bits`]): a word of live bits.
 const HELD_COLUMNS: usize = 64;
 
-/// The row width below which [`sum_row`] appends each cell as it sums it
-/// ([`RowSum::push`]): appending a word of cells costs its setup on every
-/// row, more than it saves on a row of a few cells. A level this wide sums
-/// a word of cells at a time ([`RowSum::WORDS`]).
+/// The row width from which a level's rows are [`RowSum::WORDS`].
 const EACH_COLUMNS: usize = 8;
 
 impl<'a, const W: bool> RowSum for PlainSink<'a, W> {
@@ -2281,12 +2273,16 @@ impl<'a, const W: bool> RowSum for PlainSink<'a, W> {
     /// once, then written in one pass. A cell appended alone, between two
     /// sums, reloads the column's length from memory and waits for its own
     /// sum first, so the cells of a row run one after another.
-    #[inline(always)]
-    fn push_bits(
+    // Out of line without optimisation: unoptimised code gives each inlined
+    // copy's locals stack slots of their own, and the level loops inline
+    // enough copies of this one to overflow a test thread's stack.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn push_bits<'c, C: Columns<'c>>(
         &mut self,
         eng: &Engine,
         node_idx: &mut [u32],
-        grid_pos: usize,
+        (row_base, cols): (usize, C),
         sums: &[f64],
         mut live: u64,
     ) -> Result<(), OperationError> {
@@ -2304,27 +2300,34 @@ impl<'a, const W: bool> RowSum for PlainSink<'a, W> {
         }
         let cells = &mut self.out.spare_capacity_mut()[..n];
         let mut slot = last + 1 - n as u32;
+        if live.wrapping_add(1) & live == 0 {
+            for (cell, &v) in cells.iter_mut().zip(&sums[..n]) {
+                cell.write(v);
+            }
+            if C::RUN {
+                let at = row_base + cols.col(0);
+                for (s, i) in node_idx[at..at + n].iter_mut().zip(slot..) {
+                    *s = i;
+                }
+            } else {
+                for x in 0..n {
+                    node_idx[row_base + cols.col(x)] = slot + x as u32;
+                }
+            }
+            // Safety: the `n` cells past the length were written above.
+            unsafe { self.out.set_len(start + n) };
+            return Ok(());
+        }
         for cell in cells {
             let x = live.trailing_zeros() as usize;
             cell.write(sums[x]);
-            node_idx[grid_pos + x] = slot;
+            node_idx[row_base + cols.col(x)] = slot;
             slot += 1;
             live &= live - 1;
         }
         // Safety: the `n` cells past the length were written above.
         unsafe { self.out.set_len(start + n) };
         Ok(())
-    }
-
-    #[inline(always)]
-    fn push(
-        &mut self,
-        eng: &Engine,
-        node_idx: &mut [u32],
-        grid_pos: usize,
-        v: f64,
-    ) -> Result<(), OperationError> {
-        PlainSink::push(self, eng, node_idx, grid_pos, v)
     }
 }
 
@@ -2386,12 +2389,14 @@ impl<'a, 'data, const W: bool> RowSum for CheckedSum<'a, 'data, W> {
     }
 
     /// The run's cells as [`FloatCol::push_offsets`] appends them.
-    #[inline(always)]
-    fn push_bits(
+    // Out of line without optimisation, as `PlainSink`'s.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn push_bits<'c, C: Columns<'c>>(
         &mut self,
         eng: &Engine,
         node_idx: &mut [u32],
-        grid_pos: usize,
+        (row_base, cols): (usize, C),
         sums: &[f64],
         live: u64,
     ) -> Result<(), OperationError> {
@@ -2399,21 +2404,13 @@ impl<'a, 'data, const W: bool> RowSum for CheckedSum<'a, 'data, W> {
             return Ok(());
         }
         let scale = self.products.scale();
-        self.fold
-            .counts
-            .push_offsets(eng, (sums, live), scale, &mut node_idx[grid_pos..])
-    }
-
-    #[inline(always)]
-    fn push(
-        &mut self,
-        eng: &Engine,
-        node_idx: &mut [u32],
-        grid_pos: usize,
-        v: f64,
-    ) -> Result<(), OperationError> {
-        node_idx[grid_pos] = self.fold.counts.push_offset(eng, v, self.products.scale())?;
-        Ok(())
+        if live & (live - 1) == 0 {
+            let x = live.trailing_zeros() as usize;
+            node_idx[row_base + cols.col(x)] = self.fold.counts.push_offset(eng, sums[x], scale)?;
+            return Ok(());
+        }
+        let slot = |x: usize, s: u32| node_idx[row_base + cols.col(x)] = s;
+        self.fold.counts.push_offsets(eng, (sums, live), scale, slot)
     }
 }
 
@@ -3242,38 +3239,17 @@ pub(super) fn charge(
     Ok(())
 }
 
-/// Push a live cell's accumulated sum `acc` when exact, or refold its
-/// pairs through the cell sink when a checked sum overflowed or was inexact.
+/// Hold cell `x` of the run of columns `at` from `row_base`, its sum `acc`
+/// at `sums[x]`, for [`RowSum::push_bits`] by setting its bit of `held`. A
+/// cell whose checked sum overflowed or was inexact instead appends the
+/// cells `held` holds and refolds its pairs through the cell sink after
+/// them. The callers skip a cell no pair reached before holding its sum:
+/// most cells of a sparse row are such cells.
 #[inline(always)]
-fn finish_cell<L: ChildLookup, R: ChildLookup, S: RowSum>(
+fn hold_cell<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
     eng: &Engine,
-    (node_idx, pos): (&mut [u32], usize),
-    (acc, live, exact): (f64, bool, bool),
-    (f_pairs, g): (&[ChildPair], &[ChildPair]),
-    (left, right): (&L, &R),
-) -> Result<(), OperationError> {
-    if !live {
-        return Ok(());
-    }
-    if !S::CHECKED || (exact && acc < f64::INFINITY) {
-        return sum.push(eng, node_idx, pos, acc);
-    }
-    refold(sum, eng, (node_idx, pos), (f_pairs, g), (left, right))
-}
-
-/// [`finish_cell`] with [`RowSum::WORDS`] on a live cell: hold cell `x` of
-/// a run of columns from `base`, its sum `acc` at `sums[x]`, for
-/// [`RowSum::push_bits`] by setting its bit of `held`. A cell whose checked
-/// sum overflowed or was inexact instead appends the cells `held` holds and
-/// refolds its pairs through the cell sink after them. The callers skip a
-/// cell no pair reached before holding its sum, as `finish_cell` returns
-/// first on it: most cells of a sparse row are such cells.
-#[inline(always)]
-fn hold_cell<L: ChildLookup, R: ChildLookup, S: RowSum>(
-    sum: &mut S,
-    eng: &Engine,
-    (node_idx, base, x): (&mut [u32], usize, usize),
+    (node_idx, (row_base, at), x): (&mut [u32], (usize, C), usize),
     (sums, held): (&[f64], &mut u64),
     (acc, exact): (f64, bool),
     (f_pairs, g): (&[ChildPair], &[ChildPair]),
@@ -3283,8 +3259,8 @@ fn hold_cell<L: ChildLookup, R: ChildLookup, S: RowSum>(
         *held |= 1 << x;
         return Ok(());
     }
-    sum.push_bits(eng, node_idx, base, sums, std::mem::take(held))?;
-    refold(sum, eng, (node_idx, base + x), (f_pairs, g), (left, right))
+    sum.push_bits(eng, node_idx, (row_base, at), sums, std::mem::take(held))?;
+    refold(sum, eng, (node_idx, row_base + at.col(x)), (f_pairs, g), (left, right))
 }
 
 /// How [`row_cells`] sums a cell. A trait and not a closure: a closure is
@@ -3298,9 +3274,8 @@ trait CellSum<S> {
 
 /// The cells of `row` in column order: column `j`'s pairs `g` read as
 /// [`pairs_at`] reads them, a column without pairs marked, each cell
-/// charged its pairs, summed by `cell` ([`CellSum`]) and appended:
-/// [`HELD_COLUMNS`] at a time ([`hold_cell`]) on a level of
-/// [`RowSum::WORDS`], each alone ([`finish_cell`]) on any other.
+/// charged its pairs, summed by `cell` ([`CellSum`]) and appended
+/// [`HELD_COLUMNS`] at a time ([`hold_cell`]).
 #[inline(always)]
 fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
@@ -3322,33 +3297,14 @@ fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C:
     } = row;
     let width = cols.len();
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
-    if !S::WORDS || !C::RUN {
-        for x in 0..width {
-            let j = cols.col(x);
-            let g = pairs_at::<ONES>(ones, ctx, g_level, j, g_pairs_scratch);
-            if g.is_empty() {
-                node_idx[row_base + j] = NO_PRODUCT;
-                continue;
-            }
-            charge(gate, &mut due_at, &mut due, g.len() as u64)?;
-            let summed = cell.sum(sum, node_idx, j, g);
-            finish_cell(
-                sum,
-                eng,
-                (node_idx, row_base + j),
-                summed,
-                (f_pairs, g),
-                (left, right),
-            )?;
-        }
-        gate.add_short(due_at - due);
-        return Ok(width);
-    }
-    debug_assert_eq!(width, ctx.g_width);
-    let mut held = [0.0f64; HELD_COLUMNS];
+    let mut held = [MaybeUninit::<f64>::uninit(); HELD_COLUMNS];
     for c0 in (0..width).step_by(HELD_COLUMNS) {
+        let at = cols.from(c0);
         let mut held_live = 0u64;
-        for j in c0..width.min(c0 + HELD_COLUMNS) {
+        // Not zeroed whole: most rows of this loop are a few columns wide.
+        let held = filled(&mut held[..(width - c0).min(HELD_COLUMNS)], 0.0);
+        for x in 0..held.len() {
+            let j = at.col(x);
             let g = pairs_at::<ONES>(ones, ctx, g_level, j, g_pairs_scratch);
             if g.is_empty() {
                 node_idx[row_base + j] = NO_PRODUCT;
@@ -3359,97 +3315,144 @@ fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C:
             if !live {
                 continue;
             }
-            held[(j - c0) % HELD_COLUMNS] = acc;
+            held[x] = acc;
             hold_cell(
                 sum,
                 eng,
-                (node_idx, row_base + c0, j - c0),
-                (&held, &mut held_live),
+                (node_idx, (row_base, at), x),
+                (&*held, &mut held_live),
                 (acc, exact),
                 (f_pairs, g),
                 (left, right),
             )?;
         }
-        sum.push_bits(eng, node_idx, row_base + c0, &held, held_live)?;
+        sum.push_bits(eng, node_idx, (row_base, at), held, held_live)?;
     }
     gate.add_short(due_at - due);
     Ok(width)
 }
 
-/// Append the cell sums `(sums, flags)` for columns starting at `row_base`
-/// against one-pair columns `block`: [`HELD_COLUMNS`] columns at a time
-/// ([`hold_cell`]) on a level of [`RowSum::WORDS`], each cell alone
-/// ([`finish_cell`]) on any other.
+/// Charge `n` cells of `k` units each as [`charge`] would one at a time:
+/// at once where the gate does not come due inside them.
+#[inline(always)]
+fn charge_cells(
+    gate: &mut crate::limits::PollGate,
+    (due_at, due): (&mut u64, &mut u64),
+    k: u64,
+    n: u64,
+) -> Result<(), OperationError> {
+    if k * n < *due {
+        *due -= k * n;
+        return Ok(());
+    }
+    for _ in 0..n {
+        charge(gate, due_at, due, k)?;
+    }
+    Ok(())
+}
+
+/// The bits `x` of `flags`, at most [`HELD_COLUMNS`] of them, whose flag
+/// has [`LIVE`], and those whose flag has [`INEXACT`].
+#[inline(always)]
+fn flag_bits(flags: &[u8]) -> (u64, u64) {
+    // Bit 0 of each of eight bytes gathered into the top byte, in order.
+    const GATHER: u64 = 0x0102_0408_1020_4080;
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let (mut live, mut inexact) = (0u64, 0u64);
+    let mut eights = flags.chunks_exact(8);
+    let mut at = 0;
+    for c in &mut eights {
+        let w = u64::from_le_bytes(c.try_into().expect("eight flags"));
+        live |= ((w & LOW).wrapping_mul(GATHER) >> 56) << at;
+        inexact |= (((w >> 1) & LOW).wrapping_mul(GATHER) >> 56) << at;
+        at += 8;
+    }
+    for (x, &f) in eights.remainder().iter().enumerate() {
+        live |= u64::from(f & LIVE) << (at + x);
+        inexact |= u64::from((f & INEXACT) >> 1) << (at + x);
+    }
+    (live, inexact)
+}
+
+/// The bits `x` of `sums`, at most [`HELD_COLUMNS`] of them, whose sum is
+/// below infinity.
+#[inline(always)]
+fn finite_bits(sums: &[f64]) -> u64 {
+    let mut m = 0u64;
+    for (x, &v) in sums.iter().enumerate() {
+        m |= u64::from(v < f64::INFINITY) << x;
+    }
+    m
+}
+
+/// The bits `x` of `block`, at most [`HELD_COLUMNS`] of them, whose
+/// column is a [`DEAD_COLUMN`].
+#[inline(always)]
+fn dead_bits(block: &[ChildPair]) -> u64 {
+    let mut m = 0u64;
+    for (x, q) in block.iter().enumerate() {
+        m |= u64::from(q.left.0 == DEAD_COLUMN) << x;
+    }
+    m
+}
+
+/// Append the cell sums `(sums, flags)` for the columns `cols` from
+/// `row_base` against their one pairs `block`, [`HELD_COLUMNS`] at a time
+/// and in column order, as [`hold_cell`] holds and refolds them. `any_dead`:
+/// whether a column of `block` may be a [`DEAD_COLUMN`].
 #[inline(always)]
 fn flush_ones_block<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
     eng: &Engine,
     (node_idx, row_base, cols): (&mut [u32], usize, C),
-    (f_pairs, block): (&[ChildPair], &[ChildPair]),
+    (f_pairs, block, any_dead): (&[ChildPair], &[ChildPair], bool),
     (sums, flags): (&[f64], &[u8]),
     (left, right): (&L, &R),
     (gate, due_at, due): (&mut crate::limits::PollGate<'_>, &mut u64, &mut u64),
 ) -> Result<(), OperationError> {
     let k = f_pairs.len() as u64;
-    if !S::WORDS || !C::RUN {
-        for (x, q) in block.iter().enumerate() {
-            let pos = row_base + cols.col(x);
-            if q.left.0 == DEAD_COLUMN {
-                node_idx[pos] = NO_PRODUCT;
-                continue;
-            }
-            charge(gate, due_at, due, k)?;
-            let (acc, fl) = (sums[x], flags[x]);
-            finish_cell(
-                sum,
-                eng,
-                (node_idx, pos),
-                (acc, fl & LIVE != 0, fl & INEXACT == 0),
-                (f_pairs, std::slice::from_ref(q)),
-                (left, right),
-            )?;
-        }
-        return Ok(());
-    }
     // An index loop: a row is often a few columns wide, where zipping
     // chunk iterators costs a division and a call per row.
     let mut c0 = 0;
     while c0 < block.len() {
         let end = block.len().min(c0 + HELD_COLUMNS);
-        let (base, run) = (row_base + cols.col(c0), c0..end);
+        let (at, run) = (cols.from(c0), c0..end);
         let (block, sums, flags) = (&block[run.clone()], &sums[run.clone()], &flags[run]);
         c0 = end;
-        let mut live = 0u64;
-        for (x, q) in block.iter().enumerate() {
-            if q.left.0 == DEAD_COLUMN {
-                node_idx[base + x] = NO_PRODUCT;
-                continue;
-            }
-            charge(gate, due_at, due, k)?;
-            let fl = flags[x];
-            if fl & LIVE == 0 {
-                continue;
-            }
-            hold_cell(
-                sum,
-                eng,
-                (node_idx, base, x),
-                (sums, &mut live),
-                (sums[x], fl & INEXACT == 0),
-                (f_pairs, std::slice::from_ref(q)),
-                (left, right),
-            )?;
+        let mut dead = if any_dead { dead_bits(block) } else { 0 };
+        let n = (block.len() - dead.count_ones() as usize) as u64;
+        let polled = k * n >= *due;
+        charge_cells(gate, (&mut *due_at, &mut *due), k, n)?;
+        let (live, inexact) = flag_bits(flags);
+        let mut live = live & !dead;
+        while dead != 0 {
+            node_idx[row_base + at.col(dead.trailing_zeros() as usize)] = NO_PRODUCT;
+            dead &= dead - 1;
         }
-        sum.push_bits(eng, node_idx, base, sums, live)?;
+        let mut bad = if S::CHECKED {
+            live & (inexact | !finite_bits(sums))
+        } else {
+            0
+        };
+        note_flush_run(bad != 0 && live >> bad.trailing_zeros() > 1, polled);
+        while bad != 0 {
+            let x = bad.trailing_zeros() as usize;
+            let before = (1u64 << x) - 1;
+            sum.push_bits(eng, node_idx, (row_base, at), sums, live & before)?;
+            let q = std::slice::from_ref(&block[x]);
+            refold(sum, eng, (node_idx, row_base + at.col(x)), (f_pairs, q), (left, right))?;
+            live &= !(before | 1 << x);
+            bad &= bad - 1;
+        }
+        sum.push_bits(eng, node_idx, (row_base, at), sums, live)?;
     }
     Ok(())
 }
 
 /// The cells of a row as [`process_cell`] sums them, each cell's products
 /// added in the order it adds them, charged the units it charges and
-/// appended in column order as it appends them: [`HELD_COLUMNS`] at a time
-/// once they are summed ([`hold_cell`]) on a level of [`RowSum::WORDS`],
-/// each as it is summed on any other. A row of one f pair is summed a cell
+/// appended in column order as it appends them, [`HELD_COLUMNS`] at a time
+/// once they are summed ([`hold_cell`]). A row of one f pair is summed a cell
 /// at a time, its sum held in a register, and a row of f pairs against one-pair
 /// columns ([`read_columns`]) f pair after f pair. Where `values` holds the
 /// level's [`ValueRows`] and reading an f pair's child rows reads at most
@@ -3469,6 +3472,8 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     row: WholeRow<'_, '_, L, R>,
     cols: C,
 ) -> Result<usize, OperationError> {
+    // Each column has at most one pair where `ones` is not empty.
+    let any_dead = pairs < row.ctx.g_width;
     // The pairs of the columns summed, a wanted row's in proportion.
     let pairs = if C::RUN {
         pairs
@@ -3522,8 +3527,8 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     }
     let ones = cols.ones(ones);
     match values {
-        Some(vr) => ones_row_values(isa, sum, (ones, cols), vr, eng, row),
-        None => ones_row(sum, (ones, cols), eng, row),
+        Some(vr) => ones_row_values(isa, sum, (ones, cols, any_dead), vr, eng, row),
+        None => ones_row(sum, (ones, cols, any_dead), eng, row),
     }
 }
 
@@ -3937,7 +3942,7 @@ impl<S: RowSum> CellSum<S> for AheadCell<'_> {
 #[inline(always)]
 fn ones_row<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     sum: &mut S,
-    (ones, cols): (&[ChildPair], C),
+    (ones, cols, any_dead): (&[ChildPair], C, bool),
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
 ) -> Result<usize, OperationError> {
@@ -3976,7 +3981,7 @@ fn ones_row<'c, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
             sum,
             eng,
             (node_idx, row_base, cols.from(j0)),
-            (f_pairs, block),
+            (f_pairs, block, any_dead),
             (&*sums, &*flags),
             (left, right),
             (gate, &mut due_at, &mut due),
@@ -4007,7 +4012,7 @@ fn filled<T: Copy>(cells: &mut [MaybeUninit<T>], v: T) -> &mut [T] {
 fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     isa: I,
     sum: &mut S,
-    (ones, cols): (&[ChildPair], C),
+    (ones, cols, any_dead): (&[ChildPair], C, bool),
     vr: &mut ValueRows<'_>,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
@@ -4075,7 +4080,7 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
         sum,
         eng,
         (node_idx, row_base, cols),
-        (f_pairs, ones),
+        (f_pairs, ones, any_dead),
         (sums, flags),
         (left, right),
         (gate, &mut due_at, &mut due),

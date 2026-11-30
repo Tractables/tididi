@@ -226,7 +226,7 @@ fn offsets_pushed_together_are_those_pushed_one_at_a_time() {
                     want[i] = one.push_offset(&eng, xs[i], at + d).unwrap();
                     left &= left - 1;
                 }
-                all.push_offsets(&eng, (&xs, live), at + d, &mut got).unwrap();
+                all.push_offsets(&eng, (&xs, live), at + d, |i, s| got[i] = s).unwrap();
                 let case = format!("offset {d}, live {live:x}, room {room}");
                 assert_eq!(got, want, "{case}");
                 assert_eq!((all.len(), is_wide(&all), capacity(&all)), (one.len(), is_wide(&one), capacity(&one)), "{case}");
@@ -246,9 +246,9 @@ fn offsets_pushed_together_past_the_slot_cap_are_refused() {
     let xs = [0.75f64; 64];
     eng.limits().pin_slot_cap(Some(8));
     let mut slots = [0u32; 64];
-    assert!(col.push_offsets(&eng, (&xs, 0x7f), 0, &mut slots).is_ok());
+    assert!(col.push_offsets(&eng, (&xs, 0x7f), 0, |i, s| slots[i] = s).is_ok());
     assert_eq!(col.len(), 8);
-    let refused = col.push_offsets(&eng, (&xs, 1), 0, &mut slots);
+    let refused = col.push_offsets(&eng, (&xs, 1), 0, |i, s| slots[i] = s);
     assert!(matches!(refused, Err(crate::limits::OperationError::IndexOverflow)));
     eng.limits().pin_slot_cap(None);
 }

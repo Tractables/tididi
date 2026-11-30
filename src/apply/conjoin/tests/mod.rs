@@ -207,6 +207,10 @@ thread_local! {
     /// The child rows this thread has read as floats: as a run of their
     /// column ([`note_row_read`]), and a cell at a time.
     pub(crate) static ROW_READS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// The runs of one-pair cells this thread has flushed with a refolded
+    /// cell before a held one, and with the gate due inside them
+    /// ([`note_flush_run`]).
+    pub(crate) static FLUSH_RUNS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 #[cfg(debug_assertions)]
@@ -233,6 +237,18 @@ pub(crate) fn note_row_read(run: bool) {
     ROW_READS.with(|r| {
         let mut n = r.get();
         n[usize::from(!run)] += 1;
+        r.set(n);
+    });
+}
+
+/// Count a run of one-pair cells flushed on this thread under each of
+/// [`FLUSH_RUNS`]' cases it is in.
+pub(crate) fn note_flush_run(refold: bool, polled: bool) {
+    FLUSH_RUNS.with(|r| {
+        let mut n = r.get();
+        for (k, on) in [refold, polled].into_iter().enumerate() {
+            n[k] += u64::from(on);
+        }
         r.set(n);
     });
 }

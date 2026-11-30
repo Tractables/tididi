@@ -249,7 +249,7 @@ impl FloatCol {
     }
 
     /// [`push_offset`](Self::push_offset) the float `xs[i]` of each bit
-    /// `i` set in `live`, in bit order, writing its slot to `slots[i]`. On
+    /// `i` set in `live`, in bit order, giving `slot` each `i` and its slot. On
     /// a narrow column under a set scale with room for them all, the floats
     /// before the first one `push_offset` would not take as it stands go in
     /// one pass, their slots checked once.
@@ -259,7 +259,7 @@ impl FloatCol {
         eng: &Engine,
         (xs, mut live): (&[f64], u64),
         scale: i64,
-        slots: &mut [u32],
+        mut slot: impl FnMut(usize, u32),
     ) -> Result<(), OperationError> {
         if let Repr::Narrow { vals, scale: Some(at) } = &mut self.repr
             && live.count_ones() as usize <= vals.capacity() - vals.len()
@@ -270,20 +270,37 @@ impl FloatCol {
             let (lo, hi) = (1.max(1i64.saturating_sub(d)), 2046.min(2046i64.saturating_sub(d)));
             let start = vals.len();
             let room = vals.spare_capacity_mut();
+            let shift = (d as u64) << 52;
+            let take = |bits: u64| bits == 0 || (lo..=hi).contains(&((bits >> 52) as i64));
+            let offset = |bits: u64| if bits == 0 { 0.0 } else { f64::from_bits(bits.wrapping_add(shift)) };
+            // Bits 0 to `n - 1` set: the floats `xs[..n]`, tested together.
+            if live.wrapping_add(1) & live == 0 {
+                let n = live.count_ones() as usize;
+                let xs = &xs[..n];
+                if xs.iter().fold(true, |all, x| all & take(x.to_bits())) {
+                    for (r, x) in room.iter_mut().zip(xs) {
+                        r.write(offset(x.to_bits()));
+                    }
+                    for i in 0..n {
+                        slot(i, (start + i) as u32);
+                    }
+                    if n > 0 {
+                        // Safety: the `n` values past the length were written above.
+                        unsafe { vals.set_len(start + n) };
+                        eng.limits().next_slot(start + n - 1)?;
+                    }
+                    return Ok(());
+                }
+            }
             let mut n = 0;
             while live != 0 {
                 let i = live.trailing_zeros() as usize;
                 let bits = xs[i].to_bits();
-                let e = (bits >> 52) as i64;
-                let x = if bits == 0 {
-                    0.0
-                } else if e < lo || e > hi {
+                if !take(bits) {
                     break;
-                } else {
-                    f64::from_bits(bits.wrapping_add((d as u64) << 52))
-                };
-                room[n].write(x);
-                slots[i] = (start + n) as u32;
+                }
+                room[n].write(offset(bits));
+                slot(i, (start + n) as u32);
                 n += 1;
                 live &= live - 1;
             }
@@ -296,7 +313,7 @@ impl FloatCol {
             }
         }
         if live != 0 {
-            self.push_offsets_each(eng, (xs, live), scale, slots)?;
+            self.push_offsets_each(eng, (xs, live), scale, &mut slot)?;
         }
         Ok(())
     }
@@ -308,11 +325,11 @@ impl FloatCol {
         eng: &Engine,
         (xs, mut live): (&[f64], u64),
         scale: i64,
-        slots: &mut [u32],
+        slot: &mut impl FnMut(usize, u32),
     ) -> Result<(), OperationError> {
         while live != 0 {
             let i = live.trailing_zeros() as usize;
-            slots[i] = self.push_offset(eng, xs[i], scale)?;
+            slot(i, self.push_offset(eng, xs[i], scale)?);
             live &= live - 1;
         }
         Ok(())

@@ -96,6 +96,76 @@ fn wanted_bits(f: &Tdd, g: &Tdd, targets: &[VtreeIdx], rows: FloatRows) -> Strin
     format!("{:?}", out.weighted_value().unwrap())
 }
 
+/// Runs of one-pair cells flushed together, among them runs with a cell
+/// its checked sum cannot hold refolded before a held one and runs inside
+/// which the gate comes due, give the value the
+/// cells give one at a time, bit for bit, and charge the work they charge:
+/// sparse random functions against functions of a few models, in scaled
+/// floats, with weights near one and weights hundreds of binades apart,
+/// on whole spines and on their wanted cells.
+#[test]
+fn flushed_runs_sum_and_charge_what_their_cells_do() {
+    let mut rng = Lcg::new(0xf1a5_0001);
+    let before = FLUSH_RUNS.with(std::cell::Cell::get);
+    let binade = |k: i32| {
+        let p = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << k.unsigned_abs());
+        if k < 0 { p.recip() } else { p }
+    };
+    for (n, one_in) in [(10u32, (3, 200)), (12, (4, 600)), (12, (2, 40))] {
+        let vars: Vec<VarId> = (1..=n).map(VarId).collect();
+        for (name, vtree) in bare_roots(vtree_shapes(n)) {
+            for apart in [false, true] {
+                let values: Vec<_> = (0..n)
+                    .map(|v| if apart {
+                        LiteralWeights {
+                            negative: binade(500 * ((v % 3) as i32 - 1)),
+                            positive: binade(-450 * (v % 2) as i32) * rat(3, 1 + i64::from(v)),
+                        }
+                    } else {
+                        LiteralWeights {
+                            negative: rat(1 + rng.below(7) as i64, 8),
+                            positive: rat(1 + rng.below(5) as i64, 6),
+                        }
+                    })
+                    .collect();
+                let weights = Weights::new(RationalWeights::from_literals(&values), Arithmetic::ScaledFloat);
+                let on = Arc::new(Vtree::clone(&vtree).with_weights(weights).unwrap());
+                let mut operand = |one_in| {
+                    let models: Vec<u64> = (0..1u64 << n).filter(|_| rng.below(one_in) == 0).collect();
+                    let t = Tdd::from_models(&crate::vtree::Home::unchecked(&vtree), &vars, &models).unwrap();
+                    Tdd::from_levels_unchecked(Arc::clone(&on), t.levels.to_vec(), t.output)
+                };
+                let (f, g) = (operand(one_in.0), operand(one_in.1));
+                let root = vtree.root();
+                let below_root: Vec<VtreeIdx> =
+                    vtree.bottomup().filter(|&v| !vtree.node(v).is_leaf() && v != root).collect();
+                for wanted in [false, true] {
+                    let run = |rows| {
+                        FLOAT_ROWS.with(|m| m.set(rows));
+                        let eng = Engine::new();
+                        let mark = eng.limits().mark();
+                        let and = || crate::test_helpers::and_marginalizing_under(&eng, f.clone(), g.clone(), &below_root);
+                        let out = with_dense_poll_stride(7, || if wanted { wanted_on(|| spine_on(and)) } else { and() });
+                        FLOAT_ROWS.with(|m| m.set(FloatRows::Sum));
+                        (format!("{:?}", out.unwrap().weighted_value().unwrap()), eng.limits().work_since(mark))
+                    };
+                    let want = run(FloatRows::Cells);
+                    for rows in [FloatRows::Sum, FloatRows::Eager] {
+                        let what = format!("{name}, {n} variables, 1 in {one_in:?}, apart {apart}, wanted {wanted}, {rows:?}");
+                        assert_eq!(run(rows), want, "{what}");
+                    }
+                }
+            }
+        }
+    }
+    let after = FLUSH_RUNS.with(std::cell::Cell::get);
+    let [refolds, polls]: [u64; 2] = std::array::from_fn(|k| after[k] - before[k]);
+    assert!(polls > 0, "no run had the gate come due inside it");
+    // Forced, every spine level folds on its wanted cells, and none of
+    // these refolds one between two held cells.
+    assert!(refolds > 0 || wanted_forced(), "no run refolded a cell before a held one");
+}
+
 /// Wanted rows summed a row at a time, rows of one f pair and rows
 /// against one-pair columns, give the value their cells give one at a
 /// time, bit for bit: sparse random functions whose nodes under the root
