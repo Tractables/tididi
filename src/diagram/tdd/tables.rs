@@ -18,7 +18,7 @@ use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 
 /// What one level contributes to a vector at its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// A variable leaf still live: one bit of the index.
     Live,
     /// A summed-out level (a region, a summed leaf or a value level): a
@@ -32,7 +32,7 @@ enum Kind {
     Under,
 }
 
-fn kind(tdd: &Tdd, t: VtreeIdx) -> Kind {
+pub(crate) fn kind(tdd: &Tdd, t: VtreeIdx) -> Kind {
     let level = &tdd.levels[t.idx()];
     if level.is_table() {
         // An own node under a table root has a table-state parent.
@@ -48,7 +48,7 @@ fn kind(tdd: &Tdd, t: VtreeIdx) -> Kind {
 }
 
 /// The live variable leaves under each vtree node.
-fn live_counts(tdd: &Tdd) -> Vec<u32> {
+pub(crate) fn live_counts(tdd: &Tdd) -> Vec<u32> {
     let vtree = &tdd.vtree;
     let mut a = vec![0u32; vtree.num_nodes()];
     for t in vtree.bottomup() {
@@ -214,7 +214,7 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
             }
             (v, nodes)
         }
-        Tabulation::Refused => return Ok(None),
+        Tabulation::Refused(_) => return Ok(None),
         Tabulation::Wide => match tabulate_in::<u128>(tdd, lim, &order, t, a)? {
             Tabulation::Done(Tabled { vecs: v, nodes }) => {
                 let mut words: Vec<u64> = Vec::new();
@@ -224,7 +224,7 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
                 }
                 (words, nodes)
             }
-            Tabulation::Refused | Tabulation::Wide => return Ok(None),
+            Tabulation::Refused(_) | Tabulation::Wide => return Ok(None),
         },
     };
     let n = (words.len() >> a[t.idx()]) as u32;
@@ -232,6 +232,25 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
     lim.reserve_exact(&mut slots, nodes.len())?;
     slots.extend(nodes.iter().map(|node| node.row));
     Ok(Some((TableState { words, slots: n, wide, retired: 0 }, slots)))
+}
+
+/// The function merge's key of the structural levels `order` at and under
+/// `t`: per node of `t`, the index of its vector among the distinct ones,
+/// numbered in order of first appearance.
+pub(crate) fn distinct_rows(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeIdx, a: &[u32]) -> Result<Result<Vec<u32>, Refusal>, OperationError> {
+    let nodes = match tabulate_in::<u64>(tdd, lim, order, t, a)? {
+        Tabulation::Done(tab) => tab.nodes,
+        Tabulation::Refused(why) => return Ok(Err(why)),
+        Tabulation::Wide => match tabulate_in::<u128>(tdd, lim, order, t, a)? {
+            Tabulation::Done(tab) => tab.nodes,
+            Tabulation::Refused(why) => return Ok(Err(why)),
+            Tabulation::Wide => return Ok(Err(Refusal::Overflow)),
+        },
+    };
+    let mut rows: Vec<u32> = Vec::new();
+    lim.reserve_exact(&mut rows, nodes.len())?;
+    rows.extend(nodes.iter().map(|node| node.row));
+    Ok(Ok(rows))
 }
 
 fn word(lim: &Limits, wide: &mut Option<TableLane>, x: u128) -> Result<u64, OperationError> {
@@ -242,7 +261,7 @@ fn word(lim: &Limits, wide: &mut Option<TableLane>, x: u128) -> Result<u64, Oper
 }
 
 /// The structural levels at and under `t`, children before parents.
-fn subtree_levels(tdd: &Tdd, t: VtreeIdx) -> Vec<VtreeIdx> {
+pub(crate) fn subtree_levels(tdd: &Tdd, t: VtreeIdx) -> Vec<VtreeIdx> {
     let mut order = Vec::new();
     let mut stack = vec![t];
     while let Some(u) = stack.pop() {
@@ -262,9 +281,16 @@ enum Tabulation<E> {
     Done(Tabled<E>),
     /// Some value needs more than the entry type.
     Wide,
-    /// An input past `u128`, an entry certainly past it, or a slot of the
-    /// root that denotes zero.
-    Refused,
+    Refused(Refusal),
+}
+
+/// Why a tabulation was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// An input past `u128` or an entry certainly past it.
+    Overflow,
+    /// A node of the root denotes zero.
+    Zero,
 }
 
 /// Bounds on a node's vector, rounded: trusted past [`MARGIN`]. They say
@@ -312,7 +338,7 @@ fn larger(a: f64, b: f64) -> f64 {
 /// `2^32` of them along any chain of sums and products.
 const MARGIN: f64 = 1.0 / (1u64 << 20) as f64;
 
-fn leaf_vector(label: LeafLabel) -> [u128; 2] {
+pub(crate) fn leaf_vector(label: LeafLabel) -> [u128; 2] {
     match label {
         LeafLabel::One => [1, 1],
         LeafLabel::Pos => [0, 1],
@@ -594,7 +620,7 @@ fn row_pass<E: Entry, L: Reader<E>, R: Reader<E>>(
 /// nodes into `out`, and while `products` their vectors, each distinct one
 /// stored once at the root and at a level of [`SHARED_ROWS`] entries or
 /// more (every level in the forced mode). A row whose bound needs more is
-/// computed again. False where the tabulation is refused.
+/// computed again. Returns the refusal, if any.
 #[allow(clippy::too_many_arguments)]
 fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
     lim: &Limits,
@@ -604,7 +630,7 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
     out: &mut Tabled<E>,
     products: &mut bool,
     scratch: &mut Scratch,
-) -> Result<bool, OperationError> {
+) -> Result<Option<Refusal>, OperationError> {
     let mut set = RowSet::new(1 << au);
     let shared = root || level.slot_count() << au >= SHARED_ROWS || forced();
     // Room for every row, touched only as distinct rows fill it.
@@ -642,23 +668,23 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
         }
         let row = if *products { &mut out.vecs[at..at + (1 << au)] } else { &mut [] };
         let mut mode = want;
-        let Some(s) = pass(pairs, counts, row, &mut mode) else { return Ok(false) };
+        let Some(s) = pass(pairs, counts, row, &mut mode) else { return Ok(Some(Refusal::Overflow)) };
         if s.sum.is_nan() {
-            return Ok(false);
+            return Ok(Some(Refusal::Overflow));
         }
         let hi = s.hi.min(s.sum);
         // At most the largest entry: the mean of the row's 2^au.
         let lo = s.sum / spread * (1.0 - MARGIN);
         if trusted && lo >= E::END {
             if lo >= u128::END {
-                return Ok(false);
+                return Ok(Some(Refusal::Overflow));
             }
             mode = Mode::Off;
         }
         // Counts are integers, so a sum of products is 0 exactly when
         // every entry is.
         if root && s.sum == 0.0 {
-            return Ok(false);
+            return Ok(Some(Refusal::Zero));
         }
         let need = if !trusted || larger(s.factor, hi) * (1.0 + MARGIN) >= E::END {
             Mode::Checked
@@ -688,7 +714,7 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
     }
     out.vecs.truncate((set.rows as usize) << au);
     out.vecs.shrink_to_fit();
-    Ok(true)
+    Ok(None)
 }
 
 /// Entries of a level's vectors from which its equal rows are stored once.
@@ -799,14 +825,14 @@ fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeId
         };
         let shape = (au, u == t, trusted);
         let (o, p, s) = (&mut out, &mut products, &mut scratch);
-        let done = match (reader(l), reader(r)) {
+        let refused = match (reader(l), reader(r)) {
             (Read::Rows(x), Read::Rows(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
             (Read::Rows(x), Read::Scalars(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
             (Read::Scalars(x), Read::Rows(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
             (Read::Scalars(x), Read::Scalars(z)) => tabulate_level::<E, _, _>(lim, level, (&x, &z), shape, o, p, s)?,
         };
-        if !done {
-            return Ok(Tabulation::Refused);
+        if let Some(why) = refused {
+            return Ok(Tabulation::Refused(why));
         }
         // The children's vectors are read by this level alone.
         for c in [l, r] {

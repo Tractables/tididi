@@ -1,4 +1,4 @@
-use super::{kind, leaf_vector, summed_count, Kind};
+use crate::diagram::tdd::tables::{kind, leaf_vector, Kind, Scalars};
 use crate::diagram::{ChildDecoder, LeafLabel, Tdd};
 use crate::value::CountRead;
 use crate::vtree::VtreeIdx;
@@ -18,6 +18,7 @@ fn live_leaves(tdd: &Tdd, t: VtreeIdx, out: &mut Vec<VtreeIdx>) {
             live_leaves(tdd, l, out);
             live_leaves(tdd, r, out);
         }
+        Kind::Root | Kind::Under => unreachable!("no table under a merge root"),
     }
 }
 
@@ -37,8 +38,9 @@ fn value(tdd: &Tdd, u: VtreeIdx, node: usize, bit: &HashMap<VtreeIdx, bool>, mem
         };
         let mut side = |c: VtreeIdx, s| match kind(tdd, c) {
             Kind::Live => leaf_vector(LeafLabel::from_idx(ChildDecoder::structural().node(s).idx()))[usize::from(bit[&c])],
-            Kind::Summed => summed_count(tdd, c, s).expect("a checked root's counts fit"),
+            Kind::Summed => Scalars::of(tdd, c).count(s).expect("a checked root's counts fit"),
             Kind::Structural => value(tdd, c, ChildDecoder::structural().node(s).idx(), bit, memo),
+            Kind::Root | Kind::Under => unreachable!("no table under a merge root"),
         };
         total += c * side(l, pair.left) * side(r, pair.right);
     }
