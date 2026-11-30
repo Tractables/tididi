@@ -492,6 +492,10 @@ trait Reader<E: Entry> {
     fn read(&self, side: EncodedChildRef) -> Option<(Val<E>, Bound)>;
     /// The vector of node `n`.
     fn row(&self, n: usize) -> &[E];
+    /// The entries of a value `read` names, and the number of distinct
+    /// rows; for a summed level, one entry and no rows.
+    fn width(&self) -> usize;
+    fn rows(&self) -> usize;
 }
 
 /// A child level read as rows of `2^a` entries: a variable leaf's labels, a
@@ -537,6 +541,15 @@ impl<E: Entry> Reader<E> for Rows<'_, E> {
     fn row(&self, n: usize) -> &[E] {
         &self.vecs[n << self.a..(n + 1) << self.a]
     }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        1 << self.a
+    }
+
+    fn rows(&self) -> usize {
+        self.vecs.len() >> self.a
+    }
 }
 
 impl<E: Entry> Reader<E> for Scalars<'_> {
@@ -549,6 +562,15 @@ impl<E: Entry> Reader<E> for Scalars<'_> {
 
     fn row(&self, _: usize) -> &[E] {
         unreachable!("a summed side is a count")
+    }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        1
+    }
+
+    fn rows(&self) -> usize {
+        0
     }
 }
 
@@ -667,7 +689,7 @@ fn row_pass<E: Entry, L: Reader<E>, R: Reader<E>>(
 /// the processor has them: the products' 32-bit multiplies then run four
 /// to an instruction, not two.
 #[allow(clippy::too_many_arguments)]
-fn tabulate_level_isa<E: Entry, L: Reader<E>, R: Reader<E>>(
+fn tabulate_level_isa<E: Entry, L: Reader<E>, R: Reader<E>, const GATHER: bool>(
     lim: &Limits,
     level: &TddLevel,
     sides: (&L, &R),
@@ -680,16 +702,16 @@ fn tabulate_level_isa<E: Entry, L: Reader<E>, R: Reader<E>>(
     if let Some(avx2) = Avx2::detect() {
         // Safety: an `Avx2` exists only where the processor has the
         // features `avx2_tabulate_level` enables.
-        return unsafe { avx2_tabulate_level(avx2, lim, level, sides, shape, out, products, scratch) };
+        return unsafe { avx2_tabulate_level::<E, L, R, GATHER>(avx2, lim, level, sides, shape, out, products, scratch) };
     }
-    tabulate_level(lim, level, sides, shape, out, products, scratch)
+    tabulate_level::<E, L, R, GATHER>(lim, level, sides, shape, out, products, scratch)
 }
 
 avx2_fn! {
     /// [`tabulate_level`] compiled with [`avx2_fn`]'s features.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn avx2_tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
+    fn avx2_tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>, const GATHER: bool>(
         _avx2: Avx2,
         lim: &Limits,
         level: &TddLevel,
@@ -699,9 +721,118 @@ avx2_fn! {
         products: &mut bool,
         scratch: &mut Scratch,
     ) -> Result<Option<Refusal>, OperationError> {
-        tabulate_level(lim, level, sides, shape, out, products, scratch)
+        tabulate_level::<E, L, R, GATHER>(lim, level, sides, shape, out, products, scratch)
     }
 }
+
+/// A row's pairs gathered by their right side: per right row met, the sum
+/// of `c * x` over its pairs, so the row costs one outer product a distinct
+/// right side, not one a pair.
+struct Groups<E> {
+    /// Per row of the right child, its group in the row under way, or
+    /// `u32::MAX`.
+    of: Vec<u32>,
+    /// Per group, its right row and a bound on its sum's entries.
+    zs: Vec<(u32, f64)>,
+    acc: Vec<E>,
+    /// Pairs and groups so far on the level, which stops gathering where
+    /// right sides seldom repeat.
+    pairs: u64,
+    groups: u64,
+}
+
+impl<E: Entry> Groups<E> {
+    fn new(lim: &Limits, rows: usize) -> Result<Self, OperationError> {
+        let mut of = Vec::new();
+        lim.try_resize(&mut of, rows, u32::MAX)?;
+        Ok(Groups { of, zs: Vec::new(), acc: Vec::new(), pairs: 0, groups: 0 })
+    }
+
+    /// Whether a row of `pairs` pairs is gathered: one of two or more, on
+    /// a level where four pairs share a right side on average (judged
+    /// after its first 512 pairs). Measured on model counting, gathering
+    /// costs more than it saves where they share less.
+    fn pays(&self, pairs: usize) -> bool {
+        pairs >= 2 && (self.pairs < 512 || 4 * self.groups <= self.pairs)
+    }
+}
+
+/// [`row_pass`] for a right side read as rows, gathered by right row
+/// ([`Groups`]), in mode `Narrow` or `Wide`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn row_pass_grouped<E: Entry, L: Reader<E>, R: Reader<E>>(
+    pairs: &[ChildPair],
+    counts: Option<&[PairCount]>,
+    column: Option<&CountColumn>,
+    (l, r): (&L, &R),
+    counted: bool,
+    row: &mut [E],
+    mode: &mut Mode,
+    g: &mut Groups<E>,
+) -> Option<RowSum> {
+    let mut s = RowSum::default();
+    let wl = l.width();
+    for (k, p) in pairs.iter().enumerate() {
+        let w = if counted { counts.map_or(1, |cs| cs[k]) } else { 1 };
+        let c = if w < WIDE { u128::from(w) } else { wide_coefficient(column, w)? };
+        let (x, bx) = l.read(p.left)?;
+        let (z, bz) = r.read(p.right)?;
+        let cf = to_f64(c);
+        s.sum += cf * bx.sum * bz.sum;
+        s.hi += cf * bx.hi * bz.hi;
+        s.factor = larger(s.factor, cf * larger(bx.hi, bz.hi));
+        if *mode == Mode::Off {
+            continue;
+        }
+        let ox;
+        let xs: &[E] = match x {
+            Val::Node(n) => l.row(n),
+            Val::One(e) => {
+                ox = e;
+                std::slice::from_ref(&ox)
+            }
+            Val::Past => {
+                *mode = Mode::Off;
+                continue;
+            }
+        };
+        let Val::Node(zn) = z else { unreachable!("a right side read as rows") };
+        let Some(ce) = E::of(c) else {
+            *mode = Mode::Off;
+            continue;
+        };
+        let mut gi = g.of[zn] as usize;
+        if gi == u32::MAX as usize {
+            gi = g.zs.len();
+            g.of[zn] = gi as u32;
+            g.zs.push((zn as u32, 0.0));
+            g.acc.resize(g.acc.len() + wl, E::default());
+        }
+        g.zs[gi].1 += cf * bx.hi;
+        let acc = &mut g.acc[gi * wl..(gi + 1) * wl];
+        if *mode == Mode::Narrow { axpy::<E, true>(acc, xs, ce) } else { axpy::<E, false>(acc, xs, ce) }
+    }
+    g.pairs += pairs.len() as u64;
+    g.groups += g.zs.len() as u64;
+    for (gi, &(zn, hi)) in g.zs.iter().enumerate() {
+        g.of[zn as usize] = u32::MAX;
+        if *mode == Mode::Off {
+            continue;
+        }
+        let (t, z) = (&g.acc[gi * wl..(gi + 1) * wl], r.row(zn as usize));
+        // Narrow needs each sum under 2^32 as well; Wide wraps exactly.
+        if *mode == Mode::Narrow && hi * (1.0 + MARGIN) < 4294967296.0 {
+            outer::<E, true>(row, t, z, E::ONE);
+        } else {
+            outer::<E, false>(row, t, z, E::ONE);
+        }
+    }
+    g.zs.clear();
+    g.acc.clear();
+    Some(s)
+}
+
 
 /// The rows of `level`, each in the arithmetic the row before needed: its
 /// nodes into `out`, and while `products` their vectors, each distinct one
@@ -710,7 +841,7 @@ avx2_fn! {
 /// computed again. Returns the refusal, if any.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
+fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>, const GATHER: bool>(
     lim: &Limits,
     level: &TddLevel,
     sides: (&L, &R),
@@ -730,8 +861,16 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
     let nodes = stored.map_or(&[][..], |s| s.nodes());
     let spread = f64::from(au).exp2();
     let mut prev = Mode::Narrow;
+    let mut groups = Groups::<E>::new(lim, if GATHER && *products { sides.1.rows() } else { 0 })?;
     let pass = |pairs: &[ChildPair], counts: Option<&[PairCount]>, row: &mut [E], mode: &mut Mode| {
         if column.is_some() { row_pass(pairs, counts, column, sides, true, row, mode) } else { row_pass(pairs, counts, column, sides, false, row, mode) }
+    };
+    let gathered = |pairs: &[ChildPair], counts: Option<&[PairCount]>, row: &mut [E], mode: &mut Mode, g: &mut Groups<E>| {
+        if column.is_some() {
+            row_pass_grouped(pairs, counts, column, sides, true, row, mode, g)
+        } else {
+            row_pass_grouped(pairs, counts, column, sides, false, row, mode, g)
+        }
     };
     for i in 0..level.slot_count() {
         let (pairs, counts) = match (stored, nodes.get(i)) {
@@ -756,7 +895,9 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
         }
         let row = if *products { &mut out.vecs[at..at + (1 << au)] } else { &mut [] };
         let mut mode = want;
-        let Some(s) = pass(pairs, counts, row, &mut mode) else { return Ok(Some(Refusal::Overflow)) };
+        let gather = GATHER && matches!(mode, Mode::Narrow | Mode::Wide) && groups.pays(pairs.len());
+        let s = if gather { gathered(pairs, counts, row, &mut mode, &mut groups) } else { pass(pairs, counts, row, &mut mode) };
+        let Some(s) = s else { return Ok(Some(Refusal::Overflow)) };
         if s.sum.is_nan() {
             return Ok(Some(Refusal::Overflow));
         }
@@ -784,7 +925,11 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
         if mode != Mode::Off && need > want {
             row.fill(E::default());
             mode = need;
-            pass(pairs, counts, row, &mut mode);
+            if GATHER && matches!(mode, Mode::Narrow | Mode::Wide) && groups.pays(pairs.len()) {
+                gathered(pairs, counts, row, &mut mode, &mut groups);
+            } else {
+                pass(pairs, counts, row, &mut mode);
+            }
         }
         let row = if mode == Mode::Off {
             *products = false;
@@ -809,6 +954,11 @@ fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
 /// Below it, hashing the rows costs more than the memory is worth; the
 /// bar is a choice, a quarter of the largest level seen (`2^28` entries).
 const SHARED_ROWS: usize = 1 << 26;
+
+/// The narrowest level whose rows gather their pairs by right side
+/// ([`Groups`]) where the sides repeat; below it, measured on model
+/// counting, the products are too few to pay for gathering.
+const GATHER_AU: u32 = 6;
 
 /// The distinct rows of a level as its pass writes them, row `k` at
 /// `k * width` of the level's vector: an open-addressing table of cells
@@ -929,10 +1079,11 @@ fn tabulate_in<E: Entry>(
         let shape = (au, u == t, trusted);
         let (o, p, s) = (&mut out, &mut products, &mut scratch);
         let refused = match (reader(l), reader(r)) {
-            (Read::Rows(x), Read::Rows(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Rows(x), Read::Scalars(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Scalars(x), Read::Rows(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Scalars(x), Read::Scalars(z)) => tabulate_level_isa::<E, _, _>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Rows(x), Read::Rows(z)) if au >= GATHER_AU => tabulate_level_isa::<E, _, _, true>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Rows(x), Read::Rows(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Rows(x), Read::Scalars(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Scalars(x), Read::Rows(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Scalars(x), Read::Scalars(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
         };
         if let Some(why) = refused {
             return Ok(Tabulation::Refused(why));
