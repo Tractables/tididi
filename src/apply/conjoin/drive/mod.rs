@@ -114,7 +114,7 @@ fn sweep_levels(
         }
         in_chain.sort_unstable();
     }
-    let mut order = spine::Order::new(lim, cone.built.len(), &spine, &chains)?;
+    let mut order = spine::Order::new(cone.built.len(), &spine);
     let mut next = order.next().map(|k| (k, cone.built[k]));
     // The free levels counted are those under the highest level built so
     // far, where the spine's order builds a level under one it built.

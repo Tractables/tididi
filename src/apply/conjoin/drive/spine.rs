@@ -132,10 +132,6 @@ pub(super) struct Chain {
     /// The parent's other child, where it is built before the chain and its
     /// dead cells kill the products that read them.
     pub(super) sibling: Option<VtreeIdx>,
-    /// Whether the chain is built just before its parent rather than in the
-    /// cone's order: not under a spine level, which is built after every
-    /// level off the spine.
-    pub(super) deferred: bool,
     pub(super) cells: u64,
 }
 
@@ -147,7 +143,9 @@ fn position(vtree: &crate::vtree::Vtree, built: &[VtreeIdx], c: VtreeIdx) -> Opt
 
 /// The sweep's chains, by parent position; none where no operand passes.
 /// A pass level where the passing operand has one node is in none: the
-/// identity and carry routes of `take_pass_level` take it whole.
+/// identity and carry routes of `take_pass_level` take it whole. Unless
+/// every pass is forced, only chains whose sibling the cone's order builds
+/// first and whose cells could pay for a mark.
 ///
 /// # Errors
 ///
@@ -167,38 +165,42 @@ pub(super) fn chains(
     let (vtree, cone) = (sweep.vtree, run.cone);
     let lim = eng.limits();
     let cells = |t: VtreeIdx| (run.f_widths[t.idx()] as u64).saturating_mul(run.g_widths[t.idx()] as u64);
+    let built = |c: VtreeIdx| !vtree.node(c).is_leaf() && !cone.free_at(c.idx());
     // A chain level, and its passed child where one operand passes.
     let link = |c: VtreeIdx| -> Option<Option<VtreeIdx>> {
         let at = c.idx();
         if vtree.node(c).is_leaf() {
             return None;
         }
-        position(vtree, cone.built, c)?;
-        match (f.passes(at), g.passes(at)) {
-            (true, true) => Some(None),
-            (false, false) => None,
+        let below = match (f.passes(at), g.passes(at)) {
+            (true, true) => None,
+            (false, false) => return None,
             (pass_f, _) => {
                 let (passing, wp) = if pass_f { (f, run.f_widths[at]) } else { (g, run.g_widths[at]) };
+                if wp <= 1 {
+                    return None;
+                }
                 let (left, right) = vtree.children(c);
-                (wp > 1).then_some(Some(if passing.is_free(left.idx()) { right } else { left }))
+                Some(if passing.is_free(left.idx()) { right } else { left })
             }
-        }
+        };
+        built(c).then_some(below)
     };
     let stores = |op: &Held<'_>, at: usize| !op.passes(at) && !op.level(at).is_marginal();
     let forced = crate::apply::conjoin::wanted_forced();
+    let mut walked = Vec::new();
     for (k, &t) in cone.built.iter().enumerate() {
         if vtree.node(t).is_leaf() || !stores(f, t.idx()) || !stores(g, t.idx()) {
             continue;
         }
-        let first = chains.len();
         let (left, right) = vtree.children(t);
         for top in [left, right] {
             let Some(mut below) = link(top) else { continue };
-            let mut levels = Vec::new();
+            walked.clear();
             let mut u = top;
             let mut sum = 0u64;
             loop {
-                lim.try_push(&mut levels, position(vtree, cone.built, u).expect("a chain level is built"))?;
+                lim.try_push(&mut walked, u)?;
                 sum = sum.saturating_add(cells(u));
                 match below.and_then(|c| Some((c, link(c)?))) {
                     Some((c, next)) => (u, below) = (c, next),
@@ -208,67 +210,39 @@ pub(super) fn chains(
             if sum < CHAIN_MIN_CELLS && !forced {
                 continue;
             }
-            let deferred = spine.binary_search(&k).is_err();
+            // The sibling's dead cells are read where the cone's order
+            // builds it before the chain, as it does a right sibling.
             let sibling = if top == left { right } else { left };
-            let sibling = (deferred && !vtree.node(sibling).is_leaf()).then_some(sibling);
-            lim.try_push(&mut chains, Chain { levels, parent: k, sibling, deferred, cells: sum })?;
-        }
-        // Two chains under one parent: the smaller first, marked without
-        // kills, the other with its kills.
-        if chains.len() == first + 2 {
-            if chains[first + 1].cells < chains[first].cells {
-                chains.swap(first, first + 1);
+            let sibling = (spine.binary_search(&k).is_err() && built(sibling) && vtree.topo_pos(sibling) < vtree.topo_pos(u))
+                .then_some(sibling);
+            if !forced && !sibling.is_some_and(|_| super::wanted::might_pay(run, (t, top), sum)) {
+                continue;
             }
-            chains[first].sibling = None;
+            let mut levels = Vec::new();
+            lim.reserve(&mut levels, walked.len())?;
+            levels.extend(walked.iter().map_while(|&u| position(vtree, cone.built, u)));
+            debug_assert_eq!(levels.len(), walked.len(), "a chain level under level {} is not built", t.idx());
+            if levels.len() == walked.len() {
+                lim.try_push(&mut chains, Chain { levels, parent: k, sibling, cells: sum })?;
+            }
         }
     }
     Ok(chains)
 }
 
 /// The positions of `built` in the order the sweep builds them: those off
-/// the spine in their order, each deferred chain bottom-up just before its
-/// parent, then the spine's, bottom-up.
+/// the spine in their order, then the spine's, bottom-up.
 pub(super) struct Order<'s> {
     len: usize,
     spine: &'s [usize],
     k: usize,
     skipped: usize,
     climbed: usize,
-    /// The whole order, where a chain is deferred.
-    listed: Vec<usize>,
 }
 
 impl<'s> Order<'s> {
-    pub(super) fn new(
-        lim: &crate::limits::Limits,
-        len: usize,
-        spine: &'s [usize],
-        chains: &[Chain],
-    ) -> Result<Self, OperationError> {
-        let mut listed = Vec::new();
-        if chains.iter().any(|c| c.deferred) {
-            let mut skip = Vec::new();
-            lim.try_resize(&mut skip, len, false)?;
-            for &k in spine.iter().chain(chains.iter().filter(|c| c.deferred).flat_map(|c| &c.levels)) {
-                skip[k] = true;
-            }
-            lim.reserve(&mut listed, len)?;
-            let mut at = 0;
-            for (k, &skipped) in skip.iter().enumerate() {
-                while let Some(chain) = chains.get(at).filter(|c| c.parent <= k) {
-                    if chain.deferred && chain.parent == k {
-                        listed.extend(chain.levels.iter().rev());
-                    }
-                    at += 1;
-                }
-                if !skipped {
-                    listed.push(k);
-                }
-            }
-            listed.extend_from_slice(spine);
-            listed.reverse();
-        }
-        Ok(Order { len, spine, k: 0, skipped: 0, climbed: 0, listed })
+    pub(super) fn new(len: usize, spine: &'s [usize]) -> Self {
+        Order { len, spine, k: 0, skipped: 0, climbed: 0 }
     }
 }
 
@@ -276,13 +250,6 @@ impl Iterator for Order<'_> {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        if self.len == 0 {
-            return None;
-        }
-        if !self.listed.is_empty() || self.k == usize::MAX {
-            self.k = usize::MAX;
-            return self.listed.pop();
-        }
         while self.k < self.len {
             let k = self.k;
             self.k += 1;

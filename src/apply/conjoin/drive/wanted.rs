@@ -341,13 +341,24 @@ pub(super) fn find(
 /// Instructions a cell of a chain level costs built whole: the pass route,
 /// the finish and the meter's census, read on bn_115's pass levels.
 const C_KEPT_CELL: f64 = 30.0;
+/// Instructions a word or a pair the mark reads to class a parent's rows.
+const C_WORD: f64 = 2.0;
+/// The largest share of a chain level's cells built on its set; the level
+/// over it and those below it are built whole. Over it, the parent's
+/// inversion of the level's product list falls back to scattering it into
+/// the whole grid (`Products::invert_columns`), and the cells spared pay
+/// for neither that nor the mark.
+const KEPT_SHARE: f64 = 0.25;
 
 /// The wanted cells of `chain`'s levels, top-down, `None` where a level is
 /// built whole: the top's are the cells its parent reads beside a live cell
 /// of the chain's sibling, and each level's below are those its wanted
-/// cells read. Found where the cells they spare pay for the marks, and
-/// whatever the price where the chain built whole could carry the pairs in
-/// flight past the armed pair floor.
+/// cells read. Found where the top's are predicted to be at most
+/// [`KEPT_SHARE`] of its cells, and the cells spared pay for the top's mark
+/// or the chain built whole could carry the pairs in flight past the armed
+/// pair floor; each level
+/// from the first whose set holds over [`KEPT_SHARE`] of its cells down is
+/// built whole.
 ///
 /// # Errors
 ///
@@ -368,45 +379,68 @@ pub(super) fn find_chain(
     sets.extend(chain.levels.iter().map(|_| None));
     let (t, top) = (built[chain.parent], built[chain.levels[0]]);
     let s = chain.sibling.and_then(|_| side_level(run, f, g, sweep, t, top));
-    let whole: u64 = chain.levels.iter().map(|&k| {
-        let at = built[k].idx();
-        let (fw, gw) = (run.f_widths[at] as u64, run.g_widths[at] as u64);
-        match (f.passes(at), g.passes(at)) {
-            (true, false) => fw.saturating_mul(g.level(at).pairs_bound() as u64),
-            (false, true) => gw.saturating_mul(f.level(at).pairs_bound() as u64),
-            _ => fw.saturating_mul(gw),
-        }
-    }).fold(0, u64::saturating_add);
-    if !crate::apply::conjoin::wanted_forced() && !lim.pairs_reach_floor(whole) {
-        let live = s.map_or(1.0, |s| live_share(run, s));
-        let lines = (run.f_widths[t.idx()] + run.g_widths[t.idx()] + run.f_widths[top.idx()] + run.g_widths[top.idx()]) as f64;
-        let cells = run.f_widths[top.idx()] as f64 * run.g_widths[top.idx()] as f64;
-        let cost = C_LINE * lines + C_CELL * live * cells;
-        if C_KEPT_CELL * chain.cells as f64 * (1.0 - live) <= 2.0 * cost {
+    let forced = crate::apply::conjoin::wanted_forced();
+    if !forced {
+        let Some(s) = s else { return Ok(sets) };
+        let (ti, xi) = (t.idx(), top.idx());
+        let (fw, gw) = (run.f_widths[xi] as f64, run.g_widths[xi] as f64);
+        let lines = (run.f_widths[ti] + run.g_widths[ti]) as f64 + fw + gw;
+        let (pf, pg) = (f.level(ti).pairs_bound() as f64, g.level(ti).pairs_bound() as f64);
+        // A top cell is wanted unless every parent product reading it has a
+        // dead sibling cell; it is read about (pf / fw) * (pg / gw) times.
+        let reads = (pf / fw.max(1.0)) * (pg / gw.max(1.0));
+        let share = 1.0 - (1.0 - live_share(run, s)).powf(reads.max(1.0));
+        // The mark ORs a child row into the top's per parent pair, and per
+        // side row class walks the parent's g pairs and the row's words.
+        let words = (gw / 64.0).ceil();
+        let classes = pf.min(run.f_widths[s.idx()] as f64);
+        let cost = C_LINE * lines + C_CELL * share * fw * gw + C_WORD * (pf * words + classes * (pg + words));
+        let pays = C_KEPT_CELL * chain.cells as f64 * (1.0 - share) > 2.0 * cost;
+        if share > KEPT_SHARE || !pays && !lim.pairs_reach_floor(whole_pairs(run, f, g, chain)) {
             return Ok(sets);
         }
     }
     let side = s.map(|s| Side::read(lim, run, s)).transpose()?;
     let mut wanted = mark(eng, run, f, g, sweep, (t, top), &Wanted::every(0), side.as_ref())?;
     drop(side);
-    if wanted.every {
-        return Ok(sets);
-    }
     for i in 0..chain.levels.len() {
         let u = built[chain.levels[i]];
+        let cells = run.f_widths[u.idx()] as f64 * run.g_widths[u.idx()] as f64;
+        if wanted.every || !forced && wanted.cells as f64 > KEPT_SHARE * cells {
+            break;
+        }
         let next = match chain.levels.get(i + 1) {
             Some(&k) => Some(mark(eng, run, f, g, sweep, (u, built[k]), &wanted, None)?),
             None => None,
         };
-        if !wanted.every {
-            sets[i] = Some(wanted);
-        }
+        sets[i] = Some(wanted);
         match next {
             Some(n) => wanted = n,
             None => break,
         }
     }
     Ok(sets)
+}
+
+/// Whether a chain of `cells` under `t`, its top `top`, could pay for the
+/// top's mark were none of its cells wanted.
+pub(super) fn might_pay(run: &ApplyRun, (t, top): (VtreeIdx, VtreeIdx), cells: u64) -> bool {
+    let (t, top) = (t.idx(), top.idx());
+    let lines = run.f_widths[t] + run.g_widths[t] + run.f_widths[top] + run.g_widths[top];
+    C_KEPT_CELL * cells as f64 > 2.0 * C_LINE * lines as f64
+}
+
+/// The pairs `chain`'s levels hold built whole.
+fn whole_pairs(run: &ApplyRun, f: &Held<'_>, g: &Held<'_>, chain: &super::spine::Chain) -> u64 {
+    chain.levels.iter().map(|&k| {
+        let at = run.cone.built[k].idx();
+        let (fw, gw) = (run.f_widths[at] as u64, run.g_widths[at] as u64);
+        match (f.passes(at), g.passes(at)) {
+            (true, false) => fw.saturating_mul(g.level(at).pairs_bound() as u64),
+            (false, true) => gw.saturating_mul(f.level(at).pairs_bound() as u64),
+            _ => fw.saturating_mul(gw),
+        }
+    }).fold(0, u64::saturating_add)
 }
 
 /// The live share of the side of spine level `t` beside its spine child
