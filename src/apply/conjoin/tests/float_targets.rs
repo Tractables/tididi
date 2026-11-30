@@ -218,6 +218,12 @@ fn row_sums_match_the_cell_sums_bit_for_bit() {
     assert!(LANE_BLOCKS.with(std::cell::Cell::get) > 0, "the walks summed no block of rows");
     let [runs, cells] = ROW_READS.with(std::cell::Cell::get);
     assert!(runs > 0 && cells > 0, "child rows read as runs {runs}, a cell at a time {cells}");
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::isa::Avx2::detect().is_some() {
+        let short = super::AVX2_SHORT_BLOCKS.with(std::cell::Cell::get);
+        let gathered = super::GATHERED_READS.with(std::cell::Cell::get);
+        assert!(short > 0 && gathered > 0, "blocks of two or three pairs with avx2 {short}, gathered reads {gathered}");
+    }
 }
 
 /// [`row_sums_match_the_cell_sums_bit_for_bit`] on two small formulas over

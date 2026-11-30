@@ -59,6 +59,20 @@ fn note_row_read(_run: bool) {}
 #[inline(always)]
 fn note_flush_run(_refold: bool, _polled: bool) {}
 
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+use crate::apply::conjoin::tests::{note_avx2_block, note_gathered_read};
+
+#[cfg(all(not(test), target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+fn note_avx2_block(_pairs: usize) {}
+
+#[cfg(all(not(test), target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+fn note_gathered_read() {}
+
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+mod tests;
+
 /// `$body` compiled twice, with the constant `$name` true where `$flag`
 /// holds and false where it does not: a flag a row loop tests per pair is
 /// a const parameter of a copy of the loop.
@@ -1372,8 +1386,10 @@ const NO_SLOT: u32 = u32::MAX;
 /// A child side's grid rows read as the floats [`sum_row`] multiplies, a
 /// slot a row: one float for each column of the child's grid, and one
 /// past them that a [`DEAD_COLUMN`] reads. A cell holding no node reads
-/// zero, which adds nothing to a sum of nonnegative floats, and is marked
-/// dead. Where the level's f pairs come back to child rows they have left
+/// -0.0, which adds nothing to a sum of nonnegative floats, and is marked
+/// dead; no other float has its sign bit set, so the sign is the mark
+/// ([`avx2_add_pairs`] reads it so), and every writer of `vals` keeps the
+/// two together. Where the level's f pairs come back to child rows they have left
 /// ([`value_rows`]), the rows read first keep a slot of their own for the
 /// level, as many as it has room for; the last slots, one for each f pair
 /// of a [`BLOCK`] or one, hold the other rows read last. A side that carries
@@ -1414,7 +1430,8 @@ struct ValueSide<'b> {
     marks: &'b mut [u8],
 }
 
-/// A child row as a [`ValueSide`] holds it.
+/// A child row as a [`ValueSide`] holds it: a float's sign bit is set
+/// where its mark is.
 #[derive(Clone, Copy)]
 struct RowFloats<'r> {
     vals: &'r [f64],
@@ -1609,8 +1626,11 @@ impl<'b> ValueSide<'b> {
             }
         } else if let Some((floats, by)) = run {
             for (v, &x) in vals[..n].iter_mut().zip(floats) {
-                *v = (x * by).abs();
+                *v = x * by;
             }
+            // A plain column holds no float with its sign bit set
+            // (`Offsets::neg`).
+            debug_assert!(vals[..n].iter().all(|f| f.is_sign_positive()), "a factor's sign bit set");
             dead[..n].fill(0);
             if stats {
                 for &f in &vals[..n] {
@@ -1629,7 +1649,8 @@ impl<'b> ValueSide<'b> {
                 } else {
                     sum.left_factor(c)
                 };
-                let f = x.map_or(-0.0, f64::abs);
+                debug_assert!(x.is_none_or(f64::is_sign_positive), "a factor's sign bit set");
+                let f = x.unwrap_or(-0.0);
                 *v = f;
                 *d = u8::from(x.is_none());
                 any |= *d;
@@ -1678,7 +1699,6 @@ avx2_fn! {
         while q + 4 <= n {
             // Safety: `q + 4 <= n`.
             let c = unsafe { _mm_loadu_si128(cells.as_ptr().add(q).cast()) };
-            // Unsigned `c < len` as a signed compare of both halves flipped.
             let live = _mm_and_si128(
                 _mm_cmpgt_epi32(len, _mm_xor_si128(c, flip)),
                 _mm_cmpeq_epi32(_mm_and_si128(c, inline), _mm_setzero_si128()),
@@ -1687,7 +1707,8 @@ avx2_fn! {
             // Safety: the gather reads only the live lanes, each below
             // `f.vals.len()`.
             let x = unsafe { _mm256_mask_i32gather_pd::<8>(neg0, f.vals.as_ptr(), c, mask) };
-            let x = _mm256_blendv_pd(neg0, _mm256_andnot_pd(neg0, _mm256_mul_pd(x, by)), mask);
+            let x = _mm256_blendv_pd(neg0, _mm256_mul_pd(x, by), mask);
+            debug_assert_eq!(_mm256_movemask_pd(_mm256_and_pd(x, mask)), 0, "a factor's sign bit set");
             let d = SPREAD[(!_mm256_movemask_pd(mask) & 15) as usize];
             // Safety: `q + 4 <= n <= vals.len(), dead.len()`.
             unsafe {
@@ -1698,8 +1719,9 @@ avx2_fn! {
             q += 4;
         }
         for ((&c, v), d) in cells[q..].iter().zip(&mut vals[q..n]).zip(&mut dead[q..n]) {
-            let x = if c & f.inline == 0 { f.vals.get(c as usize) } else { None };
-            *v = x.map_or(-0.0, |&x| (x * f.by).abs());
+            let x = f.get(c);
+            debug_assert!(x.is_none_or(f64::is_sign_positive), "a factor's sign bit set");
+            *v = x.unwrap_or(-0.0);
             *d = u8::from(x.is_none());
             any |= u32::from(*d);
         }
@@ -2729,9 +2751,9 @@ trait Isa: Copy {
     fn leaves(self) -> Leaves;
 
     /// The factors `f` names for `cells` into `vals`, a dead cell's as -0.0
-    /// and marked in `dead`, as [`ValueSide::read`] reads each cell, and 1
-    /// where a cell is dead; `None` where this instruction set reads them
-    /// no faster than one at a time.
+    /// and marked in `dead`, as [`ValueSide::read`] reads each cell, and
+    /// whether any cell is dead, as 1 or 0; `None` where this instruction
+    /// set reads them no faster than one at a time.
     fn read_cells(self, cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8>;
 
     /// [`add_block`] of `N` f pairs, [`add_values`] of one, compiled for
@@ -2953,9 +2975,12 @@ impl Isa for Avx2 {
 
     #[inline(always)]
     fn read_cells(self, cells: &[u32], f: Factors<'_>, vals: &mut [f64], dead: &mut [u8]) -> Option<u8> {
-        // Safety: an `Avx2` exists only where the processor has the
-        // features `avx2_read_cells` enables.
-        (f.vals.len() <= i32::MAX as usize).then(|| unsafe { avx2_read_cells(self, cells, f, vals, dead) })
+        (f.vals.len() <= i32::MAX as usize).then(|| {
+            note_gathered_read();
+            // Safety: an `Avx2` exists only where the processor has the
+            // features `avx2_read_cells` enables.
+            unsafe { avx2_read_cells(self, cells, f, vals, dead) }
+        })
     }
 
     /// Whether a cell is dead is read off its float's sign, so `track` is
@@ -2968,6 +2993,7 @@ impl Isa for Avx2 {
         ones: &[ChildPair],
         (l, r): ([RowFloats<'_>; N], [RowFloats<'_>; N]),
     ) {
+        note_avx2_block(N);
         // Safety: an `Avx2` exists only where the processor has the
         // features `avx2_add_pairs` enables.
         by_flag!(check, |CHECK| unsafe {
@@ -2998,8 +3024,8 @@ const SPREAD: [u32; 16] = {
 avx2_fn! {
     /// [`add_block`] of `N` f pairs four columns at a time, each column's
     /// products added in the pairs' order: the floats of four columns
-    /// gathered from each pair's rows. A pair is live where neither float
-    /// is negative ([`ValueSide::read`] writes a dead cell as -0.0).
+    /// loaded from each pair's rows. A pair is live where neither float
+    /// has its sign bit set ([`ValueSide`]).
     #[inline]
     fn avx2_add_pairs<const CHECK: bool, const N: usize, S: RowSum>(
         sums: &mut [f64],
@@ -3013,6 +3039,7 @@ avx2_fn! {
         assert!(sums.len() >= width && flags.len() >= width);
         let (sl, sr) = (l[0].vals.len() - 1, r[0].vals.len() - 1);
         assert!(sl <= i32::MAX as usize && sr <= i32::MAX as usize);
+        debug_assert!(l.iter().all(|x| x.vals.len() == sl + 1) && r.iter().all(|x| x.vals.len() == sr + 1));
         let top = _mm256_setr_epi32(sl as i32, sr as i32, sl as i32, sr as i32, sl as i32, sr as i32, sl as i32, sr as i32);
         let apart = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
         let (lv, rv) = (l.map(|x| x.vals.as_ptr()), r.map(|x| x.vals.as_ptr()));
@@ -3053,6 +3080,8 @@ avx2_fn! {
                 acc = _mm256_add_pd(acc, p);
                 dead = _mm256_and_pd(dead, _mm256_or_pd(a, b));
                 if CHECK {
+                    // `CheckedProducts::times` on four lanes: a change to
+                    // either is made to both.
                     let normal = _mm256_and_pd(
                         _mm256_cmp_pd::<_CMP_GT_OQ>(p, least),
                         _mm256_cmp_pd::<_CMP_LT_OQ>(p, inf),
@@ -4195,6 +4224,10 @@ fn add_block<const TRACK: bool, const CHECK: bool, const N: usize, S: RowSum>(
     r: [RowFloats<'_>; N],
 ) {
     let (sl, sr) = (l[0].vals.len() - 1, r[0].vals.len() - 1);
+    debug_assert!(
+        l.iter().all(|x| x.vals.len() == sl + 1 && x.dead.len() == sl + 1)
+            && r.iter().all(|x| x.vals.len() == sr + 1 && x.dead.len() == sr + 1)
+    );
     let (lv, rv) = (l.map(|x| x.vals), r.map(|x| x.vals));
     let (ld, rd) = (l.map(|x| x.dead), r.map(|x| x.dead));
     for ((s, f), q) in sums.iter_mut().zip(flags.iter_mut()).zip(ones) {

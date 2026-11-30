@@ -258,6 +258,30 @@ pub(crate) fn note_block() {
     BLOCKS.with(|b| b.set(b.get() + 1));
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+thread_local! {
+    /// The blocks of two or three f pairs this thread has summed with
+    /// `avx2` ([`note_avx2_block`]), and the child rows it has read with a
+    /// gather ([`note_gathered_read`]).
+    pub(crate) static AVX2_SHORT_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static GATHERED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a block of `pairs` f pairs summed with `avx2` on this
+/// thread, where it is two or three.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(crate) fn note_avx2_block(pairs: usize) {
+    if matches!(pairs, 2 | 3) {
+        AVX2_SHORT_BLOCKS.with(|b| b.set(b.get() + 1));
+    }
+}
+
+/// Count a child row read with a gather on this thread.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(crate) fn note_gathered_read() {
+    GATHERED_READS.with(|b| b.set(b.get() + 1));
+}
+
 /// Count a wanted row summed a row at a time on this thread, of one f
 /// pair where `one`.
 pub(crate) fn note_wanted_row(one: bool) {

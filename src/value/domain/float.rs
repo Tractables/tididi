@@ -454,14 +454,14 @@ impl<'a> PlainProducts<'a> {
     /// the two factors' product.
     #[inline(always)]
     pub(crate) fn left_factor(&self, lc: u32) -> Option<f64> {
-        factor_at(self.left, self.lview, lc).map(|l| l * self.by.0)
+        self.factors::<false>().get(lc)
     }
 
     /// The right factor of [`product`](Self::product), as
     /// [`left_factor`](Self::left_factor).
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
-        factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
+        self.factors::<true>().get(rc)
     }
 
     /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
@@ -490,16 +490,11 @@ impl<'a> PlainProducts<'a> {
     }
 }
 
-/// Look up the float at the slot `raw` names through `view`, or `None` when
-/// `raw` is not an in-bounds slot of `vals`.
-#[inline(always)]
-fn factor_at(vals: &[f64], view: ChildDecoder, raw: u32) -> Option<f64> {
-    view.child(EncodedChildRef::from_raw(raw)).index().and_then(|i| vals.get(i)).copied()
-}
-
 /// A side's factors as plain data: the factor of side `raw` is
 /// `vals[raw] * by` where `raw & inline` is zero and `raw` is in bounds,
-/// none otherwise, as [`factor_at`] reads it.
+/// none otherwise ([`get`](Self::get)). `inline` is the view's
+/// [`ChildDecoder::inline_bit`], so `raw` names a slot where
+/// [`ChildDecoder::child`] reads one.
 #[derive(Clone, Copy)]
 pub(crate) struct Factors<'a> {
     pub(crate) vals: &'a [f64],
@@ -511,10 +506,19 @@ impl<'a> Factors<'a> {
     fn new(vals: &'a [f64], view: ChildDecoder, by: f64) -> Self {
         Factors { vals, inline: view.inline_bit(), by }
     }
+
+    /// The factor of side `raw`, `None` where it names no float.
+    #[inline(always)]
+    pub(crate) fn get(self, raw: u32) -> Option<f64> {
+        if raw & self.inline != 0 {
+            return None;
+        }
+        self.vals.get(raw as usize).map(|&x| x * self.by)
+    }
 }
 
 /// The floats at the slots the `n` sides from `first` name through `view`,
-/// as [`factor_at`] reads each, where each is an in-bounds slot of `vals`.
+/// as [`Factors::get`] reads each, where each is an in-bounds slot of `vals`.
 #[inline(always)]
 fn floats_at(vals: &[f64], view: ChildDecoder, first: u32, n: usize) -> Option<&[f64]> {
     vals.get(view.run(first, n)?)
@@ -590,14 +594,14 @@ impl<'a> CheckedProducts<'a> {
     /// names, `None` where it names no value of the column.
     #[inline(always)]
     pub(crate) fn left_factor(&self, lc: u32) -> Option<f64> {
-        factor_at(self.left, self.lview, lc).map(|l| l * self.by.0)
+        self.factors::<false>().get(lc)
     }
 
     /// The right factor of [`product`](Self::product), as
     /// [`left_factor`](Self::left_factor).
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
-        factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
+        self.factors::<true>().get(rc)
     }
 
     /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
