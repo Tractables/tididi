@@ -12,6 +12,8 @@ use crate::diagram::marginal_ref::ValueRef;
 use crate::diagram::level::{table_value, table_word, CountColumn, PairCount, TableLane, TableState, TABLE_WIDE, WIDE};
 use crate::diagram::{ChildDecoder, ChildPair, EncodedChildRef, LeafLabel, NodeIdx, Tdd, TddLevel};
 use crate::execution::Engine;
+use crate::isa::Avx2;
+use crate::isa::avx2_fn;
 use crate::limits::{Limits, OperationError, TableRegions};
 use crate::value::{Count, CountRead, CountRef};
 use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
@@ -616,12 +618,53 @@ fn row_pass<E: Entry, L: Reader<E>, R: Reader<E>>(
     Some(s)
 }
 
+/// [`tabulate_level`], compiled again with [`avx2_fn`]'s features where
+/// the processor has them: the products' 32-bit multiplies then run four
+/// to an instruction, not two.
+#[allow(clippy::too_many_arguments)]
+fn tabulate_level_isa<E: Entry, L: Reader<E>, R: Reader<E>>(
+    lim: &Limits,
+    level: &TddLevel,
+    sides: (&L, &R),
+    shape: (u32, bool, bool),
+    out: &mut Tabled<E>,
+    products: &mut bool,
+    scratch: &mut Scratch,
+) -> Result<Option<Refusal>, OperationError> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if let Some(avx2) = Avx2::detect() {
+        // Safety: an `Avx2` exists only where the processor has the
+        // features `avx2_tabulate_level` enables.
+        return unsafe { avx2_tabulate_level(avx2, lim, level, sides, shape, out, products, scratch) };
+    }
+    tabulate_level(lim, level, sides, shape, out, products, scratch)
+}
+
+avx2_fn! {
+    /// [`tabulate_level`] compiled with [`avx2_fn`]'s features.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn avx2_tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
+        _avx2: Avx2,
+        lim: &Limits,
+        level: &TddLevel,
+        sides: (&L, &R),
+        shape: (u32, bool, bool),
+        out: &mut Tabled<E>,
+        products: &mut bool,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Refusal>, OperationError> {
+        tabulate_level(lim, level, sides, shape, out, products, scratch)
+    }
+}
+
 /// The rows of `level`, each in the arithmetic the row before needed: its
 /// nodes into `out`, and while `products` their vectors, each distinct one
 /// stored once at the root and at a level of [`SHARED_ROWS`] entries or
 /// more (every level in the forced mode). A row whose bound needs more is
 /// computed again. Returns the refusal, if any.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn tabulate_level<E: Entry, L: Reader<E>, R: Reader<E>>(
     lim: &Limits,
     level: &TddLevel,
@@ -826,10 +869,10 @@ fn tabulate_in<E: Entry>(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeId
         let shape = (au, u == t, trusted);
         let (o, p, s) = (&mut out, &mut products, &mut scratch);
         let refused = match (reader(l), reader(r)) {
-            (Read::Rows(x), Read::Rows(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Rows(x), Read::Scalars(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Scalars(x), Read::Rows(z)) => tabulate_level(lim, level, (&x, &z), shape, o, p, s)?,
-            (Read::Scalars(x), Read::Scalars(z)) => tabulate_level::<E, _, _>(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Rows(x), Read::Rows(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Rows(x), Read::Scalars(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Scalars(x), Read::Rows(z)) => tabulate_level_isa(lim, level, (&x, &z), shape, o, p, s)?,
+            (Read::Scalars(x), Read::Scalars(z)) => tabulate_level_isa::<E, _, _>(lim, level, (&x, &z), shape, o, p, s)?,
         };
         if let Some(why) = refused {
             return Ok(Tabulation::Refused(why));
