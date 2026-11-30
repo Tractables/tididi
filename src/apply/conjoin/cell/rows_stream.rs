@@ -1625,12 +1625,12 @@ impl<'b> ValueSide<'b> {
                 }
             }
         } else if let Some((floats, by)) = run {
-            for (v, &x) in vals[..n].iter_mut().zip(floats) {
-                *v = x * by;
-            }
             // A plain column holds no float with its sign bit set
             // (`Offsets::neg`).
-            debug_assert!(vals[..n].iter().all(|f| f.is_sign_positive()), "a factor's sign bit set");
+            debug_assert!(floats.iter().all(|f| f.is_sign_positive()), "a factor's sign bit set");
+            for (v, &x) in vals[..n].iter_mut().zip(floats) {
+                *v = (x * by).abs();
+            }
             dead[..n].fill(0);
             if stats {
                 for &f in &vals[..n] {
@@ -1650,7 +1650,7 @@ impl<'b> ValueSide<'b> {
                     sum.left_factor(c)
                 };
                 debug_assert!(x.is_none_or(f64::is_sign_positive), "a factor's sign bit set");
-                let f = x.unwrap_or(-0.0);
+                let f = x.map_or(-0.0, f64::abs);
                 *v = f;
                 *d = u8::from(x.is_none());
                 any |= *d;
@@ -1707,8 +1707,7 @@ avx2_fn! {
             // Safety: the gather reads only the live lanes, each below
             // `f.vals.len()`.
             let x = unsafe { _mm256_mask_i32gather_pd::<8>(neg0, f.vals.as_ptr(), c, mask) };
-            let x = _mm256_blendv_pd(neg0, _mm256_mul_pd(x, by), mask);
-            debug_assert_eq!(_mm256_movemask_pd(_mm256_and_pd(x, mask)), 0, "a factor's sign bit set");
+            let x = _mm256_blendv_pd(neg0, _mm256_andnot_pd(neg0, _mm256_mul_pd(x, by)), mask);
             let d = SPREAD[(!_mm256_movemask_pd(mask) & 15) as usize];
             // Safety: `q + 4 <= n <= vals.len(), dead.len()`.
             unsafe {
@@ -1721,7 +1720,7 @@ avx2_fn! {
         for ((&c, v), d) in cells[q..].iter().zip(&mut vals[q..n]).zip(&mut dead[q..n]) {
             let x = f.get(c);
             debug_assert!(x.is_none_or(f64::is_sign_positive), "a factor's sign bit set");
-            *v = x.unwrap_or(-0.0);
+            *v = x.map_or(-0.0, f64::abs);
             *d = u8::from(x.is_none());
             any |= u32::from(*d);
         }

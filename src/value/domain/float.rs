@@ -454,14 +454,14 @@ impl<'a> PlainProducts<'a> {
     /// the two factors' product.
     #[inline(always)]
     pub(crate) fn left_factor(&self, lc: u32) -> Option<f64> {
-        self.factors::<false>().get(lc)
+        factor_at(self.left, self.lview, lc).map(|l| l * self.by.0)
     }
 
     /// The right factor of [`product`](Self::product), as
     /// [`left_factor`](Self::left_factor).
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
-        self.factors::<true>().get(rc)
+        factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
     }
 
     /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
@@ -488,6 +488,16 @@ impl<'a> PlainProducts<'a> {
     pub(crate) fn right_run(&self, first: u32, n: usize) -> Option<(&'a [f64], f64)> {
         Some((floats_at(self.right, self.rview, first, n)?, self.by.1))
     }
+}
+
+/// The float at the slot `raw` names through `view`, `None` where `raw`
+/// is not an in-bounds slot of `vals`: the rule [`Factors::get`] reads
+/// off the inline bit. Kept apart from it: reading `left_factor` through
+/// `Factors::get` moved the registers of a row loop it is inlined near
+/// and cost one network 1.6% of its instructions.
+#[inline(always)]
+fn factor_at(vals: &[f64], view: ChildDecoder, raw: u32) -> Option<f64> {
+    view.child(EncodedChildRef::from_raw(raw)).index().and_then(|i| vals.get(i)).copied()
 }
 
 /// A side's factors as plain data: the factor of side `raw` is
@@ -594,14 +604,14 @@ impl<'a> CheckedProducts<'a> {
     /// names, `None` where it names no value of the column.
     #[inline(always)]
     pub(crate) fn left_factor(&self, lc: u32) -> Option<f64> {
-        self.factors::<false>().get(lc)
+        factor_at(self.left, self.lview, lc).map(|l| l * self.by.0)
     }
 
     /// The right factor of [`product`](Self::product), as
     /// [`left_factor`](Self::left_factor).
     #[inline(always)]
     pub(crate) fn right_factor(&self, rc: u32) -> Option<f64> {
-        self.factors::<true>().get(rc)
+        factor_at(self.right, self.rview, rc).map(|r| r * self.by.1)
     }
 
     /// [`left_factor`](Self::left_factor) or, `RIGHT`, the right one, as
