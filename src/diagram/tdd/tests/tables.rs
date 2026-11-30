@@ -609,6 +609,51 @@ fn a_root_past_two_to_the_64_counts_as_the_plain_sum() {
     }
 }
 
+/// A tabulation whose `u64` pass first passes 2^64 at a structural level
+/// and then meets a table root with wide words: the `u128` pass starts at
+/// the first of them, and the count and the count at every assignment of
+/// the live variables are the table-free run's.
+#[test]
+fn a_wide_table_root_after_a_wide_level_resumes_at_the_first() {
+    let over = |r: std::ops::RangeInclusive<u32>| Vtree::balanced_over(&r.map(VarId).collect::<Vec<_>>()).unwrap();
+    let left = Vtree::join(&over(2..=3), &over(4..=73)).unwrap();
+    let right = Vtree::join(&over(74..=75), &over(76..=143)).unwrap();
+    let home = Home::counted(Vtree::join(&over(1..=1), &Vtree::join(&left, &right).unwrap()).unwrap()).unwrap();
+    let eng = Engine::new();
+    let mut f = eng.clause(&home, (1..=143).collect::<Vec<_>>()).unwrap();
+    for c in [vec![-1, 2], vec![-2, 3, 9], vec![3, -74, 80], vec![-1, 75, -100], vec![-3, -75, 40]] {
+        f = eng.and(&f, eng.clause(&home, c).unwrap()).unwrap();
+    }
+    let first = |v: VarId| v.0 > 75;
+    let second = |v: VarId| (4..=73).contains(&v.0);
+    let c = eng.clause(&home, [2, -3, 4]).unwrap();
+    let mut plain = f.clone();
+    eng.marginalize(&mut plain, first).unwrap();
+    let plain = eng.and_marginalizing_where(&plain, &c, second).unwrap();
+    let mut tabled = f;
+    {
+        let _force = super::force_tables();
+        let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))));
+        eng.marginalize(&mut tabled, first).unwrap();
+        eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
+        assert!(tabled.table_roots().iter().any(|&t| tabled.levels[t.idx()].table().is_some_and(|tab| tab.wide.is_some())));
+        tabled = eng.and_marginalizing_where(&tabled, &c, second).unwrap();
+        eng.reduce(&mut tabled, crate::reduce::ReductionPlan::default()).unwrap();
+    }
+    super::check_tables(&tabled).unwrap();
+    assert_eq!(tabled.model_count().unwrap(), plain.model_count().unwrap());
+    let expanded = eng.expand_tables(tabled).unwrap();
+    let live = [1i32, 2, 3, 74, 75];
+    for y in 0..1 << live.len() {
+        let mut cube = Tdd::one(&home);
+        for (k, &v) in live.iter().enumerate() {
+            cube = eng.and(&cube, eng.clause(&home, [if y >> k & 1 == 1 { v } else { -v }]).unwrap()).unwrap();
+        }
+        let x = eng.and(&expanded, &cube).unwrap().model_count().unwrap();
+        assert_eq!(x, eng.and(&plain, &cube).unwrap().model_count().unwrap(), "assignment {y}");
+    }
+}
+
 /// An expanded table whose words reach 2^31 and more, as the narrower
 /// operand of a conjunction that sums its root: the counts of the
 /// table-free run, in both operand orders.

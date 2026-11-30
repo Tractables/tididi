@@ -1063,7 +1063,11 @@ fn tabulate_in<E: Entry>(
         let (l, r) = vtree.children(u);
         for c in [l, r] {
             if kind(tdd, c) == Kind::Root && tabled[c.idx()].is_none() {
-                let Some(tab) = read_table::<E>(tdd, lim, c, a[c.idx()])? else { return Ok(Tabulation::Wide(Resume::of(lim, i, &tabled)?)) };
+                let Some(tab) = read_table::<E>(tdd, lim, c, a[c.idx()])? else {
+                    // Levels tabulated since products stopped hold no rows.
+                    let resume = if products { Resume::of(lim, i, &tabled)? } else { resume };
+                    return Ok(Tabulation::Wide(resume));
+                };
                 tabled[c.idx()] = Some(tab);
             }
         }
