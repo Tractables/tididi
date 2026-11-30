@@ -660,33 +660,23 @@ impl crate::Engine {
         f: Tdd,
         clause: &[L],
     ) -> Result<Tdd, OperationError> {
-        if (f.has_tables() || (f.has_pair_counts() && f.copies_to_write() > f.pair_count()))
-            && let Some(home) = f.vtree().home()
-        {
-            return and_clause_counted(self, f, &home, clause);
+        if f.has_tables() || f.has_pair_counts() {
+            return and_clause_counted(self, f, clause);
         }
-        let f = Tdd::uncounted(self.limits(), std::borrow::Cow::Owned(f))?.into_owned();
         conjoin_clause_on(self, f, clause)
     }
 }
 
-/// [`Engine::and_clause`] of a table diagram, or of one whose coefficients
-/// would more than double its pairs as copies: [`Engine::and`] with the
-/// clause, which expands only the tables the clause reads and keeps the
-/// coefficients, where the spine walk expands every table and writes each
-/// coefficient as that many copies of its pair. A coefficient made of a
-/// table word sums a subtree and can be past any arena as copies; one that
-/// collects repeated pairs costs the copies the diagram held before.
+/// [`Engine::and_clause`] of a diagram with tables or coefficients:
+/// [`Engine::and`] with the clause, which keeps both. The spine walk reads
+/// neither, so it would expand every table and write each coefficient as
+/// that many copies of its pair.
 #[cold]
-fn and_clause_counted<L: crate::LiteralInput>(
-    eng: &Engine,
-    f: Tdd,
-    home: &crate::vtree::Home,
-    clause: &[L],
-) -> Result<Tdd, OperationError> {
+fn and_clause_counted<L: crate::LiteralInput>(eng: &Engine, f: Tdd, clause: &[L]) -> Result<Tdd, OperationError> {
     let mut literals = Vec::new();
     L::collect(eng, f.vtree(), clause, &mut literals)?;
-    let c = eng.clause_on(home, &literals)?;
+    let one = eng.cube_on(f.vtree(), std::iter::empty::<Literal>())?;
+    let c = conjoin_clause_on(eng, one, &literals)?;
     eng.and(f, c)
 }
 

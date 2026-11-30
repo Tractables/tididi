@@ -1395,13 +1395,6 @@ impl crate::diagram::Tdd {
         Ok(())
     }
 
-    /// The pairs [`expand_level_counts`](Self::expand_level_counts) at every
-    /// level would add as copies, saturating.
-    pub(crate) fn copies_to_write(&self) -> usize {
-        let levels = self.vtree.internal_bottomup_slice().iter().filter(|&&t| self.value_child(t).is_none());
-        levels.fold(0usize, |sum, &t| sum.saturating_add(self.levels[t.idx()].copies_beyond_pairs()))
-    }
-
     /// Level `t`'s coefficients written as copies
     /// ([`expand_pair_counts`](super::TddLevel::expand_pair_counts)), where
     /// it has a column. Its record of no repeated pair is dropped.
