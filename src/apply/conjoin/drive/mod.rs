@@ -329,6 +329,10 @@ fn build_level(
     // coefficients on.
     let mut counted = vtree.counted() && super::counted::counted_at(f, g, t.idx());
     if counted && sweep.targets.contains(t.idx()) && !summed_level_folds(run, f, g, sweep, shape) {
+        #[cfg(test)]
+        if fold.is_some() && g.level(t).pair_counts_column().is_some() {
+            super::tests::count_column::note_spine_counted(1);
+        }
         expand_summed_level(eng, f, g, t)?;
         counted = false;
     }
@@ -414,6 +418,14 @@ fn build_level(
             .map(|w| w.wanted);
         assert!(matches!(route, Route::Stream { .. }) || !keeps, "spine level {} over a wanted fold takes {route:?}", t.idx());
         on_wanted = wanted.is_some();
+        #[cfg(test)]
+        if on_wanted && counting == Counting::Fold {
+            super::tests::count_column::note_spine_counted(0);
+        }
+        #[cfg(test)]
+        if summed_child && fold.as_ref().is_some_and(|w| w.forced) {
+            super::tests::count_column::note_spine_counted(2);
+        }
 
         match route {
             Route::Sparse if !counted && counts_root(sweep, f, g, shape, &plan) => {
@@ -552,6 +564,10 @@ fn takes_identity(run: &ApplyRun, shape: LevelShape) -> bool {
 
 /// Write the coefficients of summed level `t` as copies in the operand
 /// that has them, which [`super::counted::expand_unread`] left owned.
+///
+/// On a spine level this runs after [`wanted::find`] read the level: the
+/// copies hold the same pairs, so its wanted sets stand, but it priced the
+/// fold by the stored pairs and not by the copies.
 fn expand_summed_level(eng: &Engine, f: &mut Held<'_>, g: &mut Held<'_>, t: VtreeIdx) -> Result<(), OperationError> {
     #[cfg(test)]
     super::tests::count_column::note_target(1);

@@ -156,6 +156,181 @@ fn targets_noted() -> [usize; 7] {
     TARGETS.with(|m| std::array::from_fn(|k| m[k].get()))
 }
 
+thread_local! {
+    static SPINE_COUNTED: [std::cell::Cell<usize>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
+}
+
+/// Count a level of a summing sweep's spine paths that meets coefficients:
+/// 0 a spine level folded on its wanted cells with f's, 1 a spine level
+/// with g's written as copies, 2 a level with coefficients over a child
+/// folded on its wanted cells; a summed child marked complete read for its
+/// operand nodes, 3 through its grid or product list, 4 by arithmetic.
+pub(in crate::apply::conjoin) fn note_spine_counted(kind: usize) {
+    SPINE_COUNTED.with(|m| m[kind].set(m[kind].get() + 1));
+}
+
+/// What a run of [`spine_products`] reached.
+#[derive(Debug, Default)]
+struct SpineNoted {
+    conjunctions: usize,
+    targets: [usize; 7],
+    spine: [usize; 5],
+    wanted_folds: u64,
+    folded: usize,
+}
+
+/// Summing conjunctions of owned operands of `n` variables, summed at
+/// random before on a counted home, each count-level coefficient at a summed
+/// level scaled by 1 and by 2 in turn, counted with every spine forced and
+/// folded on its wanted cells and counted without: both counts, and the
+/// diagram's count where the spine's, agree, and at factor 1 equal the
+/// brute-force count.
+fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> SpineNoted {
+    use crate::reduce::tests::count_column::scale_pair_counts_at;
+    use crate::test_helpers::brute_force_count;
+    let mut rng = Lcg::new(seed);
+    let eng = engine(true);
+    let spine_noted = || -> [usize; 5] { SPINE_COUNTED.with(|m| std::array::from_fn(|k| m[k].get())) };
+    let (targets_before, spine_before) = (targets_noted(), spine_noted());
+    let (folds_before, folded_before) = (super::wanted_sets()[2], FOLDED.with(std::cell::Cell::get));
+    let mut conjunctions = 0;
+    for round in 0..rounds {
+        let n = n_vars.start + rng.below(u64::from(n_vars.end - n_vars.start)) as u32;
+        let mut own = (Vec::new(), Vec::new(), Vec::new());
+        for v in 1..=n {
+            match rng.below(3) {
+                0 => own.0.push(v),
+                1 => own.1.push(v),
+                _ => own.2.push(v),
+            }
+        }
+        if own.0.is_empty() || own.1.is_empty() {
+            continue;
+        }
+        let f_vars: Vec<u32> = own.0.iter().chain(&own.2).copied().collect();
+        let g_vars: Vec<u32> = own.1.iter().chain(&own.2).copied().collect();
+        let f_sum: Vec<u32> = own.0.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let g_sum: Vec<u32> = own.1.iter().copied().filter(|_| rng.below(2) == 0).collect();
+        let fc = clauses(&mut rng, &f_vars, f_vars.len());
+        let gc = clauses(&mut rng, &g_vars, g_vars.len());
+        let both: Vec<Vec<i32>> = fc.iter().chain(&gc).cloned().collect();
+        let truth = BigUint::from(brute_force_count(n, &both));
+        for (name, vtree) in vtree_shapes(n) {
+            let summed = |c: &[Vec<i32>], sum: &[u32]| {
+                let mut f = compile_clauses_on(&eng, &vtree, c);
+                eng.marginalize(&mut f, |v| sum.contains(&v.0)).unwrap();
+                eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
+                f
+            };
+            let (f, g) = on_one(&eng, summed(&fc, &f_sum), summed(&gc, &g_sum));
+            if !f.has_pair_counts() && !g.has_pair_counts() {
+                continue;
+            }
+            let vtree = std::sync::Arc::clone(f.vtree());
+            let root = vtree.root();
+            let internal: Vec<VtreeIdx> = vtree.internal_bottomup_slice().to_vec();
+            let below_root: Vec<VtreeIdx> = internal.iter().copied().filter(|&v| v != root).collect();
+            let some: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(4) != 0).collect();
+            for targets in [&below_root, &internal, &some] {
+                let at: Vec<VtreeIdx> = targets
+                    .iter()
+                    .copied()
+                    .filter(|&t| f.level(t).pair_counts_column().is_some() || g.level(t).pair_counts_column().is_some())
+                    .collect();
+                for k in [1u128, 2] {
+                    let (mut h, mut j) = (f.clone(), g.clone());
+                    for &t in &at {
+                        let o = if f.level(t).pair_counts_column().is_some() { &mut h } else { &mut j };
+                        scale_pair_counts_at(o, eng.limits(), k, |s| s == t).unwrap();
+                    }
+                    // As in `fold_summed_products`: a scaled operand can leave
+                    // a pair-fusion group unfused, which a debug check rejects.
+                    let counts = || {
+                        let plain = eng.and_model_count(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
+                        let spined = super::wanted_on(|| {
+                            super::spine_on(|| {
+                                let a = eng.and_model_count(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
+                                let p = eng.and_marginalizing_where(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
+                                [a, eng.model_count(&p).unwrap()]
+                            })
+                        });
+                        (plain, spined)
+                    };
+                    let fusion = |e: &Box<dyn std::any::Any + Send>| {
+                        e.downcast_ref::<String>().is_some_and(|m| m.contains("pair-fusion saturation"))
+                    };
+                    let (plain, spined) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(counts)) {
+                        Ok(got) => got,
+                        Err(e) if fusion(&e) => continue,
+                        Err(e) => std::panic::resume_unwind(e),
+                    };
+                    conjunctions += 1;
+                    assert!(spined.iter().all(|c| *c == plain), "round {round} {name} factor {k}: spine {spined:?}, plain {plain}");
+                    if k == 1 {
+                        assert_eq!(plain, truth, "round {round} {name}");
+                    }
+                }
+            }
+        }
+    }
+    let (targets, spine) = (targets_noted(), spine_noted());
+    SpineNoted {
+        conjunctions,
+        targets: std::array::from_fn(|k| targets[k] - targets_before[k]),
+        spine: std::array::from_fn(|k| spine[k] - spine_before[k]),
+        wanted_folds: super::wanted_sets()[2] - folds_before,
+        folded: FOLDED.with(std::cell::Cell::get) - folded_before,
+    }
+}
+
+/// A spine level where only f's level has coefficients folds them on its
+/// wanted cells, by rows.
+#[test]
+fn a_spine_folds_f_coefficients_on_its_wanted_cells() {
+    let noted = spine_products(0x5917_e001, 6..13, 40);
+    eprintln!("{noted:?}");
+    assert!(noted.conjunctions > 0 && noted.wanted_folds > 0, "{noted:?}");
+    assert!(noted.spine[0] > 0 && noted.targets[0] > 0, "no spine level folded f's coefficients: {noted:?}");
+}
+
+/// A spine level where g's level has coefficients writes them as copies
+/// before its build, and its wanted sets, read before, still hold.
+#[test]
+fn a_spine_writes_g_coefficients_as_copies() {
+    let noted = spine_products(0x5917_e003, 6..13, 40);
+    eprintln!("{noted:?}");
+    assert!(noted.spine[1] > 0 && noted.targets[6] > 0, "no spine level wrote g's coefficients: {noted:?}");
+}
+
+/// A level with coefficients over a summed child folded on its wanted
+/// cells folds them into the child's values, which name only cells the
+/// child holds.
+#[test]
+fn a_level_over_a_child_folded_on_its_wanted_cells_folds_coefficients() {
+    let noted = spine_products(0x5917_e002, 6..13, 40);
+    eprintln!("{noted:?}");
+    assert!(noted.spine[2] > 0 && noted.folded > 0, "no level folded over a wanted fold: {noted:?}");
+}
+
+/// A level with coefficients over a summed child marked complete reads the
+/// child's operand nodes in cell order, by rows, by words and on the
+/// sparse route.
+#[test]
+fn a_level_over_a_complete_summed_child_reads_its_cells() {
+    use crate::apply::conjoin::sparse::tests::ForcedThresholds;
+    use crate::apply::conjoin::sparse::SparseThresholds;
+    const SPARSE: SparseThresholds = SparseThresholds { min_grid: 1, sparsity_factor: 1, ..SparseThresholds::PRODUCTION };
+    let mut complete = [0; 2];
+    for mode in 0..3 {
+        let _sparse = (mode == 2).then(|| ForcedThresholds::install(SPARSE));
+        let noted = super::word_cells_set(mode == 1, || spine_products(0x5917_e004 + mode, 6..11, 20));
+        eprintln!("mode {mode}: {noted:?}");
+        complete[0] += noted.spine[3];
+        complete[1] += noted.spine[4];
+    }
+    assert!(complete[0] + complete[1] > 0, "no complete summed child was read: {complete:?}");
+}
+
 fn engine(column: bool) -> Engine {
     crate::vtree::tests::counted_home::force_counted(column);
     Engine::new()

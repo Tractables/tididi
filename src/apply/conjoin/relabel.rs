@@ -319,6 +319,13 @@ pub(super) fn take_pass_level(
     let lim = eng.limits();
     let (t, left, right) = (shape.t, shape.left, shape.right);
     let ti = t.idx();
+    // An operand passes a level only as a view onto another vtree, and an
+    // operand on another vtree than its partner's had its coefficients
+    // written as copies at the conjunction's entry.
+    debug_assert!(
+        f.level(ti).pair_counts_column().is_none() && g.level(ti).pair_counts_column().is_none(),
+        "pass level {ti} has pair coefficients",
+    );
     let (wf, wg) = (shape.f.here, shape.g.here);
     let pass_f = f.passes(ti);
     let passing = if pass_f { &*f } else { &*g };

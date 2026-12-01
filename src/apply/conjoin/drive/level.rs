@@ -37,6 +37,9 @@ pub(super) enum Counting {
     Emit,
     /// The level is summed out on the stream route, only f's level has
     /// them, and each cell's value takes them ([`run_level_rows_stream_count`]).
+    /// A spine level folded on its wanted cells hands each of those cells,
+    /// with its row, to the same sink, and its wanted sets, which read which
+    /// pairs a node has and not how many times, are those of the expansion.
     Fold,
 }
 

@@ -610,6 +610,11 @@ fn operands_of(
 ) -> Result<Vec<(u32, u32)>, OperationError> {
     let mut inv = Vec::new();
     lim.try_resize(&mut inv, run.levels[c].slot_count(), (u32::MAX, u32::MAX))?;
+    #[cfg(test)]
+    if run.levels[c].is_marginal() && run.products.is_complete(c) {
+        let arithmetic = run.products.arena.materialized(c).is_none() && !run.products.has_list(c) && !run.g_identity[c] && !run.f_identity[c];
+        super::tests::count_column::note_spine_counted(if arithmetic { 4 } else { 3 });
+    }
     if let Some(base) = run.products.arena.materialized(c) {
         let cells = &run.products.arena.slab()[base.idx()..base.idx() + fw * gw];
         for (cell, &p) in cells.iter().enumerate() {
@@ -626,6 +631,10 @@ fn operands_of(
     } else if run.f_identity[c] {
         inv.iter_mut().enumerate().for_each(|(p, e)| *e = (0, p as u32));
     } else if run.products.is_complete(c) {
+        // A complete summed child is numbered in cell order only below
+        // `fw * gw`: `fold_into_values` appends slots past them, so it must
+        // run after this.
+        debug_assert!(inv.len() <= fw * gw, "complete level {c} holds {} nodes past its {fw} x {gw} cells", inv.len());
         inv.iter_mut().enumerate().for_each(|(p, e)| *e = ((p / gw) as u32, (p % gw) as u32));
     } else {
         panic!("product level {c} has neither stored products nor an identity operand");
