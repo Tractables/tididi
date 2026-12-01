@@ -14,7 +14,8 @@
 //! later operand multiplies. A side is searched only where the parent level
 //! holds [`MIN_DENSITY`] pairs or more a node of the child level: on a
 //! sparser parent the absorbs are few and those taken make later diagrams
-//! larger. A pass is written only where the parent pairs
+//! larger. Nor is a side searched whose parent level holds over
+//! [`MAX_PARENT_PAIRS`] live pairs. A pass is written only where the parent pairs
 //! it drops, less [`COPY_WEIGHT_PCT`] percent of the pairs it may copy, are
 //! [`YIELD_PER_MILLE`] per mille or more of the parent pairs it read: each
 //! pass written costs a twin fixpoint over the parent. A parent level of one
@@ -47,6 +48,13 @@ const MAX_ABSORBED_PAIRS: u32 = 16;
 const MAX_BACKOFF: u8 = 6;
 /// The fewest parent pairs a child node of a side searched.
 const MIN_DENSITY: u64 = 24;
+/// The most live pairs of a parent level searched. A search costs 300 to 450
+/// instructions a parent pair read and a pass written about as much again a
+/// pair dropped, whatever the yield: at 10^8 parent pairs a call takes tens
+/// of seconds, and the passes written there saved less than that. The
+/// largest parent level measured where a written pass paid held 2.7 million
+/// pairs.
+const MAX_PARENT_PAIRS: u64 = 1 << 22;
 /// [`MIN_DENSITY`] where the parent level has one node.
 const LONE_MIN_DENSITY: u64 = 10;
 /// Where the parent level has one node, the least share of the diagram's
@@ -83,6 +91,7 @@ const COPY_WEIGHT_PCT: u64 = 200;
 #[derive(Clone, Copy, Debug)]
 struct Gate {
     min_density: u64,
+    max_parent_pairs: u64,
     lone_min_density: u64,
     lone_share_per_mille: u64,
     lone_max_copy_pct: u64,
@@ -94,6 +103,7 @@ struct Gate {
 
 const GATE: Gate = Gate {
     min_density: MIN_DENSITY,
+    max_parent_pairs: MAX_PARENT_PAIRS,
     lone_min_density: LONE_MIN_DENSITY,
     lone_share_per_mille: LONE_SHARE_PER_MILLE,
     lone_max_copy_pct: LONE_MAX_COPY_PCT,
@@ -118,7 +128,7 @@ impl Gate {
     /// is searched.
     fn searches(self, parent_pairs: u64, parent_nodes: usize, child_nodes: usize) -> bool {
         let density = if parent_nodes == 1 { self.lone_min_density } else { self.min_density };
-        parent_pairs >= density * child_nodes as u64
+        parent_pairs >= density * child_nodes as u64 && parent_pairs <= self.max_parent_pairs
     }
 
     /// Whether a parent level of one node holding `parent_pairs` live pairs

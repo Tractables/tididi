@@ -80,6 +80,7 @@ fn small_sample(min_shift: u32, refuse_per_mille: u64) -> Sample {
 /// small diagrams absorb.
 const LOOSE: Gate = Gate {
     min_density: 0,
+    max_parent_pairs: u64::MAX,
     lone_min_density: 0,
     lone_share_per_mille: 0,
     lone_max_copy_pct: u64::MAX,
@@ -158,14 +159,17 @@ fn the_gates_hold() {
     assert!(planned(&[(&A, 1), (&twice, 1)]).plan.is_empty());
 }
 
-/// A side is searched from 24 parent pairs a child node; a pass is written
-/// where the pairs it drops, less twice those it may copy, are a fifth of
-/// the parent pairs it read.
+/// A side is searched from 24 parent pairs a child node and up to 2^22
+/// parent pairs; a pass is written where the pairs it drops, less twice
+/// those it may copy, are a fifth of the parent pairs it read.
 #[test]
 fn the_gate_wants_dense_parents_and_a_fifth_dropped() {
     assert!(GATE.searches(240, 2, 10));
     assert!(!GATE.searches(239, 2, 10));
     assert!(GATE.searches(0, 0, 0));
+    assert!(GATE.searches(1 << 22, 1, 1));
+    assert!(!GATE.searches((1 << 22) + 1, 1, 1));
+    assert!(!GATE.searches((1 << 22) + 1, 1000, 1));
     // Read 1000: 200 net drops pay, 199 do not.
     assert!(GATE.pays(200, 0, 1000));
     assert!(!GATE.pays(199, 0, 1000));
