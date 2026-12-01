@@ -549,6 +549,7 @@ impl ApplyRun<'_, '_> {
     /// level is not big, and only past a child built sparse; the density
     /// test where the level is big. Most levels are small over dense children
     /// and run neither.
+    #[inline(always)]
     pub(super) fn sparse_gate(
         &self,
         shape: LevelShape,

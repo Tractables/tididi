@@ -43,6 +43,7 @@ const REACH_TABLE_ROWS_A_BYTE: usize = 64;
 /// the column's pairs in order (no column of so few pairs is grouped), one
 /// pair alone as the one-pair cell writes it. A row visits its live cells
 /// alone, the columns of the g pairs its intersections have, all of them entered.
+#[inline(always)]
 pub(crate) fn run_level_rows_pairs(
     eng: &Engine,
     rows: RowLoop<'_>,

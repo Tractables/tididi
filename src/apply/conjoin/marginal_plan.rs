@@ -201,6 +201,7 @@ fn debug_assert_no_marginal_products(
 /// either operand: an identity shortcut can move a marginal child from an
 /// operand to the output, and the remaining parent references still use that
 /// child's marginal encoding.
+#[inline(always)]
 pub(super) fn plan_marginal_level(
     here: Operands<Here<'_>>,
     shape: LevelShape,
