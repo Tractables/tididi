@@ -108,7 +108,7 @@ fn planned(nodes: &[(&[(u32, u32)], u8)]) -> AbsorbScratch {
             read_node::<true, false>(&lim, &mut s, i, pairs, None, 0).unwrap();
         }
     }
-    plan(&lim, &mut s, false, 0, 0, |k| usize::from(nodes[k].1)).unwrap();
+    plan(&lim, &mut s, false, 0, |k| usize::from(nodes[k].1)).unwrap();
     s
 }
 

@@ -130,7 +130,7 @@ fn contract_child(
             #[cfg(test)]
             super::tests::note_listed_search();
             let listed = std::mem::take(&mut scratch.reach[side]);
-            let found = super::absorb::stats::timed(super::absorb::stats::TWIN_INS, || find_listed_twin_groups(eng, tdd, t1, parent, t1_side, &listed, scratch));
+            let found = find_listed_twin_groups(eng, tdd, t1, parent, t1_side, &listed, scratch);
             scratch.reach[side] = listed;
             let found = found?;
             if cfg!(debug_assertions) {
@@ -145,7 +145,7 @@ fn contract_child(
         // only, and screens every search.
         Reach::Whole => {
             let screen = diagram_marginal(tdd, scratch) || !scratch.listing.changed(parent.idx());
-            super::absorb::stats::timed(super::absorb::stats::TWIN_INS, || find_twin_groups(eng, tdd, t1, parent, t1_side, scratch, screen))?
+            find_twin_groups(eng, tdd, t1, parent, t1_side, scratch, screen)?
         }
     };
     // A whole search that read every pair also lists the nodes no pair
@@ -481,10 +481,7 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
                         scratch.listing.set_fused_but(t.idx(), false);
                     }
                 }
-                super::absorb::stats::timed(super::absorb::stats::REFIX_INS, || {
-                    joint_contract_fixpoint(eng, tdd, parent, is_marginal_boundary, Reach::Whole, &mut scratch)
-                })
-                .map(|(lf, rf)| (l || lf, r || rf))
+                joint_contract_fixpoint(eng, tdd, parent, is_marginal_boundary, Reach::Whole, &mut scratch).map(|(lf, rf)| (l || lf, r || rf))
             });
             match round {
                 Ok((l, r)) => {
@@ -526,7 +523,6 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
     // two levels searched again by the next reduction, for nothing. The
     // other passes' entries stay.
     tdd.dirty.clear(Pass::Contract);
-    super::absorb::stats::end_sweep();
     #[cfg(debug_assertions)]
     debug_assert_loose_listed(tdd);
     Ok(())

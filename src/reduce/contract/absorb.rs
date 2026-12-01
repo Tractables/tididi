@@ -431,7 +431,6 @@ pub(super) fn absorb_at(
         let pairs = *parent_pairs.get_or_insert_with(|| tdd.levels[parent.idx()].live_pairs() as u64);
         let parent_nodes = tdd.levels[parent.idx()].nodes().len();
         if !gate.searches(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len()) {
-            stats::add(stats::SPARSE, 1);
             #[cfg(test)]
             tests::note_sparse();
             continue;
@@ -440,28 +439,23 @@ pub(super) fn absorb_at(
         let b = &mut backoff[slot];
         if b[1] > 0 {
             b[1] -= 1;
-            stats::add(stats::SKIPS, 1);
             continue;
         }
         let shift = sample.shift(pairs, parent_nodes, tdd.levels[child.idx()].nodes().len());
         let refused = match shift {
             None => false,
             Some((kn, kg)) => {
-                let found =
-                    stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, (kn, kg), s))?;
+                let found = search_side(lim, tdd, parent, child, i == 0, (kn, kg), s)?;
                 let (dropped, k) = (s.drops.len() as u64, kn + kg);
                 let thin = !found || sample.refuses(dropped, s.read);
                 let refused = thin || !gate.pays(dropped << k, planned_copies(s), s.read << k);
-                stats::add(stats::SAMPLED, 1);
-                stats::add(stats::REFUSED, u64::from(refused));
                 #[cfg(test)]
                 tests::note_sample(if !refused { 1 } else if thin { 0 } else { 3 });
                 refused
             }
         };
-        let found =
-            !refused && stats::timed(stats::SEARCH_INS, || search_side(lim, tdd, parent, child, i == 0, (0, 0), s))?;
-        if found && (cfg!(debug_assertions) || stats::check()) {
+        let found = !refused && search_side(lim, tdd, parent, child, i == 0, (0, 0), s)?;
+        if found && cfg!(debug_assertions) {
             check_plan(tdd, parent, i == 0, s);
         }
         // Last: the diagram's pairs are a walk over the levels.
@@ -478,7 +472,7 @@ pub(super) fn absorb_at(
             continue;
         }
         *b = [0, 0];
-        stats::timed(stats::WRITE_INS, || write_side(lim, tdd, parent, child, s))?;
+        write_side(lim, tdd, parent, child, s)?;
         #[cfg(test)]
         if shift.is_some() {
             tests::note_sample(2);
@@ -497,7 +491,6 @@ fn planned_copies(s: &AbsorbScratch) -> u64 {
 fn lone_holds_share(gate: Gate, parent_pairs: u64, diagram_pairs: u64) -> bool {
     let holds = gate.lone_holds_share(parent_pairs, diagram_pairs);
     if !holds {
-        stats::add(stats::GATED, 1);
         #[cfg(test)]
         tests::note_thin();
     }
@@ -511,11 +504,8 @@ fn lone_copy_fits(gate: Gate, tdd: &Tdd, child: VtreeIdx, copied: u64, dropped: 
         return true;
     }
     let light = gate.lone_light(copied, dropped, tdd.levels.pair_count() as u64);
-    stats::add(stats::LIGHT, u64::from(light == [true, true]));
-    stats::add(stats::LIGHT_WIDE, u64::from(light == [true, false]));
     let fits = light == [true, true];
     if !fits {
-        stats::add(stats::GATED, 1);
         #[cfg(test)]
         tests::note_wide();
     }
@@ -525,11 +515,7 @@ fn lone_copy_fits(gate: Gate, tdd: &Tdd, child: VtreeIdx, copied: u64, dropped: 
 /// Whether the planned pass drops enough parent pairs for what it read and
 /// the `copied` pairs it may copy.
 fn pays(gate: Gate, s: &AbsorbScratch, copied: u64) -> bool {
-    let pays = gate.pays(s.drops.len() as u64, copied, s.read);
-    if !pays {
-        stats::add(stats::GATED, 1);
-    }
-    pays
+    gate.pays(s.drops.len() as u64, copied, s.read)
 }
 
 /// Reads the contexts of `child` under `parent`, from the sample
@@ -550,8 +536,6 @@ fn search_side(
     let n = cl.nodes().len();
     s.plan.clear();
     s.drops.clear();
-    stats::add(stats::CALLS, 1);
-    let clock = stats::clock();
     if !(0..n).any(|k| cl.pair_count_at(k) as u32 <= MAX_ABSORBED_PAIRS) {
         return Ok(false);
     }
@@ -566,7 +550,7 @@ fn search_side(
         Err(Stop::Closed) => return Ok(false),
         Err(Stop::Failed(e)) => return Err(e),
     }
-    plan(lim, s, column.is_some(), shift, clock, |k| cl.pair_count_at(k))
+    plan(lim, s, column.is_some(), shift, |k| cl.pair_count_at(k))
 }
 
 /// Clears the buffers of a read: `n` child nodes, siblings below `siblings`
@@ -608,16 +592,14 @@ fn read_level<const LEFT: bool>(
         .map_err(Stop::Failed)?;
         if s.open == 0 { Err(Stop::Closed) } else { Ok(()) }
     };
-    let read = if kn == 0 {
+    if kn == 0 {
         pl.try_for_each_stored_node(visit)
     } else {
         (0..pl.nodes().len())
             .filter(|&i| sampled(i, kn))
             .filter_map(|i| pl.stored_counted_of(i).map(|(pairs, at)| (i, pairs, at)))
             .try_for_each(|(i, pairs, at)| visit(i, pairs, at))
-    };
-    stats::add(stats::SCANNED, s.read);
-    read
+    }
 }
 
 /// Reads parent node `i`: its pairs' groups, records and the live counts of
@@ -713,7 +695,6 @@ fn plan(
     s: &mut AbsorbScratch,
     coefs: bool,
     shift: u32,
-    clock: u64,
     pairs: impl Fn(usize) -> usize,
 ) -> Result<bool, OperationError> {
     let n = s.live.len();
@@ -748,11 +729,6 @@ fn plan(
         }
     }
     s.start[n] = total;
-    let clock = {
-        let c = stats::clock();
-        stats::add(stats::HEAD_INS, c.wrapping_sub(clock));
-        c
-    };
     if !targets || s.order.is_empty() {
         return Ok(false);
     }
@@ -798,15 +774,11 @@ fn plan(
             }
         }
     }
-    stats::add(stats::PLACE_INS, stats::clock().wrapping_sub(clock));
-    let clock = stats::clock();
     s.order.sort_unstable();
     s.mark.clear();
     lim.try_resize(&mut s.mark, n, 0)?;
     let budget = WORK_BUDGET.saturating_mul(s.read);
-    let planned = plan_absorbs(lim, s, coefs, members, budget, least, shift);
-    stats::add(stats::PLAN_INS, stats::clock().wrapping_sub(clock));
-    planned?;
+    plan_absorbs(lim, s, coefs, members, budget, least, shift)?;
     Ok(!s.plan.is_empty())
 }
 
@@ -833,7 +805,6 @@ fn plan_absorbs(
     let mut work = 0u64;
     for &(_, v) in order.iter() {
         if work > budget {
-            stats::add(stats::STOPS, 1);
             break;
         }
         let v = v as usize;
@@ -846,7 +817,6 @@ fn plan_absorbs(
         if repeats || flags[v] & REPEATS != 0 || lv < least || best <= u32::from(ents[seed].1 != NONE) {
             continue;
         }
-        stats::add(stats::LOOKUPS, 1);
         let cap = MAX_ABSORBED_PAIRS.min(lv.saturating_mul(1 << shift));
         let e = ents[seed];
         let g = groups[e.0 as usize];
@@ -866,7 +836,6 @@ fn plan_absorbs(
                 true
             });
         }
-        stats::add(stats::TRIES, cands.len() as u64);
         for (j, e) in ents.iter().enumerate() {
             if cands.is_empty() {
                 break;
@@ -964,7 +933,6 @@ fn plan_absorbs(
         tok += 2;
         flags[v] |= ABSORBER;
     }
-    stats::add(stats::VISITS, work);
     Ok(())
 }
 
@@ -1254,8 +1222,6 @@ fn write_side(
             }
             child_delta += (s.pairs.len() - from) as isize - own as isize;
             lim.try_push(&mut s.written, (v, from as u32, s.pairs.len() as u32))?;
-            stats::add(stats::ABSORBS, (b - a) as u64);
-            stats::add(stats::COPIES, (s.pairs.len() - from - own) as u64);
             a = b;
         }
     }
@@ -1278,7 +1244,6 @@ fn write_side(
         cl.leave_live_pairs((n as isize + child_delta) as usize);
     }
     s.drops.sort_unstable();
-    stats::add(stats::DROPPED, s.drops.len() as u64);
     let pl = &mut tdd.levels[parent.idx()];
     let mut a = 0;
     while a < s.drops.len() {
@@ -1295,192 +1260,6 @@ fn write_side(
         pl.leave_live_pairs(n - s.drops.len());
     }
     Ok(())
-}
-
-/// The rule's counters, printed a line a sweep with the `absorb-stats`
-/// feature.
-#[cfg(feature = "absorb-stats")]
-pub(super) mod stats {
-    use std::cell::RefCell;
-    use std::sync::OnceLock;
-
-    pub(crate) const CALLS: usize = 0;
-    pub(crate) const SCANNED: usize = 1;
-    pub(crate) const ABSORBS: usize = 2;
-    pub(crate) const DROPPED: usize = 3;
-    pub(crate) const COPIES: usize = 4;
-    pub(crate) const SKIPS: usize = 5;
-    pub(crate) const SEARCH_INS: usize = 6;
-    pub(crate) const WRITE_INS: usize = 7;
-    pub(crate) const REFIX_INS: usize = 8;
-    pub(crate) const TWIN_INS: usize = 9;
-    pub(crate) const PLAN_INS: usize = 10;
-    pub(crate) const LOOKUPS: usize = 11;
-    pub(crate) const TRIES: usize = 12;
-    pub(crate) const HEAD_INS: usize = 13;
-    pub(crate) const PLACE_INS: usize = 14;
-    pub(crate) const GATED: usize = 15;
-    pub(crate) const STOPS: usize = 16;
-    pub(crate) const VISITS: usize = 17;
-    pub(crate) const SPARSE: usize = 18;
-    pub(crate) const SAMPLED: usize = 19;
-    pub(crate) const REFUSED: usize = 20;
-    pub(crate) const LIGHT: usize = 21;
-    pub(crate) const LIGHT_WIDE: usize = 22;
-    const NAMES: [&str; 23] = [
-        "calls", "scanned", "absorbs", "dropped", "copies", "skips", "search", "write", "refix", "twin", "plan", "lookups", "tries",
-        "head", "place", "gated", "stops", "visits", "sparse", "sampled", "refused", "light", "lightwide",
-    ];
-
-    thread_local! {
-        static SWEEP: RefCell<(u64, [u64; 23])> = const { RefCell::new((0, [0; 23])) };
-        static FD: RefCell<Option<std::fs::File>> = RefCell::new(open());
-    }
-
-
-
-
-
-
-
-    /// `TIDIDI_ABSORB_CHECK` set: replay every plan, as debug builds do.
-    pub(crate) fn check() -> bool {
-        static C: OnceLock<bool> = OnceLock::new();
-        *C.get_or_init(|| std::env::var_os("TIDIDI_ABSORB_CHECK").is_some())
-    }
-
-    fn log() -> bool {
-        static L: OnceLock<bool> = OnceLock::new();
-        *L.get_or_init(|| std::env::var_os("TIDIDI_ABSORB_LOG").is_some())
-    }
-
-    pub(crate) fn add(at: usize, n: u64) {
-        SWEEP.with(|s| {
-            let mut s = s.borrow_mut();
-            s.1[at] += n;
-        });
-    }
-
-    fn open() -> Option<std::fs::File> {
-        use std::os::fd::FromRawFd;
-        std::env::var_os("TIDIDI_ABSORB_ICOUNT")?;
-        // perf_event_attr, version 0: type 0 (hardware), size 64, config 1
-        // (instructions), flags exclude_kernel | exclude_hv.
-        let mut attr = [0u64; 8];
-        attr[0] = 64u64 << 32;
-        attr[1] = 1;
-        attr[5] = (1 << 5) | (1 << 6);
-        let fd: i64;
-        // Safety: perf_event_open(&attr, 0, -1, -1, 0) reads 64 bytes of `attr`.
-        unsafe {
-            core::arch::asm!(
-                "syscall",
-                inlateout("rax") 298i64 => fd,
-                in("rdi") attr.as_ptr(),
-                in("rsi") 0i64,
-                in("rdx") -1i64,
-                in("r10") -1i64,
-                in("r8") 0i64,
-                lateout("rcx") _,
-                lateout("r11") _,
-                options(nostack),
-            );
-        }
-        // Safety: a fresh descriptor this thread owns.
-        (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd as i32) })
-    }
-
-    fn now() -> u64 {
-        use std::io::Read;
-        FD.with(|f| {
-            let mut b = [0u8; 8];
-            match f.borrow_mut().as_mut() {
-                Some(f) => {
-                    let _ = f.read(&mut b);
-                    u64::from_le_bytes(b)
-                }
-                None => 0,
-            }
-        })
-    }
-
-    pub(crate) fn clock() -> u64 {
-        now()
-    }
-
-    pub(crate) fn timed<T>(at: usize, f: impl FnOnce() -> T) -> T {
-        let t = now();
-        let out = f();
-        add(at, now().wrapping_sub(t));
-        out
-    }
-
-    /// Ends a sweep: prints the run's counters so far.
-    pub(crate) fn end_sweep() {
-        if !log() {
-            return;
-        }
-        SWEEP.with(|s| {
-            let mut s = s.borrow_mut();
-            s.0 += 1;
-            let line: Vec<String> = NAMES.iter().zip(s.1).map(|(n, v)| format!("{n} {v}")).collect();
-            eprintln!("absorb {} {}", s.0, line.join(" "));
-        });
-    }
-}
-
-#[cfg(not(feature = "absorb-stats"))]
-pub(super) mod stats {
-    pub(crate) const CALLS: usize = 0;
-    pub(crate) const SCANNED: usize = 1;
-    pub(crate) const ABSORBS: usize = 2;
-    pub(crate) const DROPPED: usize = 3;
-    pub(crate) const COPIES: usize = 4;
-    pub(crate) const SKIPS: usize = 5;
-    pub(crate) const SEARCH_INS: usize = 6;
-    pub(crate) const WRITE_INS: usize = 7;
-    pub(crate) const REFIX_INS: usize = 8;
-    pub(crate) const TWIN_INS: usize = 9;
-    pub(crate) const PLAN_INS: usize = 10;
-    pub(crate) const LOOKUPS: usize = 11;
-    pub(crate) const TRIES: usize = 12;
-    pub(crate) const HEAD_INS: usize = 13;
-    pub(crate) const PLACE_INS: usize = 14;
-    pub(crate) const GATED: usize = 15;
-    pub(crate) const STOPS: usize = 16;
-    pub(crate) const VISITS: usize = 17;
-    pub(crate) const SPARSE: usize = 18;
-    pub(crate) const SAMPLED: usize = 19;
-    pub(crate) const REFUSED: usize = 20;
-    pub(crate) const LIGHT: usize = 21;
-    pub(crate) const LIGHT_WIDE: usize = 22;
-
-    #[inline(always)]
-    pub(crate) fn clock() -> u64 {
-        0
-    }
-
-
-
-
-
-
-
-    #[inline(always)]
-    pub(crate) fn check() -> bool {
-        false
-    }
-
-    #[inline(always)]
-    pub(crate) fn add(_at: usize, _n: u64) {}
-
-    #[inline(always)]
-    pub(crate) fn timed<T>(_at: usize, f: impl FnOnce() -> T) -> T {
-        f()
-    }
-
-    #[inline(always)]
-    pub(crate) fn end_sweep() {}
 }
 
 #[cfg(test)]
