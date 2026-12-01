@@ -258,10 +258,9 @@ fn copy(eng: &Engine, f: &Tdd, numbering: &Numbering) -> Result<Tdd, OperationEr
 /// The level counts `f` keeps, each column's values in its level's new order.
 fn renumber_counts(eng: &Engine, f: &Tdd, counts: &LevelCounts, numbering: &Numbering) -> Result<LevelCounts, OperationError> {
     let mut out = LevelCounts::none(eng, f.levels.len())?;
-    for i in 0..f.levels.len() {
+    for (i, order) in numbering.old.iter().enumerate() {
         let t = VtreeIdx(i as u32);
         let Some(column) = counts.column(t) else { continue };
-        let order = &numbering.old[i];
         if order.is_empty() {
             out.set(t, Arc::clone(column));
             continue;

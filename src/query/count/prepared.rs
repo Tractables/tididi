@@ -417,8 +417,8 @@ impl Prepared {
             .get_disjoint_mut([t.idx(), l.idx(), r.idx()])
             .expect("distinct query columns");
         let mut bad = 0u64;
-        for i in 0..packed.tracked {
-            bad |= match pins.get(packed.vars[i].idx()).and_then(|pin| pin.value) {
+        for (i, var) in packed.vars[..packed.tracked].iter().enumerate() {
+            bad |= match pins.get(var.idx()).and_then(|pin| pin.value) {
                 Some(false) => 1 << (2 * i),
                 Some(true) => 2 << (2 * i),
                 None => 0,

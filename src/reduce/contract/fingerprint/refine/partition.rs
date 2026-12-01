@@ -359,8 +359,8 @@ impl Partition<'_> {
     ) -> Result<usize, OperationError> {
         let words = width.div_ceil(64);
         let mut unnamed = 0;
-        for w in 0..words {
-            let clear = !self.bits[w][0] & bits::word_mask(width, w);
+        for (w, word) in self.bits[..words].iter().enumerate() {
+            let clear = !word[0] & bits::word_mask(width, w);
             unnamed += clear.count_ones() as usize;
         }
         if unnamed < 2 {
@@ -380,8 +380,7 @@ impl Partition<'_> {
                 }
             }
         }
-        for w in 0..words {
-            let [moved, alone] = &mut self.bits[w];
+        for [moved, alone] in &mut self.bits[..words] {
             *alone |= !*moved;
             *moved = u64::MAX;
         }

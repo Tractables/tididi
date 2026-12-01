@@ -133,8 +133,8 @@ pub(super) fn fuse_pairs_inner(
     // A weighted group the pinned column cannot hold stays unfused, so only
     // an unweighted fusion is recorded.
     if !weighted {
-        for bi in 0..scratch.boundaries.len() {
-            record_fused(eng, tdd, scratch.boundaries[bi].1);
+        for &(_, parent, _) in &scratch.boundaries {
+            record_fused(eng, tdd, parent);
         }
     }
     Ok(fused)

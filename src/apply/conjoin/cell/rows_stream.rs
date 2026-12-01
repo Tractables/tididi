@@ -1577,7 +1577,9 @@ impl<'b> ValueSide<'b> {
         let bit = 1u8 << k;
         for ((lane, mark), (&v, &d)) in self
             .lanes
-            .chunks_exact_mut(LANES)
+            .as_chunks_mut::<LANES>()
+            .0
+            .iter_mut()
             .zip(self.marks.iter_mut())
             .zip(vals.iter().zip(dead))
         {
@@ -3843,15 +3845,15 @@ fn flag_bits(flags: &[u8]) -> (u64, u64) {
     const GATHER: u64 = 0x0102_0408_1020_4080;
     const LOW: u64 = 0x0101_0101_0101_0101;
     let (mut live, mut inexact) = (0u64, 0u64);
-    let mut eights = flags.chunks_exact(8);
+    let (eights, rest) = flags.as_chunks::<8>();
     let mut at = 0;
-    for c in &mut eights {
-        let w = u64::from_le_bytes(c.try_into().expect("eight flags"));
+    for &c in eights {
+        let w = u64::from_le_bytes(c);
         live |= ((w & LOW).wrapping_mul(GATHER) >> 56) << at;
         inexact |= (((w >> 1) & LOW).wrapping_mul(GATHER) >> 56) << at;
         at += 8;
     }
-    for (x, &f) in eights.remainder().iter().enumerate() {
+    for (x, &f) in rest.iter().enumerate() {
         live |= u64::from(f & LIVE) << (at + x);
         inexact |= u64::from((f & INEXACT) >> 1) << (at + x);
     }

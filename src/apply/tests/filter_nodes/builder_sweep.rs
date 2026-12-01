@@ -84,7 +84,7 @@ pub(super) fn image(f: &Tdd) -> String {
         level.forget_held_pairs();
         level.uneven = 0;
     }
-    format!("{:?}\n{:?}\n{:?}", &*g.levels, g.output, g.dirty)
+    format!("{:?}\n{:?}\n{:?}", *g.levels, g.output, g.dirty)
 }
 
 /// [`image`] of `f` with every inlined-side marker cleared.

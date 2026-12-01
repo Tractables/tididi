@@ -1045,14 +1045,14 @@ fn end_move(eng: &Engine, tree: &mut Vtree, pending: PendingTopo, mv: PoolMove, 
 }
 
 /// Whether [`PoolDescent::probe_pivot`] charges a cached refusal rather than probing again.
+#[cfg(not(test))]
 #[inline]
 fn replay_refusals() -> bool {
-    #[cfg(test)]
-    if !tests::replays_refusal() {
-        return false;
-    }
     true
 }
+
+#[cfg(test)]
+use tests::replays_refusal as replay_refusals;
 
 /// The slot of a move among its pivot's four in [`Known::refusals`].
 fn move_slot(kind: RotationKind, crossed: bool) -> usize {

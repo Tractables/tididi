@@ -59,8 +59,8 @@ pub(crate) fn fold_fast<const LM: bool, const RM: bool>(
 ) -> Option<u128> {
     let mut t0: u128 = 0;
     let mut t1: u128 = 0;
-    let mut it = pairs.chunks_exact(2);
-    for c in it.by_ref() {
+    let (twos, rest) = pairs.as_chunks::<2>();
+    for c in twos {
         // Safety: see `read_fast` — fold pairs are live cells with in-bounds refs.
         let (l0, r0, l1, r1) = unsafe {
             (
@@ -80,7 +80,7 @@ pub(crate) fn fold_fast<const LM: bool, const RM: bool>(
             _ => return None,
         }
     }
-    for pair in it.remainder() {
+    for pair in rest {
         // Safety: see `read_fast`.
         let (lc, rc) = unsafe {
             (
