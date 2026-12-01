@@ -17,6 +17,7 @@ pub use implicit::{described, redescribed, stored_moved, Digit, ImplicitLevel, F
 pub(crate) use implicit::{floor, kept_capacity, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PairArena, PlannedMove, Places, StoreRoom};
 pub use nodes::{Nodes, NodesIter};
 pub(crate) use nodes::NodeArena;
+pub use pairs::PairSlices;
 pub(crate) use pairs::{Pairs, StoredPairs};
 pub(crate) use pairs::{decoded, inline_pair, sort_pairs};
 pub(crate) use marginal::{assert_can_make_marginal, non_marginal_child};

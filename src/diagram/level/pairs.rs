@@ -124,6 +124,42 @@ pub(crate) struct StoredPairs<'a> {
     arena: &'a [ChildPair],
 }
 
+/// A level's pairs as one slice per node, every coefficient 1
+/// ([`TddLevel::pair_slices`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PairSlices<'a>(StoredPairs<'a>);
+
+impl<'a> PairSlices<'a> {
+    /// The number of nodes, [`TddLevel::nodes`]`().len()`.
+    #[inline]
+    pub fn len(self) -> usize {
+        self.0.nodes().len()
+    }
+
+    /// Whether the level has no node.
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// The pairs of node `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not below [`len`](Self::len).
+    #[inline]
+    pub fn node(self, idx: usize) -> &'a [ChildPair] {
+        self.0.of_idx(idx)
+    }
+
+    /// Each node's pairs, in node order.
+    #[inline]
+    pub fn iter(self) -> impl ExactSizeIterator<Item = &'a [ChildPair]> + Clone + 'a {
+        let stored = self.0;
+        stored.nodes().iter().map(move |node| stored.of(node))
+    }
+}
+
 impl<'a> StoredPairs<'a> {
     /// The pairs of `node`, which must describe a node of this level.
     ///
@@ -299,6 +335,34 @@ impl TddLevel {
     pub fn node_pairs(&self, idx: usize) -> impl Iterator<Item = (ChildPair, Coefficient<'_>)> + Clone + '_ {
         let column = self.pairs.counts().unwrap_or(CountColumn::none());
         self.counted_pairs_of_idx(idx).map(move |(pair, w)| (pair, Coefficient(column.value(w))))
+    }
+
+    /// The level's pairs as one slice per node, when the level stores its
+    /// pairs and has no count column, so that every coefficient
+    /// [`node_pairs`](Self::node_pairs) would give is 1. `None` on an
+    /// implicit level, whose pairs are generated from its description, and
+    /// on a level with a count column (a level of a counted home); read
+    /// those with [`node_pairs`](Self::node_pairs).
+    ///
+    /// ```
+    /// use tididi::vtree::Home;
+    /// use tididi::{Tdd, Vtree};
+    ///
+    /// let vtree = Home::new(Vtree::balanced(2));
+    /// let f = Tdd::clause(&vtree, [1, 2])?;
+    /// let out = f.output();
+    /// let root = f.level(out.vtree);
+    /// let slices = root.pair_slices().expect("a stored level of a plain home");
+    /// let pairs: Vec<_> = root.node_pairs(out.local.idx()).map(|(p, _)| p).collect();
+    /// assert_eq!(slices.node(out.local.idx()), &pairs[..]);
+    /// # Ok::<(), tididi::OperationError>(())
+    /// ```
+    #[inline]
+    pub fn pair_slices(&self) -> Option<PairSlices<'_>> {
+        if self.pairs.counts().is_some() {
+            return None;
+        }
+        self.stored_counted().map(PairSlices)
     }
 
     /// The level's pairs, stored or described. Not valid on a marginal

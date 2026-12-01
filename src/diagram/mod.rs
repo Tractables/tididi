@@ -198,7 +198,7 @@ pub(crate) use semiring::{bounded_key, weight_key, InlineSlots, ScaledSum, Weigh
 pub use weights::{Arithmetic, FreeWeight, Weights};
 
 // level
-pub use level::{described, redescribed, stored_moved, Coefficient, CountOverflow, Digit, ImplicitLevel, Nodes, NodesIter, TddLevel, FLOOR};
+pub use level::{described, redescribed, stored_moved, Coefficient, CountOverflow, Digit, ImplicitLevel, Nodes, NodesIter, PairSlices, TddLevel, FLOOR};
 pub(crate) use level::{Pairs, StoredPairs};
 pub(crate) use level::{assert_can_make_marginal, collect_pairs, count_of, repeats_a_pair, CountColumn, decoded, PairCount, Stop, StructuralReads, WIDE, floor, inline_pair, reserve_node_room, sort_pairs, stored_levels_forced, ChildKept, NodeChunks, NodeCursor, PlannedMove, RangeTable, StoreRoom};
 // The invariant checks read a level's state; they compile where `test_helpers` does.
