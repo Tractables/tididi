@@ -1414,7 +1414,7 @@ impl crate::diagram::Tdd {
 
     /// The marginal child of structural level `t` of an unweighted diagram,
     /// whose count values can take `t`'s coefficients, and its side.
-    fn value_child(&self, t: crate::vtree::VtreeIdx) -> Option<(usize, crate::diagram::ChildSide)> {
+    pub(crate) fn value_child(&self, t: crate::vtree::VtreeIdx) -> Option<(usize, crate::diagram::ChildSide)> {
         use crate::diagram::ChildSide;
         if self.weight_table().is_some() || self.levels[t.idx()].is_marginal() {
             return None;

@@ -169,15 +169,7 @@ pub(crate) fn scale_pair_counts(f: &mut Tdd, lim: &Limits, k: impl Into<u128>) -
 pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>, at: impl Fn(crate::vtree::VtreeIdx) -> bool) -> Result<(), OperationError> {
     let k = num_bigint::BigUint::from(k.into());
     for t in f.count_levels(lim)?.into_iter().filter(|&t| at(t)) {
-        let old = f.stored_level(t);
-        let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
-            for (p, c) in old.counted_pairs_of_idx(i) {
-                let c = column.word(lim, crate::diagram::count_of(old.coef(c).to_biguint() * &k))?;
-                lim.try_push(buf, (p, c))?;
-            }
-            Ok(())
-        })?;
-        f.rewrite_level(t, |level| *level = fresh);
+        scale_level_counts(f, lim, &k, t)?;
         if !f.vtree().counted() {
             f.expand_level_counts(lim, t)?;
         }
@@ -185,6 +177,21 @@ pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>
     if !f.vtree().counted() {
         f.close_marked_levels();
     }
+    Ok(())
+}
+
+/// Multiply every coefficient of stored level `t` of `f` by `k`, giving it a
+/// column where it has none, count level or not.
+pub(crate) fn scale_level_counts(f: &mut Tdd, lim: &Limits, k: &num_bigint::BigUint, t: crate::vtree::VtreeIdx) -> Result<(), OperationError> {
+    let old = f.stored_level(t);
+    let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
+        for (p, c) in old.counted_pairs_of_idx(i) {
+            let c = column.word(lim, crate::diagram::count_of(old.coef(c).to_biguint() * k))?;
+            lim.try_push(buf, (p, c))?;
+        }
+        Ok(())
+    })?;
+    f.rewrite_level(t, |level| *level = fresh);
     Ok(())
 }
 

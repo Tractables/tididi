@@ -48,7 +48,9 @@ pub(super) fn choose(
     let stores = |op: &Held<'_>, at: usize| !op.passes(at) && !op.level(at).is_marginal();
     let summed = |c: VtreeIdx| {
         let at = c.idx();
-        !vtree.node(c).is_leaf() && sweep.targets.contains(at) && !cone.free_at(at) && stores(f, at) && stores(g, at)
+        let target = !vtree.node(c).is_leaf() && sweep.targets.contains(at);
+        debug_assert!(!target || !f.level(at).is_table() && !g.level(at).is_table(), "summed level {at} is a table level");
+        target && !cone.free_at(at) && stores(f, at) && stores(g, at)
     };
     let (left, right) = vtree.children(root);
     if !summed(left) && !summed(right) {
@@ -115,6 +117,12 @@ pub(super) fn choose(
     }
     spine.reverse();
     crate::apply::conjoin::note_spine(spine.len());
+    #[cfg(test)]
+    crate::apply::conjoin::tests::note_spine_levels(
+        vtree,
+        spine.iter().map(|&k| cone.built[k]).collect(),
+        vtree.bottomup().filter(|&t| [f, g].iter().any(|op| !op.passes(t.idx()) && op.level(t).is_table())).collect(),
+    );
     Ok(spine)
 }
 

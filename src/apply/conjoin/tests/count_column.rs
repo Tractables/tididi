@@ -157,6 +157,20 @@ fn targets_noted() -> [usize; 7] {
 }
 
 thread_local! {
+    static COPIED: std::cell::RefCell<Vec<VtreeIdx>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Count a summed level whose coefficients the sweep writes as copies.
+pub(in crate::apply::conjoin) fn note_copied(t: VtreeIdx) {
+    COPIED.with(|c| c.borrow_mut().push(t));
+}
+
+/// The levels written as copies since the last call.
+fn copied_levels() -> Vec<VtreeIdx> {
+    COPIED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+thread_local! {
     static SPINE_COUNTED: [std::cell::Cell<usize>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
 }
 
@@ -179,23 +193,62 @@ struct SpineNoted {
     spine: [usize; 5],
     wanted_folds: u64,
     folded: usize,
+    /// Conjunctions refused for a wide coefficient written as copies, and
+    /// of them those where only f had wide coefficients.
+    refused: usize,
+    refused_on_f: usize,
+    /// Conjunctions whose spine wrote as copies a level prepared by
+    /// [`Scaling::OverValues`], and the conjunctions with such a level.
+    over_values: usize,
+    prepared: usize,
+}
+
+/// How [`spine_products`] scales the coefficients at the summed levels
+/// where an operand has a column, each scaled level multiplying the count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scaling {
+    /// By 1 and by 2, f's column where both have one.
+    Small,
+    /// By 1 and by 2^31 + 11, f's columns only.
+    Wide,
+    /// By 1 and by 2^31 + 11, every column of either operand.
+    WideBoth,
+    /// Each summed level over a marginal child with counts, g's first:
+    /// its coefficients times 2^29 folded into the child's values, then a
+    /// column of 2 on the level, so that a fold of the 2 into the child
+    /// would write a value past an inline reference.
+    OverValues,
+}
+
+impl Scaling {
+    fn factors(self) -> &'static [u128] {
+        match self {
+            Scaling::Small => &[1, 2],
+            Scaling::Wide | Scaling::WideBoth => &[1, (1 << 31) + 11],
+            Scaling::OverValues => &[1],
+        }
+    }
 }
 
 /// Summing conjunctions of owned operands of `n` variables, summed at
-/// random before on a counted home, each count-level coefficient at a summed
-/// level scaled by 1 and by 2 in turn, counted with every spine forced and
-/// folded on its wanted cells and counted without: both counts, and the
-/// diagram's count where the spine's, agree, and at factor 1 equal the
-/// brute-force count.
-fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> SpineNoted {
-    use crate::reduce::tests::count_column::scale_pair_counts_at;
-    use crate::test_helpers::brute_force_count;
+/// random before on a counted home, coefficients at summed levels scaled
+/// as `scaling` says, counted with every spine forced and folded on its
+/// wanted cells and counted without: both counts, and the diagram's count
+/// where the spine's, are the brute-force count times the scaling. A
+/// refusal for a wide coefficient comes only where one is written as
+/// copies, and leaves borrowed operands as they were.
+fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize, scaling: Scaling) -> SpineNoted {
+    use crate::limits::OperationError;
+    use crate::reduce::tests::count_column::{scale_level_counts, scale_pair_counts_at};
+    use crate::test_helpers::{brute_force_count, same_storage};
     let mut rng = Lcg::new(seed);
     let eng = engine(true);
+    let lim = eng.limits();
     let spine_noted = || -> [usize; 5] { SPINE_COUNTED.with(|m| std::array::from_fn(|k| m[k].get())) };
     let (targets_before, spine_before) = (targets_noted(), spine_noted());
     let (folds_before, folded_before) = (super::wanted_sets()[2], FOLDED.with(std::cell::Cell::get));
-    let (mut conjunctions, mut absorbed) = (0, 0);
+    let (mut conjunctions, mut absorbed, mut refused, mut over_values) = (0, 0, 0, 0);
+    let (mut refused_on_f, mut prepared_any) = (0, 0);
     for round in 0..rounds {
         let n = n_vars.start + rng.below(u64::from(n_vars.end - n_vars.start)) as u32;
         let mut own = (Vec::new(), Vec::new(), Vec::new());
@@ -236,44 +289,84 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
             let below_root: Vec<VtreeIdx> = internal.iter().copied().filter(|&v| v != root).collect();
             let some: Vec<VtreeIdx> = internal.iter().copied().filter(|_| rng.below(4) != 0).collect();
             for targets in [&below_root, &internal, &some] {
-                let at: Vec<VtreeIdx> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&t| f.stored_level(t).pair_counts_column().is_some() || g.stored_level(t).pair_counts_column().is_some())
-                    .collect();
-                for k in [1u128, 2] {
+                let column = |o: &Tdd, t: VtreeIdx| o.stored_level(t).pair_counts_column().is_some();
+                let at: Vec<VtreeIdx> = targets.iter().copied().filter(|&t| column(&f, t) || column(&g, t)).collect();
+                for &k in scaling.factors() {
                     let (mut h, mut j) = (f.clone(), g.clone());
-                    for &t in &at {
-                        let o = if f.stored_level(t).pair_counts_column().is_some() { &mut h } else { &mut j };
-                        scale_pair_counts_at(o, eng.limits(), k, |s| s == t).unwrap();
+                    let mut times = BigUint::from(1u32);
+                    let mut prepared = Vec::new();
+                    // A closed diagram keeps no column over a summed child
+                    // ([`counted::fold_marginal_parents`]): one is put there.
+                    for &t in targets.iter().filter(|_| scaling == Scaling::OverValues) {
+                        if let Some(o) = [&mut j, &mut h].into_iter().find(|o| o.value_child(t).is_some()) {
+                            scale_level_counts(o, lim, &BigUint::from(1u32 << 29), t).unwrap();
+                            o.expand_level_counts(lim, t).unwrap();
+                            scale_level_counts(o, lim, &BigUint::from(2u32), t).unwrap();
+                            times *= 1u64 << 30;
+                            prepared.push(t);
+                        }
                     }
+                    for &t in &at {
+                        let (in_f, in_g) = (column(&h, t), column(&j, t));
+                        let scaled: Vec<&mut Tdd> = match scaling {
+                            Scaling::Small => vec![if in_f { &mut h } else { &mut j }],
+                            Scaling::Wide if in_f => vec![&mut h],
+                            Scaling::Wide => vec![],
+                            Scaling::WideBoth => [(in_f, &mut h), (in_g, &mut j)].into_iter().filter(|o| o.0).map(|o| o.1).collect(),
+                            Scaling::OverValues => vec![],
+                        };
+                        for o in scaled {
+                            scale_pair_counts_at(o, lim, k, |s| s == t).unwrap();
+                            times *= k;
+                        }
+                    }
+                    let s = summing(&vtree, targets);
                     // As in `fold_summed_products`: a scaled operand can leave
                     // a pair-fusion group unfused, which a debug check rejects.
-                    let counts = || {
-                        let plain = eng.and_model_count(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
+                    let counts = || -> Result<(BigUint, [BigUint; 2], Vec<VtreeIdx>), OperationError> {
+                        let plain = eng.and_model_count(h.clone(), j.clone(), &s)?;
+                        copied_levels();
                         let spined = super::wanted_on(|| {
-                            super::spine_on(|| {
-                                let a = eng.and_model_count(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
-                                let p = eng.and_marginalizing_where(h.clone(), j.clone(), summing(&vtree, targets)).unwrap();
-                                [a, eng.model_count(&p).unwrap()]
+                            super::spine_on(|| -> Result<_, OperationError> {
+                                let a = eng.and_model_count(h.clone(), j.clone(), &s)?;
+                                let p = eng.and_marginalizing_where(h.clone(), j.clone(), &s)?;
+                                Ok([a, eng.model_count(&p)?])
                             })
-                        });
-                        (plain, spined)
+                        })?;
+                        Ok((plain, spined, copied_levels()))
                     };
                     let fusion = |e: &Box<dyn std::any::Any + Send>| {
                         e.downcast_ref::<String>().is_some_and(|m| m.contains("pair-fusion saturation"))
                     };
-                    let (plain, spined) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(counts)) {
-                        Ok(got) => got,
+                    let (plain, spined, copied) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(counts)) {
+                        Ok(Ok(got)) => got,
+                        Ok(Err(OperationError::WideCoefficient)) if k >= 1 << 31 => {
+                            // The sweep writes a level's coefficients as copies
+                            // where its route does not fold them, f's too.
+                            let copied = !copied_levels().is_empty();
+                            assert!(scaling == Scaling::WideBoth || copied || conjunction_expands(&h, &j), "round {round} {name}: a wide coefficient refused unwritten");
+                            refused_on_f += usize::from(scaling == Scaling::Wide);
+                            let (h0, j0) = (h.clone(), j.clone());
+                            let borrowed = super::wanted_on(|| super::spine_on(|| eng.and_marginalizing_where(&h, &j, &s)));
+                            assert!(same_storage(&h, &h0) && same_storage(&j, &j0), "round {round} {name}: an operand changed");
+                            match borrowed {
+                                Ok(p) => assert_eq!(p.model_count().unwrap(), &truth * &times, "round {round} {name}: borrowed"),
+                                Err(e) => assert_eq!(e, OperationError::WideCoefficient, "round {round} {name}: borrowed"),
+                            }
+                            refused += 1;
+                            continue;
+                        }
+                        Ok(Err(e)) => panic!("round {round} {name} factor {k}: {e:?}"),
                         Err(e) if fusion(&e) => continue,
                         Err(e) => std::panic::resume_unwind(e),
                     };
                     conjunctions += 1;
                     absorbed += usize::from(fired);
+                    over_values += usize::from(copied.iter().any(|t| prepared.contains(t)));
+                    prepared_any += usize::from(!prepared.is_empty());
+                    let want = &truth * &times;
                     assert!(spined.iter().all(|c| *c == plain), "round {round} {name} factor {k}: spine {spined:?}, plain {plain}");
-                    if k == 1 {
-                        assert_eq!(plain, truth, "round {round} {name}");
-                    }
+                    assert_eq!(plain, want, "round {round} {name} factor {k}");
                 }
             }
         }
@@ -286,6 +379,10 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
         spine: std::array::from_fn(|k| spine[k] - spine_before[k]),
         wanted_folds: super::wanted_sets()[2] - folds_before,
         folded: FOLDED.with(std::cell::Cell::get) - folded_before,
+        refused,
+        refused_on_f,
+        over_values,
+        prepared: prepared_any,
     }
 }
 
@@ -293,7 +390,7 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
 /// wanted cells, by rows.
 #[test]
 fn a_spine_folds_f_coefficients_on_its_wanted_cells() {
-    let noted = spine_products(0x5917_e001, 6..13, 40);
+    let noted = spine_products(0x5917_e001, 6..13, 40, Scaling::Small);
     eprintln!("{noted:?}");
     assert!(noted.conjunctions > 0 && noted.wanted_folds > 0, "{noted:?}");
     assert!(noted.spine[0] > 0 && noted.targets[0] > 0, "no spine level folded f's coefficients: {noted:?}");
@@ -303,9 +400,35 @@ fn a_spine_folds_f_coefficients_on_its_wanted_cells() {
 /// before its build, and its wanted sets, read before, still hold.
 #[test]
 fn a_spine_writes_g_coefficients_as_copies() {
-    let noted = spine_products(0x5917_e003, 6..13, 40);
+    let noted = spine_products(0x5917_e003, 6..13, 40, Scaling::Small);
     eprintln!("{noted:?}");
     assert!(noted.spine[1] > 0 && noted.targets[6] > 0, "no spine level wrote g's coefficients: {noted:?}");
+}
+
+/// A spine level where an operand's column stands over a marginal child
+/// with counts, each coefficient times the child's value past an inline
+/// reference: the sweep writes the coefficients as copies, which leave the
+/// pairs the level's wanted sets were read from, and counts alike.
+#[test]
+fn a_spine_level_over_a_value_child_writes_copies() {
+    let noted = spine_products(0x5917_e007, 6..13, 60, Scaling::OverValues);
+    eprintln!("{noted:?}");
+    assert!(noted.prepared > 0 && noted.over_values > 0, "no spine wrote copies over a prepared child: {noted:?}");
+    assert!(noted.spine[1] > 0 && noted.targets[6] > 0, "{noted:?}");
+}
+
+/// A coefficient of 2^31 or more on f at a spine level folds on the
+/// wanted cells; with wide columns on both operands a conjunction that
+/// must write one as copies refuses it and leaves its operands as given.
+#[test]
+fn wide_coefficients_on_a_spine() {
+    let noted = spine_products(0x5917_e001, 6..13, 40, Scaling::Wide);
+    eprintln!("f wide: {noted:?}");
+    assert!(noted.targets[5] > 0 && noted.wanted_folds > 0 && noted.spine[0] > 0, "{noted:?}");
+    assert_eq!(noted.refused, noted.refused_on_f);
+    let noted = spine_products(0x5917_e009, 6..13, 40, Scaling::WideBoth);
+    eprintln!("both wide: {noted:?}");
+    assert!(noted.refused > 0 && noted.conjunctions > 0, "{noted:?}");
 }
 
 /// Operands reduced under a gate that absorbs on small diagrams: summing
@@ -315,7 +438,7 @@ fn a_spine_writes_g_coefficients_as_copies() {
 fn spines_read_absorbed_operands() {
     use crate::reduce::contract::tests::absorb as absorb_tests;
     absorb_tests::absorb_loosely();
-    let noted = spine_products(0x5917_e006, 8..14, 60);
+    let noted = spine_products(0x5917_e006, 8..14, 60, Scaling::Small);
     eprintln!("{noted:?}");
     assert!(noted.absorbed > 0, "no conjunction of an absorbed operand: {noted:?}");
     assert!(noted.wanted_folds > 0, "{noted:?}");
@@ -327,7 +450,7 @@ fn spines_read_absorbed_operands() {
 /// child holds.
 #[test]
 fn a_level_over_a_child_folded_on_its_wanted_cells_folds_coefficients() {
-    let noted = spine_products(0x5917_e002, 6..13, 40);
+    let noted = spine_products(0x5917_e002, 6..13, 40, Scaling::Small);
     eprintln!("{noted:?}");
     assert!(noted.spine[2] > 0 && noted.folded > 0, "no level folded over a wanted fold: {noted:?}");
 }
@@ -343,7 +466,7 @@ fn a_level_over_a_complete_summed_child_reads_its_cells() {
     let mut complete = [0; 2];
     for mode in 0..3 {
         let _sparse = (mode == 2).then(|| ForcedThresholds::install(SPARSE));
-        let noted = super::word_cells_set(mode == 1, || spine_products(0x5917_e004 + mode, 6..11, 20));
+        let noted = super::word_cells_set(mode == 1, || spine_products(0x5917_e004 + mode, 6..11, 20, Scaling::Small));
         eprintln!("mode {mode}: {noted:?}");
         complete[0] += noted.spine[3];
         complete[1] += noted.spine[4];

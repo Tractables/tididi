@@ -36,6 +36,7 @@ mod wanted;
 mod wanted_kept;
 mod stops;
 mod stream_slots;
+mod tables;
 mod view;
 mod word_cells;
 
@@ -124,6 +125,44 @@ pub(super) fn note_spine(levels: usize) {
 /// levels.
 pub(super) fn spines() -> [u64; 2] {
     SPINES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Whether spines are logged on this thread ([`spines_logged`]).
+    static SPINE_LOG_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPINE_LOG: std::cell::RefCell<Vec<SpineLogged>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A spine taken while [`spines_logged`]: its levels, the levels where an
+/// operand stores a table, and each (spine level, table level) pair where
+/// the spine level below the root is the table level, above it or under it.
+#[derive(Debug)]
+pub(super) struct SpineLogged {
+    pub(super) levels: usize,
+    pub(super) tables: usize,
+    pub(super) crossing: Vec<(u32, u32)>,
+}
+
+pub(in crate::apply::conjoin) fn note_spine_levels(vtree: &Vtree, spine: Vec<VtreeIdx>, tables: Vec<VtreeIdx>) {
+    use crate::diagram::tdd::tables::is_under;
+    if !SPINE_LOG_ON.with(std::cell::Cell::get) {
+        return;
+    }
+    let below_root = spine.iter().filter(|&&s| s != vtree.root());
+    let crossing = below_root
+        .flat_map(|&s| tables.iter().map(move |&r| (s, r)))
+        .filter(|&(s, r)| s == r || is_under(vtree, r, s) || is_under(vtree, s, r))
+        .map(|(s, r)| (s.0, r.0))
+        .collect();
+    let logged = SpineLogged { levels: spine.len(), tables: tables.len(), crossing };
+    SPINE_LOG.with(|log| log.borrow_mut().push(logged));
+}
+
+/// `f`'s result and the spines its sweeps took.
+pub(super) fn spines_logged<R>(f: impl FnOnce() -> R) -> (R, Vec<SpineLogged>) {
+    SPINE_LOG.with(|log| log.borrow_mut().clear());
+    let out = with_flag(&SPINE_LOG_ON, f);
+    (out, SPINE_LOG.with(|log| std::mem::take(&mut *log.borrow_mut())))
 }
 
 thread_local! {

@@ -582,6 +582,8 @@ fn expand_summed_level(eng: &Engine, f: &mut Held<'_>, g: &mut Held<'_>, t: Vtre
         }
         debug_assert!(!op.is_viewed(), "a summed level with coefficients is read without a view");
         let tdd = op.owned().expect("an operand left with coefficients at a summed level is owned");
+        #[cfg(test)]
+        super::tests::count_column::note_copied(t);
         tdd.write_level_copies(eng.limits(), t)
     }
     expand(eng, f, t)?;

@@ -268,6 +268,7 @@ pub(super) fn find(
     lim.reserve(&mut steps, spine.len())?;
     for (i, &k) in spine.iter().enumerate() {
         let t = cone.built[k];
+        debug_assert!(!f.level(t).is_table() && !g.level(t).is_table(), "spine level {} is a table level", t.idx());
         let pairs = f.level(t.idx()).live_pairs() as f64;
         let products = pairs * g.level(t.idx()).live_pairs() as f64;
         let live = match i.checked_sub(1) {
