@@ -1229,7 +1229,7 @@ use tests::{
     single_rows_forced_off, word_cells_forced,
     word_rows_sorted_forced,
     builds_past_cap_forced, note_refused_past_cap,
-    note_spine, spine_forced, note_wanted, note_wanted_fold, wanted_forced,
+    note_spine, spine_forced, note_wanted, note_wanted_fold, note_wanted_kept, kept_forced_off, wanted_forced,
 };
 
 mod probes;

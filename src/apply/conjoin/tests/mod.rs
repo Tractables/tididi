@@ -32,6 +32,7 @@ mod self_conjunction;
 mod single_rows;
 mod spine;
 mod wanted;
+mod wanted_kept;
 mod stops;
 mod stream_slots;
 mod view;
@@ -158,6 +159,37 @@ pub(super) fn note_wanted_fold() {
         let [n, proper, folded] = c.get();
         c.set([n, proper, folded + 1]);
     });
+}
+
+thread_local! {
+    /// The levels built on their wanted cells on this thread, their wanted
+    /// cells and their cells ([`wanted_kept`]).
+    static WANTED_KEPT: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// Whether no chain on this thread is built on its wanted cells
+    /// ([`kept_off`]).
+    static KEPT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn note_wanted_kept(wanted: u64, cells: u64, cross: bool) {
+    WANTED_KEPT.with(|c| {
+        let [n, w, all, crossed] = c.get();
+        c.set([n + 1, w + wanted, all + cells, crossed + u64::from(cross)]);
+    });
+}
+
+/// The levels built on their wanted cells on this thread so far, their
+/// wanted cells, their cells, and the cross levels among them.
+pub(super) fn wanted_kept() -> [u64; 4] {
+    WANTED_KEPT.with(std::cell::Cell::get)
+}
+
+pub(super) fn kept_forced_off() -> bool {
+    KEPT_OFF.with(std::cell::Cell::get)
+}
+
+/// Run `f` with every chain built whole.
+pub(crate) fn kept_off<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&KEPT_OFF, f)
 }
 
 /// The wanted sets found on this thread so far, those of fewer products

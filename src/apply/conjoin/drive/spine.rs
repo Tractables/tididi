@@ -75,10 +75,7 @@ pub(super) fn choose(
     if below[root.idx()].0 < MIN_CELLS && !crate::apply::conjoin::spine_forced() {
         return Ok(Vec::new());
     }
-    let position = |c: VtreeIdx| {
-        let k = cone.built.partition_point(|&s| vtree.topo_pos(s) < vtree.topo_pos(c));
-        (cone.built.get(k) == Some(&c)).then_some(k)
-    };
+    let position = |c: VtreeIdx| position(vtree, cone.built, c);
     let eligible = |c: VtreeIdx| -> Option<usize> {
         let at = c.idx();
         let k = position(c)?;
@@ -119,6 +116,118 @@ pub(super) fn choose(
     spine.reverse();
     crate::apply::conjoin::note_spine(spine.len());
     Ok(spine)
+}
+
+/// The fewest grid cells of a chain the sweep passes wanted cells down.
+pub(super) const CHAIN_MIN_CELLS: u64 = 4096;
+
+/// A run of pass levels linked by their passed children, ending at a cross
+/// level, or above a leaf or a level where both operands store pairs, under
+/// a parent where both store pairs: its cells are built where the parent
+/// reads them ([`super::wanted::find_chain`]).
+pub(super) struct Chain {
+    /// Its positions in `run.cone.built`, top-down.
+    pub(super) levels: Vec<usize>,
+    pub(super) parent: usize,
+    /// The parent's other child, where it is built before the chain and its
+    /// dead cells kill the products that read them.
+    pub(super) sibling: Option<VtreeIdx>,
+    pub(super) cells: u64,
+}
+
+/// The positions of a level in `run.cone.built`, where it is built.
+fn position(vtree: &crate::vtree::Vtree, built: &[VtreeIdx], c: VtreeIdx) -> Option<usize> {
+    let k = built.partition_point(|&s| vtree.topo_pos(s) < vtree.topo_pos(c));
+    (built.get(k) == Some(&c)).then_some(k)
+}
+
+/// The sweep's chains, by parent position; none where no operand passes.
+/// A pass level where the passing operand has one node is in none: the
+/// identity and carry routes of `take_pass_level` take it whole. Unless
+/// every pass is forced, only chains whose sibling the cone's order builds
+/// first and whose cells could pay for a mark.
+///
+/// # Errors
+///
+/// [`OperationError::OverBudget`] when a list cannot grow.
+pub(super) fn chains(
+    eng: &Engine,
+    run: &ApplyRun,
+    f: &Held<'_>,
+    g: &Held<'_>,
+    sweep: &Sweep<'_>,
+    spine: &[usize],
+) -> Result<Vec<Chain>, OperationError> {
+    let mut chains = Vec::new();
+    if !run.passing || crate::apply::conjoin::kept_forced_off() {
+        return Ok(chains);
+    }
+    let (vtree, cone) = (sweep.vtree, run.cone);
+    let lim = eng.limits();
+    let cells = |t: VtreeIdx| (run.f_widths[t.idx()] as u64).saturating_mul(run.g_widths[t.idx()] as u64);
+    let built = |c: VtreeIdx| !vtree.node(c).is_leaf() && !cone.free_at(c.idx());
+    // A chain level, and its passed child where one operand passes.
+    let link = |c: VtreeIdx| -> Option<Option<VtreeIdx>> {
+        let at = c.idx();
+        if vtree.node(c).is_leaf() {
+            return None;
+        }
+        let below = match (f.passes(at), g.passes(at)) {
+            (true, true) => None,
+            (false, false) => return None,
+            (pass_f, _) => {
+                let (passing, wp) = if pass_f { (f, run.f_widths[at]) } else { (g, run.g_widths[at]) };
+                if wp <= 1 {
+                    return None;
+                }
+                let (left, right) = vtree.children(c);
+                Some(if passing.is_free(left.idx()) { right } else { left })
+            }
+        };
+        built(c).then_some(below)
+    };
+    let stores = |op: &Held<'_>, at: usize| !op.passes(at) && !op.level(at).is_marginal();
+    let forced = crate::apply::conjoin::wanted_forced();
+    let mut walked = Vec::new();
+    for (k, &t) in cone.built.iter().enumerate() {
+        if vtree.node(t).is_leaf() || !stores(f, t.idx()) || !stores(g, t.idx()) {
+            continue;
+        }
+        let (left, right) = vtree.children(t);
+        for top in [left, right] {
+            let Some(mut below) = link(top) else { continue };
+            walked.clear();
+            let mut u = top;
+            let mut sum = 0u64;
+            loop {
+                lim.try_push(&mut walked, u)?;
+                sum = sum.saturating_add(cells(u));
+                match below.and_then(|c| Some((c, link(c)?))) {
+                    Some((c, next)) => (u, below) = (c, next),
+                    None => break,
+                }
+            }
+            if sum < CHAIN_MIN_CELLS && !forced {
+                continue;
+            }
+            // The sibling's dead cells are read where the cone's order
+            // builds it before the chain, as it does a right sibling.
+            let sibling = if top == left { right } else { left };
+            let sibling = (spine.binary_search(&k).is_err() && built(sibling) && vtree.topo_pos(sibling) < vtree.topo_pos(u))
+                .then_some(sibling);
+            if !forced && !sibling.is_some_and(|_| super::wanted::might_pay(run, (t, top), sum)) {
+                continue;
+            }
+            let mut levels = Vec::new();
+            lim.reserve(&mut levels, walked.len())?;
+            levels.extend(walked.iter().map_while(|&u| position(vtree, cone.built, u)));
+            debug_assert_eq!(levels.len(), walked.len(), "a chain level under level {} is not built", t.idx());
+            if levels.len() == walked.len() {
+                lim.try_push(&mut chains, Chain { levels, parent: k, sibling, cells: sum })?;
+            }
+        }
+    }
+    Ok(chains)
 }
 
 /// The positions of `built` in the order the sweep builds them: those off

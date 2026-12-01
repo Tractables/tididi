@@ -532,7 +532,11 @@ fn check_union(eng: &Engine, hm: &Home, f: &Tdd, g: &Tdd, trimmed: bool, what: &
         .map_err(|r| r.error)
         .unwrap();
     crate::reduce::close_constant(eng, &mut placed);
-    let outs = [eng.and(f, g), eng.and(g, f), eng.and(f.clone(), g), eng.and(f.clone(), g.clone())];
+    // A chain built on its wanted cells leaves out unreached nodes the
+    // placed conjunction keeps.
+    let outs = crate::apply::conjoin::tests::kept_off(|| {
+        [eng.and(f, g), eng.and(g, f), eng.and(f.clone(), g), eng.and(f.clone(), g.clone())]
+    });
     for (i, out) in outs.into_iter().enumerate() {
         let out = out.unwrap();
         let what = format!("{what} call {i}");

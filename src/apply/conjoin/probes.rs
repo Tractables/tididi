@@ -327,6 +327,16 @@ pub(super) fn note_wanted_fold() {}
 
 #[cfg(not(test))]
 #[inline(always)]
+pub(super) fn note_wanted_kept(_wanted: u64, _cells: u64, _cross: bool) {}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn kept_forced_off() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+#[inline(always)]
 pub(super) fn note_closed_in_sweep(_holes: bool) {}
 
 #[cfg(not(test))]

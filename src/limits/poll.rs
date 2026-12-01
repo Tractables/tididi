@@ -372,6 +372,12 @@ impl Limits {
         stop.unconditional.is_some_and(|at| self.reached(at, &mut now))
     }
 
+    /// Whether `pairs` more on the output-pair meter would reach the armed
+    /// pair floor.
+    pub(crate) fn pairs_reach_floor(&self, pairs: u64) -> bool {
+        self.stop.get().after_pairs.is_some_and(|(floor, _)| self.pairs_in_flight.get().saturating_add(pairs) >= floor)
+    }
+
     /// Whether no stop can fire while `work` more units reach the work clock
     /// and `pairs` more the output-pair meter, whenever the polls between
     /// fall: no callback decides, no rule reads the time, and each rule's

@@ -379,6 +379,11 @@ fn cross_operands(vtree: &crate::vtree::Home, rng: &mut Lcg) -> (Tdd, Tdd) {
 /// canonical once minimized.
 #[test]
 fn a_sparse_parent_reads_a_complete_child_by_arithmetic() {
+    // A chain built on its wanted cells skips the routes this counts.
+    kept_off(complete_child_read_by_arithmetic);
+}
+
+fn complete_child_read_by_arithmetic() {
     let floor = SparseRoute { sparsity: 1, min_grid: 0 };
     let mut rng = Lcg::new(0x5eed_a905);
     let before = complete_side_census();
