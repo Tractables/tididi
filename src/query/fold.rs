@@ -192,20 +192,7 @@ pub(crate) fn fold_level<F: LevelFold, const PREPARED: bool>(
     // A structural level has a slot a node.
     let n = width;
     if level.pair_counts_column().is_some() {
-        // No fold multiplies by a coefficient: each pair is summed as copies.
-        let mut buf = Vec::new();
-        for i in 0..n {
-            buf.clear();
-            for (p, c) in level.counted_pairs_of_idx(i) {
-                let c = crate::diagram::CountColumn::copies(c)?;
-                eng.limits().reserve(&mut buf, c)?;
-                buf.extend(std::iter::repeat_n(p, c));
-            }
-            gate.poll(buf.len() as u64 + 1)?;
-            let v = f.fold_node(PairsIter::slice(&buf), left, right);
-            f.set(eng, col, i, v)?;
-        }
-        return Ok(());
+        return fold_counted_nodes(f, eng, level, (left, right), col, gate);
     }
     let batch = if F::NODE_WORK { eng.limits().reduce_poll_stride().clamp(1, 256) as usize } else { n };
     let mut start = 0;
@@ -232,6 +219,34 @@ pub(crate) fn fold_level<F: LevelFold, const PREPARED: bool>(
             next = to;
         }
         start = end;
+    }
+    Ok(())
+}
+
+/// [`fold_level`]'s nodes on a level with a count column, out of line so
+/// that a plain level's loop inlines `fold_node` as before.
+#[cold]
+#[inline(never)]
+fn fold_counted_nodes<F: LevelFold>(
+    f: &F,
+    eng: &Engine,
+    level: &TddLevel,
+    (left, right): (Side<'_, F::Col>, Side<'_, F::Col>),
+    col: &mut F::Col,
+    gate: &mut PollGate,
+) -> Result<(), OperationError> {
+    // No fold multiplies by a coefficient: each pair is summed as copies.
+    let mut buf = Vec::new();
+    for i in 0..level.slot_count() {
+        buf.clear();
+        for (p, c) in level.counted_pairs_of_idx(i) {
+            let c = crate::diagram::CountColumn::copies(c)?;
+            eng.limits().reserve(&mut buf, c)?;
+            buf.extend(std::iter::repeat_n(p, c));
+        }
+        gate.poll(buf.len() as u64 + 1)?;
+        let v = f.fold_node(PairsIter::slice(&buf), left, right);
+        f.set(eng, col, i, v)?;
     }
     Ok(())
 }

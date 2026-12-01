@@ -158,7 +158,9 @@ fn unexpanded<T>(what: &str, pass: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Multiply every coefficient at every count level of `f` by `k`.
+/// Multiply every coefficient at every count level of `f` by `k`. On a
+/// vtree that is not counted, which holds no coefficients, each pair is
+/// written as its copies instead.
 pub(crate) fn scale_pair_counts(f: &mut Tdd, lim: &Limits, k: impl Into<u128>) -> Result<(), OperationError> {
     scale_pair_counts_at(f, lim, k, |_| true)
 }
@@ -176,6 +178,12 @@ pub(crate) fn scale_pair_counts_at(f: &mut Tdd, lim: &Limits, k: impl Into<u128>
             Ok(())
         })?;
         f.rewrite_level(t, |level| *level = fresh);
+        if !f.vtree().counted() {
+            f.expand_level_counts(lim, t)?;
+        }
+    }
+    if !f.vtree().counted() {
+        f.close_marked_levels();
     }
     Ok(())
 }

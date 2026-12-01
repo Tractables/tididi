@@ -1315,7 +1315,7 @@ impl super::TddLevel {
 impl crate::diagram::Tdd {
     /// Whether any level holds a count column.
     pub(crate) fn has_pair_counts(&self) -> bool {
-        self.levels.iter().any(|l| l.pair_counts_column().is_some())
+        self.vtree().counted() && self.levels.iter().any(|l| l.pair_counts_column().is_some())
     }
 
     /// [`expand_pair_counts`](super::TddLevel::expand_pair_counts) at every

@@ -318,6 +318,8 @@ fn classify(
 /// [`try_contract_leaf_twins`] on a level with a count column: a node's
 /// `Pos` and `Neg` partners are compared as multisets, each partner with the
 /// sum of its pairs' coefficients.
+#[cold]
+#[inline(never)]
 fn try_contract_counted(lim: &Limits, level: &TddLevel, side: ChildSide) -> Result<bool, OperationError> {
     let mut pos: Transient<'_, Vec<(EncodedChildRef, u64)>> = Transient::new(lim, Vec::new());
     let mut neg: Transient<'_, Vec<(EncodedChildRef, u64)>> = Transient::new(lim, Vec::new());
@@ -520,6 +522,8 @@ fn rewrite_level(lim: &Limits, tdd: &mut Tdd, parent_vi: VtreeIdx, side: ChildSi
 ///
 /// `Err(OperationError::OverBudget)` when an allocation is refused; the
 /// level is then as it was.
+#[cold]
+#[inline(never)]
 fn rewrite_counted_level(lim: &Limits, tdd: &mut Tdd, parent_vi: VtreeIdx, side: ChildSide) -> Result<(), OperationError> {
     let old = &tdd.levels[parent_vi.idx()];
     let fresh = TddLevel::build_counted(lim, old, old.nodes().len(), |i, buf, column| {
