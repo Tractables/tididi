@@ -378,8 +378,9 @@ pub(crate) struct ContractScratch {
     // ── `contract_twins` per-call buffers ──
     /// Working buffers cleared before planning each level's merges.
     pub(super) merge: MergeBuffers,
-    /// Absorption's buffers and its skips (`absorb`).
-    pub(super) absorb: super::absorb::AbsorbScratch,
+    /// Absorption's buffers (`absorb`), boxed on the first sweep that
+    /// absorbs: the pool moves and resets this struct on every sweep.
+    pub(super) absorb: Option<Box<super::absorb::AbsorbScratch>>,
 }
 
 // Each buffer is bounded against its own capacity, not against one buffer
@@ -433,7 +434,9 @@ impl Buffers for ContractScratch {
         visit(&mut self.unnamed);
         self.remap.buffers(visit);
         visit(&mut self.has_marginal_below);
-        self.absorb.buffers(visit);
+        if let Some(absorb) = &mut self.absorb {
+            absorb.buffers(visit);
+        }
         self.pending.buffers(visit);
         self.listing.buffers(visit);
         for reach in &mut self.reach {

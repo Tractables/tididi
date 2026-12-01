@@ -401,9 +401,10 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
     }
     // Absorption runs on a counted home that asks for it, after each
     // parent's twin fixpoint (`absorb`).
-    let absorbs = sweep_absorbs(tdd);
-    let mut skips = eng.scratch.reduce.absorb_skips.checkout_preserving(eng);
-    if absorbs && let Err(e) = super::absorb::start_sweep(lim, tdd, &mut scratch.absorb, &mut skips) {
+    let mut skips = sweep_absorbs(tdd).then(|| eng.scratch.reduce.absorb_skips.checkout_preserving(eng));
+    if let Some(skips) = &mut skips
+        && let Err(e) = super::absorb::start_sweep(lim, tdd, scratch.absorb.get_or_insert_default(), skips)
+    {
         tdd.dirty.restore(Pass::Contract, dirty_parents);
         return Err(e);
     }
@@ -471,8 +472,11 @@ pub(super) fn sweep_twins(eng: &Engine, tdd: &mut Tdd, drop_unnamed: bool, margi
         };
         // A pass of absorbs, then the twin fixpoint again where one fired:
         // the parent ends on a twin fixpoint.
-        if absorbs && diagram_marginal(tdd, &mut scratch) {
-            let round = super::absorb::absorb_at(lim, tdd, parent, &mut scratch.absorb, &mut skips).and_then(|(l, r)| {
+        if let Some(skips) = &mut skips
+            && diagram_marginal(tdd, &mut scratch)
+        {
+            let absorb = scratch.absorb.as_deref_mut().expect("a sweep that absorbs boxes the scratch first");
+            let round = super::absorb::absorb_at(lim, tdd, parent, absorb, skips).and_then(|(l, r)| {
                 if !(l || r) {
                     return Ok((false, false));
                 }
