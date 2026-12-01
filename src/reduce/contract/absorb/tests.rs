@@ -51,6 +51,16 @@ fn force_gate(gate: Gate) {
     FORCED_GATE.with(|g| g.set(Some(gate)));
 }
 
+/// Absorb under [`LOOSE`] on this thread, so that small diagrams absorb.
+pub(crate) fn absorb_loosely() {
+    force_gate(LOOSE);
+}
+
+/// The passes of absorbs written on this thread.
+pub(crate) fn written() -> usize {
+    WRITTEN.with(std::cell::Cell::get)
+}
+
 /// Count a sample searched: 0 refused on drops, 1 passed, 2 passed and
 /// written, 3 refused on its plan's copies.
 pub(super) fn note_sample(outcome: usize) {

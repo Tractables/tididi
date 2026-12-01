@@ -1263,4 +1263,4 @@ fn write_side(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

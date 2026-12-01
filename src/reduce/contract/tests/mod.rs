@@ -7,6 +7,8 @@ mod listing;
 mod merge_scratch;
 mod refused_move;
 
+pub(crate) use super::absorb::tests as absorb;
+
 /// [`contract_all_twins`](super::contract_all_twins) leaving the nodes no pair names in place, so that
 /// only a twin changes the node count.
 pub(crate) fn contract_named_twins(eng: &crate::Engine, tdd: &mut crate::Tdd) -> Result<(), crate::OperationError> {

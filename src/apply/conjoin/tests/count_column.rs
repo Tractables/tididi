@@ -173,6 +173,8 @@ pub(in crate::apply::conjoin) fn note_spine_counted(kind: usize) {
 #[derive(Debug, Default)]
 struct SpineNoted {
     conjunctions: usize,
+    /// Conjunctions of an operand absorption wrote a pass into.
+    absorbed: usize,
     targets: [usize; 7],
     spine: [usize; 5],
     wanted_folds: u64,
@@ -193,7 +195,7 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
     let spine_noted = || -> [usize; 5] { SPINE_COUNTED.with(|m| std::array::from_fn(|k| m[k].get())) };
     let (targets_before, spine_before) = (targets_noted(), spine_noted());
     let (folds_before, folded_before) = (super::wanted_sets()[2], FOLDED.with(std::cell::Cell::get));
-    let mut conjunctions = 0;
+    let (mut conjunctions, mut absorbed) = (0, 0);
     for round in 0..rounds {
         let n = n_vars.start + rng.below(u64::from(n_vars.end - n_vars.start)) as u32;
         let mut own = (Vec::new(), Vec::new(), Vec::new());
@@ -222,7 +224,9 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
                 eng.reduce_plain(&mut f, ReductionPlan::default()).unwrap();
                 f
             };
+            let written = crate::reduce::contract::tests::absorb::written();
             let (f, g) = on_one(&eng, summed(&fc, &f_sum), summed(&gc, &g_sum));
+            let fired = crate::reduce::contract::tests::absorb::written() > written;
             if !f.has_pair_counts() && !g.has_pair_counts() {
                 continue;
             }
@@ -265,6 +269,7 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
                         Err(e) => std::panic::resume_unwind(e),
                     };
                     conjunctions += 1;
+                    absorbed += usize::from(fired);
                     assert!(spined.iter().all(|c| *c == plain), "round {round} {name} factor {k}: spine {spined:?}, plain {plain}");
                     if k == 1 {
                         assert_eq!(plain, truth, "round {round} {name}");
@@ -276,6 +281,7 @@ fn spine_products(seed: u64, n_vars: std::ops::Range<u32>, rounds: usize) -> Spi
     let (targets, spine) = (targets_noted(), spine_noted());
     SpineNoted {
         conjunctions,
+        absorbed,
         targets: std::array::from_fn(|k| targets[k] - targets_before[k]),
         spine: std::array::from_fn(|k| spine[k] - spine_before[k]),
         wanted_folds: super::wanted_sets()[2] - folds_before,
@@ -300,6 +306,20 @@ fn a_spine_writes_g_coefficients_as_copies() {
     let noted = spine_products(0x5917_e003, 6..13, 40);
     eprintln!("{noted:?}");
     assert!(noted.spine[1] > 0 && noted.targets[6] > 0, "no spine level wrote g's coefficients: {noted:?}");
+}
+
+/// Operands reduced under a gate that absorbs on small diagrams: summing
+/// conjunctions of operands absorption wrote into count alike with the
+/// spine and its wanted folds forced and without, and as brute force.
+#[test]
+fn spines_read_absorbed_operands() {
+    use crate::reduce::contract::tests::absorb as absorb_tests;
+    absorb_tests::absorb_loosely();
+    let noted = spine_products(0x5917_e006, 8..14, 60);
+    eprintln!("{noted:?}");
+    assert!(noted.absorbed > 0, "no conjunction of an absorbed operand: {noted:?}");
+    assert!(noted.wanted_folds > 0, "{noted:?}");
+    assert!(noted.spine[0] > 0 && noted.spine[1] > 0, "a spine path not reached: {noted:?}");
 }
 
 /// A level with coefficients over a summed child folded on its wanted
