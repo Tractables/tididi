@@ -30,16 +30,25 @@ use super::{ChildPair, ImplicitLevel, DESCRIBED, REDESCRIBED};
 /// implies.
 ///
 /// A stored arena may carry a coefficient per slot ([`counts`](Self::counts)),
-/// in a box of its own. Sharing the description's box would put a tag check
-/// in every length and pair read, which inlined into the conjunction's row
-/// loop cost a few percent there.
+/// in the box an implicit arena holds its description in. A box of its own
+/// made every level 8 bytes wider, which cost diagrams without coefficients
+/// about 1% in instructions (dropping and copying levels, and level arrays
+/// past the pool's size bound); a plain stored arena's reads test only that
+/// the box is absent, as before.
 #[derive(Debug, Default)]
 pub(crate) struct PairArena {
     /// The pairs of a stored arena; empty on an implicit one.
     stored: Vec<ChildPair>,
-    /// The description of the pairs, on an implicit arena.
-    described: Option<Box<Described>>,
-    counts: Option<Box<CountColumn>>,
+    side: Option<Box<Side>>,
+}
+
+/// What a level's arena holds beside its vector of pairs.
+#[derive(Debug)]
+enum Side {
+    /// The description of an implicit arena's pairs.
+    Described(Described),
+    /// The coefficients of a stored arena's slots.
+    Counts(CountColumn),
 }
 
 /// What an implicit arena holds in place of its pairs, and its level in
@@ -60,23 +69,32 @@ struct Described {
 impl PairArena {
     #[inline(always)]
     fn described(&self) -> Option<&Described> {
-        self.described.as_deref()
+        match self.side.as_deref() {
+            Some(Side::Described(d)) => Some(d),
+            _ => None,
+        }
     }
 
     #[inline(always)]
     fn described_mut(&mut self) -> Option<&mut Described> {
-        self.described.as_deref_mut()
+        match self.side.as_deref_mut() {
+            Some(Side::Described(d)) => Some(d),
+            _ => None,
+        }
     }
 
     fn set_described(&mut self, d: Described) {
-        debug_assert!(self.counts.is_none(), "a described arena has no coefficients");
-        self.described = Some(Box::new(d));
+        debug_assert!(self.counts().is_none(), "a described arena has no coefficients");
+        self.side = Some(Box::new(Side::Described(d)));
     }
 
     /// The coefficients of a stored arena's slots, where any is not 1.
     #[inline]
     pub(crate) fn counts(&self) -> Option<&CountColumn> {
-        self.counts.as_deref()
+        match self.side.as_deref() {
+            Some(Side::Counts(c)) => Some(c),
+            _ => None,
+        }
     }
 
     /// The pairs of a stored arena and its coefficients, made where it has
@@ -84,33 +102,43 @@ impl PairArena {
     /// coefficient along.
     #[track_caller]
     pub(crate) fn stored_counted_mut(&mut self) -> (&mut Vec<ChildPair>, &mut CountColumn) {
-        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
-        (&mut self.stored, self.counts.get_or_insert_with(Box::default))
+        debug_assert!(self.described().is_none(), "an implicit level's pairs are not stored");
+        let PairArena { stored, side } = self;
+        let Side::Counts(c) = &mut **side.get_or_insert_with(|| Box::new(Side::Counts(CountColumn::default()))) else {
+            unreachable!("a stored arena's box holds coefficients")
+        };
+        (stored, c)
     }
 
     /// The pairs of a stored arena and its coefficients where it has them.
     pub(crate) fn stored_with_counts_mut(&mut self) -> (&mut Vec<ChildPair>, Option<&mut CountColumn>) {
-        debug_assert!(self.described.is_none(), "an implicit level's pairs are not stored");
-        (&mut self.stored, self.counts.as_deref_mut())
+        debug_assert!(self.described().is_none(), "an implicit level's pairs are not stored");
+        let PairArena { stored, side } = self;
+        match side.as_deref_mut() {
+            Some(Side::Counts(c)) => (stored, Some(c)),
+            _ => (stored, None),
+        }
     }
 
     /// Drop the coefficients, all of them, as a caller that moved each into
     /// a value does.
     pub(crate) fn drop_counts(&mut self) {
-        self.counts = None;
+        if self.counts().is_some() {
+            self.side = None;
+        }
     }
 
     /// Drop the coefficients where every one is 1.
     pub(crate) fn drop_trivial_counts(&mut self) {
         if self.counts().is_some_and(CountColumn::is_trivial) {
-            self.counts = None;
+            self.side = None;
         }
     }
 
     /// The arena's length, stored or described.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        match &self.described {
+        match self.described() {
             None => self.stored.len(),
             Some(d) => d.len,
         }
@@ -127,7 +155,7 @@ impl PairArena {
     /// stored one's.
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
-        match &self.described {
+        match self.described() {
             None => self.stored.capacity(),
             Some(d) => d.capacity,
         }
@@ -158,7 +186,7 @@ impl PairArena {
     /// The pairs of a stored arena; `None` on an implicit one.
     #[inline]
     pub(crate) fn stored(&self) -> Option<&[ChildPair]> {
-        match self.described {
+        match self.described() {
             None => Some(&self.stored),
             Some(_) => None,
         }
@@ -201,7 +229,7 @@ impl PairArena {
     #[inline]
     #[track_caller]
     pub(crate) fn stored_mut(&mut self) -> &mut Vec<ChildPair> {
-        debug_assert!(self.described.is_none() && self.counts.is_none(), "an implicit level's pairs are not stored, a counted level's move with their coefficients");
+        debug_assert!(self.side.is_none(), "an implicit level's pairs are not stored, a counted level's move with their coefficients");
         &mut self.stored
     }
 
@@ -259,7 +287,7 @@ impl PairArena {
     /// arena it implies to `node_capacity`, where they are lower: the
     /// capacities of a stored copy written into arenas of those capacities.
     pub(crate) fn raise_capacities(&mut self, capacity: usize, node_capacity: usize) {
-        let d = self.described.as_mut().expect("raise_capacities on a stored arena");
+        let d = self.described_mut().expect("raise_capacities on a stored arena");
         d.capacity = d.capacity.max(capacity);
         d.node_capacity = d.node_capacity.max(node_capacity);
     }
@@ -278,14 +306,13 @@ impl PairArena {
     /// Panics on an implicit arena cut shorter than its described pairs.
     #[track_caller]
     pub(crate) fn truncate(&mut self, len: usize) {
-        match &mut self.described {
-            None => {
+        match self.side.as_deref_mut() {
+            None => self.stored.truncate(len),
+            Some(Side::Counts(c)) => {
                 self.stored.truncate(len);
-                if let Some(c) = &mut self.counts {
-                    c.reset_from(len);
-                }
+                c.reset_from(len);
             }
-            Some(d) => {
+            Some(Side::Described(d)) => {
                 assert!(len >= d.level.arena_len(), "a truncation into an implicit level's pairs");
                 d.len = d.len.min(len);
             }
@@ -306,7 +333,7 @@ impl PairArena {
     /// caller that caps it checks the capacity anyway.
     #[inline]
     pub(crate) fn clear_keeping(&mut self, max: usize) {
-        if self.described.is_none() && self.counts.is_none() {
+        if self.side.is_none() {
             self.stored.clear();
         } else {
             self.clear_side(max);
@@ -317,10 +344,9 @@ impl PairArena {
     /// arena, out of line so that a plain one's inlines where it is called.
     #[inline(never)]
     fn clear_side(&mut self, max: usize) {
-        self.counts = None;
-        match self.described.take() {
-            Some(d) => self.stored = kept_capacity(d.capacity, max),
-            None => self.stored.clear(),
+        match self.side.take().map(|side| *side) {
+            Some(Side::Described(d)) => self.stored = kept_capacity(d.capacity, max),
+            _ => self.stored.clear(),
         }
     }
 
@@ -345,20 +371,20 @@ impl PairArena {
                 let mut vec = Vec::new();
                 lim.reserve_exact(&mut vec, self.stored.len().saturating_add(room))?;
                 vec.extend_from_slice(&self.stored);
-                let counts = match &self.counts {
+                let side = match self.counts() {
                     Some(c) => {
                         lim.charge_bytes(c.bytes())?;
-                        Some(c.clone())
+                        Some(Box::new(Side::Counts(c.clone())))
                     }
                     None => None,
                 };
-                Ok(PairArena { stored: vec, described: None, counts })
+                Ok(PairArena { stored: vec, side })
             }
             Some(d) => {
                 let len = d.len;
                 lim.charge_bytes((len as u64).saturating_mul(std::mem::size_of::<ChildPair>() as u64))?;
                 let described = Described { level: d.level.clone(), len, capacity: len, node_capacity: d.level.nodes };
-                Ok(PairArena { stored: Vec::new(), described: Some(Box::new(described)), counts: None })
+                Ok(PairArena { stored: Vec::new(), side: Some(Box::new(Side::Described(described))) })
             }
         }
     }
@@ -370,8 +396,8 @@ impl Clone for PairArena {
     /// and its nodes as theirs.
     #[inline]
     fn clone(&self) -> Self {
-        if self.described.is_none() && self.counts.is_none() {
-            PairArena { stored: self.stored.clone(), described: None, counts: None }
+        if self.side.is_none() {
+            PairArena { stored: self.stored.clone(), side: None }
         } else {
             self.clone_side()
         }
@@ -383,8 +409,13 @@ impl PairArena {
     /// so that a plain one's inlines where it is called.
     #[inline(never)]
     fn clone_side(&self) -> PairArena {
-        let described = self.described.as_ref().map(|d| Box::new(Described { level: d.level.clone(), len: d.len, capacity: d.len, node_capacity: d.level.nodes }));
-        PairArena { stored: self.stored.clone(), described, counts: self.counts.clone() }
+        let side = self.side.as_deref().map(|side| {
+            Box::new(match side {
+                Side::Described(d) => Side::Described(Described { level: d.level.clone(), len: d.len, capacity: d.len, node_capacity: d.level.nodes }),
+                Side::Counts(c) => Side::Counts(c.clone()),
+            })
+        });
+        PairArena { stored: self.stored.clone(), side }
     }
 }
 
@@ -409,7 +440,7 @@ pub(crate) fn kept_capacity<T>(capacity: usize, max: usize) -> Vec<T> {
 impl From<Vec<ChildPair>> for PairArena {
     #[inline]
     fn from(vec: Vec<ChildPair>) -> Self {
-        PairArena { stored: vec, described: None, counts: None }
+        PairArena { stored: vec, side: None }
     }
 }
 

@@ -279,8 +279,8 @@ pub(crate) struct WeightState {
 
 /// `TddLevel` stays compact: the O(levels) sweeps stride over it.
 const _: () = assert!(
-    std::mem::size_of::<TddLevel>() <= 96,
-    "TddLevel grew past 96 B"
+    std::mem::size_of::<TddLevel>() <= 88,
+    "TddLevel grew past 88 B"
 );
 
 /// The node and pair arenas of a level's copy, and the live pairs its
