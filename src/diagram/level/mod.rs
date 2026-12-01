@@ -208,9 +208,10 @@ impl Clone for HeldPairs {
     }
 }
 
-/// A marginal level's values, boxed, and dropped out of line: a level's
-/// drop, of a structural level nearly always, is then a test of its state,
-/// which the drop of every level and every reset of a state inline.
+/// A box dropped out of line: a level's drop, of a structural level with a
+/// plain arena nearly always, is then a test of its state and of its
+/// arena's side box, which the drop of every level and every reset of a
+/// state inline.
 #[derive(Debug)]
 pub(crate) struct ValueBox<T>(std::mem::ManuallyDrop<Box<T>>);
 
@@ -223,6 +224,12 @@ pub(crate) type WeightBox = ValueBox<WeightState>;
 impl<T> ValueBox<T> {
     pub(crate) fn new(state: T) -> Self {
         ValueBox(std::mem::ManuallyDrop::new(Box::new(state)))
+    }
+
+    pub(crate) fn into_inner(self) -> T {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // Safety: `this` is never dropped, so the box is taken once.
+        *unsafe { std::mem::ManuallyDrop::take(&mut this.0) }
     }
 }
 
