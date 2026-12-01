@@ -19,8 +19,8 @@ use std::mem::MaybeUninit;
 // counts the blocks and the levels summed off a description.
 #[cfg(test)]
 use crate::apply::conjoin::tests::{
-    cells_only, eager, note_block, note_described_sums, note_flush_run, note_lanes, note_row_read,
-    note_wanted_row,
+    cells_only, eager, note_block, note_cut_row, note_described_sums, note_flush_run, note_lanes,
+    note_row_read, note_wanted_row,
 };
 
 #[cfg(not(test))]
@@ -46,6 +46,10 @@ fn note_lanes() {}
 #[cfg(not(test))]
 #[inline(always)]
 fn note_wanted_row(_one: bool) {}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_cut_row(_ones: bool) {}
 
 #[cfg(not(test))]
 #[inline(always)]
@@ -1383,6 +1387,21 @@ const VALUE_ROW_READS: usize = 2;
 /// What [`ValueSide`] holds for a child row it has not read.
 const NO_SLOT: u32 = u32::MAX;
 
+/// The child columns a [`ValueSide`] read takes, in order, as the floats
+/// `0..cols.len()` of its slot: those a wanted row class's columns name on
+/// the side ([`Cuts`]), `class` naming the class; every column where
+/// `cols` is empty.
+#[derive(Clone, Copy)]
+struct Cut<'u> {
+    cols: &'u [u32],
+    class: u32,
+}
+
+const WHOLE: Cut<'static> = Cut {
+    cols: &[],
+    class: NO_SLOT,
+};
+
 /// A child side's grid rows read as the floats [`sum_row`] multiplies, a
 /// slot a row: one float for each column of the child's grid, and one
 /// past them that a [`DEAD_COLUMN`] reads. A cell holding no node reads
@@ -1413,6 +1432,15 @@ struct ValueSide<'b> {
     /// Each child row's kept slot, [`NO_SLOT`] where it has none, where
     /// the side keeps rows; empty where it keeps none.
     slot_of: &'b mut [u32],
+    /// The floats of a whole row: past `n` where only [`Cut`]s read.
+    row_n: usize,
+    /// Whether a [`Cut`] reads the side: else every slot holds a whole row
+    /// and `cut_of` is not read.
+    cut: bool,
+    /// Each slot's [`Cut`] class, [`NO_SLOT`] for a whole row, and room
+    /// for a row's cells a cut reads.
+    cut_of: &'b mut [u32],
+    gathered: &'b mut [u32],
     /// The slots rows may keep, and those handed out.
     cap: u32,
     used: u32,
@@ -1428,6 +1456,69 @@ struct ValueSide<'b> {
     /// dead; empty where the side lays none.
     lanes: &'b mut [f64],
     marks: &'b mut [u8],
+}
+
+/// The cells `cols` of child row `row` of `side` as [`ValueSide::read`]
+/// reads a cut: the cells side by side in `gathered`, read as a whole
+/// row's are, else off the row's `run` of its column's floats, or each off
+/// its node in `cells` or the grid. Also whether one is dead, and the least
+/// and greatest nonzero floats where `sum` is checked.
+// Out of line so that the routes that read whole rows inline none of it.
+#[inline(never)]
+fn read_cut<const RIGHT: bool, C: ChildLookup, S: RowSum, I: Isa>(
+    isa: I,
+    (side, node_idx, row): (&C, &[u32], C::Row),
+    cells: Option<&[u32]>,
+    run: Option<(&[f64], f64)>,
+    cols: &[u32],
+    sum: &S,
+    (vals, dead, gathered): (&mut [f64], &mut [u8], &mut [u32]),
+) -> (u8, f64, f64) {
+    if let (Some(c), None) = (cells, run) {
+        for (g, &u) in gathered.iter_mut().zip(cols) {
+            *g = c[u as usize];
+        }
+        if let Some(any) = isa.read_cells(gathered, sum.factors::<RIGHT>(), vals, dead) {
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+            if S::CHECKED {
+                for &f in vals.iter() {
+                    if f != 0.0 {
+                        (lo, hi) = (lo.min(f), hi.max(f));
+                    }
+                }
+            }
+            return (any, lo, hi);
+        }
+    }
+    let (mut any, mut lo, mut hi) = (0u8, f64::INFINITY, 0.0f64);
+    if let Some((floats, by)) = run {
+        for (v, &u) in vals.iter_mut().zip(cols) {
+            *v = (floats[u as usize] * by).abs();
+        }
+        dead.fill(0);
+    } else {
+        for ((v, d), &u) in vals.iter_mut().zip(dead.iter_mut()).zip(cols) {
+            let c = cells.map_or_else(|| side.get_in_view(node_idx, row, u), |c| c[u as usize]);
+            let x = if side.kills() && c == NO_PRODUCT {
+                None
+            } else if RIGHT {
+                sum.right_factor(c)
+            } else {
+                sum.left_factor(c)
+            };
+            *v = x.map_or(-0.0, f64::abs);
+            *d = u8::from(x.is_none());
+            any |= *d;
+        }
+    }
+    if S::CHECKED {
+        for &f in vals.iter() {
+            if f != 0.0 {
+                (lo, hi) = (lo.min(f), hi.max(f));
+            }
+        }
+    }
+    (any, lo, hi)
 }
 
 /// A child row as a [`ValueSide`] holds it: a float's sign bit is set
@@ -1446,7 +1537,7 @@ impl<'b> ValueSide<'b> {
         (n, fixed, spares): (usize, bool, usize),
         (vals, dead): (&'b mut [f64], &'b mut [u8]),
         stats: &'b mut [f64],
-        slot_of: &'b mut [u32],
+        (slot_of, cut_of, gathered): (&'b mut [u32], &'b mut [u32], &'b mut [u32]),
         (lanes, marks): (&'b mut [f64], &'b mut [u8]),
     ) -> Self {
         let cap = (stats.len() / 3 - spares) as u32;
@@ -1457,6 +1548,10 @@ impl<'b> ValueSide<'b> {
             dead,
             stats,
             slot_of,
+            row_n: n,
+            cut: false,
+            cut_of,
+            gathered,
             cap,
             used: 0,
             at: [NO_SLOT; BLOCK],
@@ -1511,7 +1606,7 @@ impl<'b> ValueSide<'b> {
         for (k, &a) in at.iter().enumerate() {
             if k == 0 || lay {
                 self.unpin();
-                s = self.read::<RIGHT, _, _, _>(isa, side, node_idx, a, sum);
+                s = self.read::<RIGHT, _, _, _>(isa, side, node_idx, a, WHOLE, sum);
                 let r = self.row(s);
                 found[k] = (r.lo, r.hi, r.any_dead);
                 if lay {
@@ -1530,10 +1625,13 @@ impl<'b> ValueSide<'b> {
         !self.slot_of.is_empty() && (self.used < self.cap || self.slot_of[at as usize] != NO_SLOT)
     }
 
-    /// The last slot holding row `at`, if one does.
+    /// The last slot holding row `at` read for `cut`, if one does: the first
+    /// holding `at`, as [`read`](Self::read) reads a row read for another
+    /// class into the slot that held it.
     #[inline(always)]
-    fn spare(&self, at: u32) -> Option<usize> {
-        self.at[..self.spares].iter().position(|&x| x == at)
+    fn spare(&self, at: u32, cut: Cut<'_>) -> Option<usize> {
+        let k = self.at[..self.spares].iter().position(|&x| x == at)?;
+        (!self.cut || self.cut_of[self.cap as usize + k] == cut.class).then_some(k)
     }
 
     /// The cells a read of child row `at` reads, counted where it reads a
@@ -1542,7 +1640,7 @@ impl<'b> ValueSide<'b> {
     #[inline(always)]
     fn cost(&self, at: u32) -> usize {
         let at = if self.fixed { 0 } else { at };
-        if self.kept(at) || self.spare(at).is_some() {
+        if self.kept(at) || self.spare(at, WHOLE).is_some() {
             0
         } else {
             self.n
@@ -1555,47 +1653,63 @@ impl<'b> ValueSide<'b> {
         self.pinned = 0;
     }
 
-    /// The slot of child row `at` of `side`, read first where the side
-    /// does not hold it, each cell as `sum`'s factor on the `RIGHT` side
-    /// reads its node. A cell the factor names no float for is marked dead:
+    /// The slot of child row `at` of `side` as `cut` reads it, read first
+    /// where the side does not hold it so, each cell as `sum`'s factor on
+    /// the `RIGHT` side reads its node. A cell the factor names no float for is marked dead:
     /// no pair reads it. Where `sum` is checked, also the row's least and
     /// greatest nonzero floats, which only a checked sum reads
     /// ([`rows_exact`]). A row read into a last slot holds it until
     /// [`unpin`](Self::unpin); at most `spares` rows are read between.
-    #[inline(always)]
+    // Out of line without optimisation, as `PlainSink::push_bits`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn read<const RIGHT: bool, C: ChildLookup, S: RowSum, I: Isa>(
         &mut self,
         isa: I,
         side: &C,
         node_idx: &[u32],
         at: u32,
+        cut: Cut<'_>,
         sum: &S,
     ) -> usize {
         let stats = S::CHECKED;
         let at = if self.fixed { 0 } else { at };
         let s = if self.kept(at) {
             let s = self.slot_of[at as usize];
-            if s != NO_SLOT {
+            if s != NO_SLOT && (!self.cut || self.cut_of[s as usize] == cut.class) {
                 return s as usize;
             }
-            let s = self.used;
-            self.used += 1;
-            self.slot_of[at as usize] = s;
-            s as usize
+            if s != NO_SLOT {
+                s as usize
+            } else {
+                let s = self.used;
+                self.used += 1;
+                self.slot_of[at as usize] = s;
+                s as usize
+            }
         } else {
-            if let Some(k) = self.spare(at) {
+            if let Some(k) = self.spare(at, cut) {
                 self.pinned |= 1 << k;
                 return self.cap as usize + k;
             }
-            let mut k = self.next;
-            while self.pinned & (1 << k) != 0 {
-                k = (k + 1) % self.spares;
-            }
-            self.next = (k + 1) % self.spares;
+            let k = match self.at[..self.spares].iter().position(|&x| x == at) {
+                Some(k) if self.pinned & (1 << k) == 0 => k,
+                _ => {
+                    let mut k = self.next;
+                    while self.pinned & (1 << k) != 0 {
+                        k = (k + 1) % self.spares;
+                    }
+                    self.next = (k + 1) % self.spares;
+                    k
+                }
+            };
             self.pinned |= 1 << k;
             self.at[k] = at;
             self.cap as usize + k
         };
+        if self.cut {
+            self.cut_of[s] = cut.class;
+        }
         let (n, w) = (self.n, self.n + 1);
         let (vals, dead) = (
             &mut self.vals[s * w..s * w + w],
@@ -1605,17 +1719,22 @@ impl<'b> ValueSide<'b> {
         let (mut any, mut lo, mut hi) = (0u8, f64::INFINITY, 0.0f64);
         // A row whose cells name the values of a run of the column reads
         // the run in place of each cell: the same floats, none dead.
-        let run = side.run(node_idx, row, n).and_then(|first| {
+        let rn = self.row_n;
+        let run = side.run(node_idx, row, rn).and_then(|first| {
             if RIGHT {
-                sum.right_run(first, n)
+                sum.right_run(first, rn)
             } else {
-                sum.left_run(first, n)
+                sum.left_run(first, rn)
             }
         });
         note_row_read(run.is_some());
-        let cells = if run.is_none() { side.cells(node_idx, row, n) } else { None };
+        let cells = if run.is_none() { side.cells(node_idx, row, rn) } else { None };
         let factors = sum.factors::<RIGHT>();
-        if let Some(read) = cells.and_then(|c| isa.read_cells(c, factors, &mut vals[..n], &mut dead[..n])) {
+        if !cut.cols.is_empty() {
+            let m = cut.cols.len();
+            let bufs = (&mut vals[..m], &mut dead[..m], &mut self.gathered[..m]);
+            (any, lo, hi) = read_cut::<RIGHT, _, _, _>(isa, (side, node_idx, row), cells, run, cut.cols, sum, bufs);
+        } else if let Some(read) = cells.and_then(|c| isa.read_cells(c, factors, &mut vals[..n], &mut dead[..n])) {
             any = read;
             if stats {
                 for &f in &vals[..n] {
@@ -1947,14 +2066,21 @@ fn value_rows<'b, L: ChildLookup, R: ChildLookup>(
     (bound, ones, pairs, lane_pairs): (Sides<usize>, usize, usize, usize),
     (floats, flags, slots): (&'b mut Vec<f64>, &'b mut Vec<u8>, &'b mut Vec<u32>),
     scratch: &mut Vec<ChildPair>,
-) -> Result<Option<ValueRows<'b>>, OperationError> {
+) -> Result<Option<(ValueRows<'b>, Option<Cuts>)>, OperationError> {
     let sides = &rows.ctx.sides;
-    let (Some((sl, lfixed)), Some((sr, rfixed))) = (
+    let (Some((lw, lfixed)), Some((rw, rfixed))) = (
         row_width(&sides.left, left.passthrough(), bound.left, pairs),
         row_width(&sides.right, right.passthrough(), bound.right, pairs),
     ) else {
         return Ok(None);
     };
+    let cuts = match rows.ctx.wanted {
+        Some(wanted) => Some(Cuts::of(eng, rows, wanted, (lw, rw), scratch)?),
+        None => None,
+    };
+    // A slot holds the widest a side's reads are: where every class cuts
+    // the side, the widest cut, and no row reads it whole.
+    let (sl, sr) = cuts.as_ref().map_or((lw, rw), |c| c.widths((lw, rw)));
     let lim = eng.limits();
     let (reads, f_pairs) = side_reads(
         lim,
@@ -2059,7 +2185,7 @@ fn value_rows<'b, L: ChildLookup, R: ChildLookup>(
         if kl > 0 { reads.left.rows } else { 0 },
         if kr > 0 { reads.right.rows } else { 0 },
     );
-    let ns = nl + nr;
+    let ns = nl + nr + ls + rs + sl + sr;
     slots.clear();
     lim.try_resize(slots, ns, NO_SLOT)?;
     let (lv, rest) = floats.split_at_mut(wl);
@@ -2076,9 +2202,15 @@ fn value_rows<'b, L: ChildLookup, R: ChildLookup>(
     let (ahead_flags, rest) = rest.split_at_mut(aw);
     let (lmarks, rest) = rest.split_at_mut(ml);
     let (rmarks, gdead) = rest.split_at_mut(mr);
-    let (lmap, rmap) = slots.split_at_mut(nl);
-    let left = ValueSide::new((sl, lfixed, spares), (lv, ld), lst, lmap, (llanes, lmarks));
-    let right = ValueSide::new((sr, rfixed, spares), (rv, rd), rst, rmap, (rlanes, rmarks));
+    let (lmap, rest) = slots.split_at_mut(nl);
+    let (rmap, rest) = rest.split_at_mut(nr);
+    let (lcut, rest) = rest.split_at_mut(ls);
+    let (rcut, rest) = rest.split_at_mut(rs);
+    let (lgot, rgot) = rest.split_at_mut(sl);
+    let mut left = ValueSide::new((sl, lfixed, spares), (lv, ld), lst, (lmap, lcut, lgot), (llanes, lmarks));
+    let mut right = ValueSide::new((sr, rfixed, spares), (rv, rd), rst, (rmap, rcut, rgot), (rlanes, rmarks));
+    (left.row_n, right.row_n) = (lw, rw);
+    (left.cut, right.cut) = (cuts.is_some(), cuts.is_some());
     let ahead = Ahead {
         sums: ahead_sums,
         flags: ahead_flags,
@@ -2093,14 +2225,17 @@ fn value_rows<'b, L: ChildLookup, R: ChildLookup>(
         held: None,
         last: None,
     };
-    Ok(Some(ValueRows {
-        left,
-        right,
-        sums,
-        flags,
-        ahead,
-        gather,
-    }))
+    Ok(Some((
+        ValueRows {
+            left,
+            right,
+            sums,
+            flags,
+            ahead,
+            gather,
+        },
+        cuts,
+    )))
 }
 
 /// Each child side's [`SideReads`] over the level's f pairs, its rows
@@ -2450,6 +2585,7 @@ struct SumRows<'o, S, I> {
     peek: Peek<'o>,
     /// The one pairs of a wanted row's columns.
     picked: &'o mut Vec<ChildPair>,
+    cuts: Option<Cuts>,
 }
 
 /// The pooled buffers a [`SumRows`] holds: its one-pair columns, its
@@ -2577,14 +2713,23 @@ fn sum_rows<'o, 'r: 'o, I: Isa, S: RowSum, L: ChildLookup, R: ChildLookup>(
     } else {
         LANE_COLUMN_PAIRS
     };
-    let values = value_rows(
+    // A wanted row class may hold one-pair columns where the level does not.
+    let sums = if rows.ctx.wanted.is_some() {
+        rows.ctx.g_width
+    } else {
+        ones.len()
+    };
+    let (values, cuts) = match value_rows(
         eng,
         rows,
         (left, right),
-        (bound, ones.len(), pairs, lane_pairs),
+        (bound, sums, pairs, lane_pairs),
         (floats, flags, slots),
         scratch,
-    )?;
+    )? {
+        Some((vr, cuts)) => (Some(vr), cuts),
+        None => (None, None),
+    };
     let peek = Peek {
         f_level: rows.f_level,
         f_width: rows.f_width,
@@ -2600,6 +2745,7 @@ fn sum_rows<'o, 'r: 'o, I: Isa, S: RowSum, L: ChildLookup, R: ChildLookup>(
         values,
         peek,
         picked,
+        cuts,
     })
 }
 
@@ -2642,6 +2788,25 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
         row: WholeRow<'_, '_, L, R>,
         cols: &[u32],
     ) -> Result<bool, OperationError> {
+        if let (Some(cuts), Some(vr)) = (&self.cuts, self.values.as_mut()) {
+            let i = (row.row_base - row.ctx.output_grid_base) / row.ctx.g_width;
+            let k = cuts.of[i] as usize;
+            // A row a cull narrowed is not its class's columns.
+            if let Some(c) = cuts.classes.get(k).filter(|c| c.width as usize == cols.len())
+                && let Some((at, sides)) = cuts.class(k)
+            {
+                let (c, one) = (*c, row.f_pairs.len() == 1);
+                let summed = cut_row(self.isa, &mut self.sum, (c, at, sides), vr, eng, row)? != 0;
+                if summed {
+                    note_wanted_row(one);
+                    note_cut_row(c.ones);
+                }
+                return Ok(summed);
+            }
+            if vr.left.n < vr.left.row_n || vr.right.n < vr.right.row_n {
+                return Ok(false);
+            }
+        }
         if !self.wanted_reads(row.f_pairs, cols.len()) {
             return Ok(false);
         }
@@ -2684,6 +2849,245 @@ impl<S, I> SumRows<'_, S, I> {
             .count();
         2 * reads >= f_pairs.len()
     }
+}
+
+/// A level folded on its wanted cells, its rows by class, rows of equal
+/// wanted columns being one class, and for each class its columns' pairs,
+/// the child columns they name on each side as a [`Cut`] reads them, in
+/// rising order, and the pairs renumbered into those. A side where a
+/// class's pairs name every column of the child's rows is read whole, its
+/// fields kept.
+struct Cuts {
+    /// Each f row's class, past the classes where it has no wanted cell.
+    of: Vec<u32>,
+    classes: Vec<ClassCut>,
+    cols: Vec<u32>,
+    /// Each class column's first pair in `pairs`, and one past a class's last.
+    starts: Vec<u32>,
+    pairs: Vec<ChildPair>,
+    read: Vec<ChildPair>,
+    left: Vec<u32>,
+    right: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct ClassCut {
+    /// The class's first column in `cols`, its first start in `starts`.
+    col: u32,
+    start: u32,
+    width: u32,
+    left: (u32, u32),
+    right: (u32, u32),
+    /// Whether every column holds at most one pair, `pairs` then holding
+    /// one a column, [`DEAD_PAIR`] for none; and whether a column holds none.
+    ones: bool,
+    dead: bool,
+}
+
+impl Cuts {
+    fn of(
+        eng: &Engine,
+        rows: RowLoop<'_>,
+        wanted: &[u64],
+        (nl, nr): (usize, usize),
+        scratch: &mut Vec<ChildPair>,
+    ) -> Result<Self, OperationError> {
+        use super::super::drive::wanted::{Dedup, hash};
+        let lim = eng.limits();
+        let words = rows.ctx.g_width.div_ceil(64);
+        let mut c = Cuts {
+            of: Vec::new(),
+            classes: Vec::new(),
+            cols: Vec::new(),
+            starts: Vec::new(),
+            pairs: Vec::new(),
+            read: Vec::new(),
+            left: Vec::new(),
+            right: Vec::new(),
+        };
+        lim.try_resize(&mut c.of, rows.f_width, u32::MAX)?;
+        let (mut dedup, mut reps) = (Dedup::default(), Vec::new());
+        let row = |i: usize| &wanted[i * words..(i + 1) * words];
+        for i in 0..rows.f_width {
+            let mask = row(i);
+            if mask.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let k = dedup.find(lim, hash(mask), |k| row(reps[k] as usize) == mask)?;
+            if k == reps.len() {
+                lim.try_push(&mut reps, i as u32)?;
+                c.add_class(lim, rows, mask, (nl, nr), scratch)?;
+            }
+            c.of[i] = k as u32;
+        }
+        Ok(c)
+    }
+
+    fn add_class(
+        &mut self,
+        lim: &crate::limits::Limits,
+        rows: RowLoop<'_>,
+        mask: &[u64],
+        (nl, nr): (usize, usize),
+        scratch: &mut Vec<ChildPair>,
+    ) -> Result<(), OperationError> {
+        let (mut ones, mut dead, mut width) = (true, false, 0usize);
+        for j in mask_columns(mask) {
+            let n = column_pairs(rows.ctx, rows.g_level, j, scratch).len();
+            ones &= n <= 1;
+            dead |= n == 0;
+            width += 1;
+        }
+        let (col, start, first) = (self.cols.len(), self.starts.len(), self.pairs.len());
+        lim.reserve(&mut self.cols, width)?;
+        lim.reserve(&mut self.starts, width + 1)?;
+        for j in mask_columns(mask) {
+            self.cols.push(j as u32);
+            self.starts.push(self.pairs.len() as u32);
+            let g = column_pairs(rows.ctx, rows.g_level, j, scratch);
+            let g = if ones && g.is_empty() { &[DEAD_PAIR][..] } else { g };
+            lim.reserve(&mut self.pairs, g.len())?;
+            self.pairs.extend_from_slice(g);
+        }
+        self.starts.push(self.pairs.len() as u32);
+        let pairs = &self.pairs[first..];
+        let side = |cut: &mut Vec<u32>, n: usize, field: fn(&ChildPair) -> u32| -> Result<(u32, u32), OperationError> {
+            let at = cut.len();
+            lim.reserve(cut, pairs.len())?;
+            cut.extend(pairs.iter().map(field).filter(|&x| x != DEAD_COLUMN));
+            cut[at..].sort_unstable();
+            let mut m = at;
+            for x in at..cut.len() {
+                if x == at || cut[x] != cut[m - 1] {
+                    cut[m] = cut[x];
+                    m += 1;
+                }
+            }
+            if m - at == n {
+                m = at;
+            }
+            cut.truncate(m);
+            Ok((at as u32, m as u32))
+        };
+        let left = side(&mut self.left, nl, |p| p.left.0)?;
+        let right = side(&mut self.right, nr, |p| p.right.0)?;
+        lim.reserve(&mut self.read, pairs.len())?;
+        let (lcut, rcut) = (
+            &self.left[left.0 as usize..left.1 as usize],
+            &self.right[right.0 as usize..right.1 as usize],
+        );
+        let at = |cut: &[u32], x: u32| cut.binary_search(&x).map_or(x, |q| q as u32);
+        self.read.extend(pairs.iter().map(|p| ChildPair {
+            left: EncodedChildRef::from_raw(at(lcut, p.left.0)),
+            right: EncodedChildRef::from_raw(at(rcut, p.right.0)),
+        }));
+        lim.try_push(
+            &mut self.classes,
+            ClassCut {
+                col: col as u32,
+                start: start as u32,
+                width: width as u32,
+                left,
+                right,
+                ones,
+                dead,
+            },
+        )
+    }
+
+    /// The widest read of each side, of rows `n` wide: the widest cut
+    /// where every class cuts it, else `n`.
+    fn widths(&self, n: (usize, usize)) -> (usize, usize) {
+        let widest = |n: usize, cut: fn(&ClassCut) -> (u32, u32)| {
+            let mut w = 0;
+            for c in &self.classes {
+                let (a, b) = cut(c);
+                if a == b {
+                    return n;
+                }
+                w = w.max((b - a) as usize);
+            }
+            if self.classes.is_empty() { n } else { w }
+        };
+        (widest(n.0, |c| c.left), widest(n.1, |c| c.right))
+    }
+
+    /// Class `k`'s columns, and its cuts on each side, where one side
+    /// has one.
+    fn class<'a>(&'a self, k: usize) -> Option<(CutColumns<'a>, (Cut<'a>, Cut<'a>))> {
+        let c = self.classes[k];
+        let (col, start, w) = (c.col as usize, c.start as usize, c.width as usize);
+        let cut = |cols: &'a [u32], (a, b): (u32, u32)| {
+            if a == b {
+                WHOLE
+            } else {
+                Cut {
+                    cols: &cols[a as usize..b as usize],
+                    class: k as u32,
+                }
+            }
+        };
+        let (left, right) = (cut(&self.left, c.left), cut(&self.right, c.right));
+        if left.class == NO_SLOT && right.class == NO_SLOT {
+            return None;
+        }
+        let cols = CutColumns {
+            cols: &self.cols[col..col + w],
+            starts: &self.starts[start..start + w + 1],
+            pairs: &self.pairs,
+            read: &self.read,
+        };
+        Some((cols, (left, right)))
+    }
+}
+
+/// The columns whose bits `mask` sets, rising.
+fn mask_columns(mask: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    mask.iter().enumerate().flat_map(|(w, &word)| {
+        let mut live = word;
+        std::iter::from_fn(move || {
+            (live != 0).then(|| {
+                let j = live.trailing_zeros() as usize;
+                live &= live - 1;
+                w * 64 + j
+            })
+        })
+    })
+}
+
+/// [`sum_row`] on a wanted row of class `c` whose columns and cuts are
+/// `cols` and `cuts`, its child rows read through the cuts: a row against
+/// one-pair columns as [`ones_row_values`] sums it, a row of one f pair
+/// against others as [`one_pair_row_values`]; none else (0).
+// Out of line without optimisation, as `PlainSink::push_bits`.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn cut_row<I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
+    isa: I,
+    sum: &mut S,
+    (c, cols, (lcut, rcut)): (ClassCut, CutColumns<'_>, (Cut<'_>, Cut<'_>)),
+    vr: &mut ValueRows<'_>,
+    eng: &Engine,
+    row: WholeRow<'_, '_, L, R>,
+) -> Result<usize, OperationError> {
+    if c.ones {
+        let at = cols.starts[0] as usize..cols.starts[0] as usize + c.width as usize;
+        let (ones, read) = (&cols.pairs[at.clone()], &cols.read[at]);
+        let picked = Picked { cols: cols.cols, ones };
+        return ones_row_values(isa, sum, (ones, picked, c.dead), (read, (lcut, rcut)), vr, eng, row);
+    }
+    let &[p1] = row.f_pairs else {
+        return Ok(0);
+    };
+    vr.left.unpin();
+    vr.right.unpin();
+    let ls = vr.left.read::<false, _, _, _>(isa, row.left, row.node_idx, p1.left.0, lcut, sum);
+    let rs = vr.right.read::<true, _, _, _>(isa, row.right, row.node_idx, p1.right.0, rcut, sum);
+    let (l, r) = (vr.left.row(ls), vr.right.row(rs));
+    let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
+    by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
+        one_pair_row_values::<TRACK, CHECK, false, _, _, _, _>(sum, &[], l, r, eng, row, cols)
+    }))
 }
 
 /// What [`sum_row`] reads besides the row: the level's one-pair columns
@@ -3191,6 +3595,52 @@ trait Columns<'c>: Copy {
     fn from(self, x: usize) -> Self;
     /// The one pair of each column, out of the level's `every`.
     fn ones(self, every: &'c [ChildPair]) -> &'c [ChildPair];
+    /// The `x`th column's pairs, and the same renumbered into a class's
+    /// [`Cut`]s, where the columns hold them.
+    #[inline(always)]
+    fn cut_pairs(self, _x: usize) -> Option<(&'c [ChildPair], &'c [ChildPair])> {
+        None
+    }
+}
+
+/// A wanted row class's columns ([`Cuts`]): column `x` is `cols[x]`, its
+/// pairs `pairs[starts[x]..starts[x + 1]]` and the same in `read`
+/// renumbered into the class's [`Cut`]s.
+#[derive(Clone, Copy)]
+struct CutColumns<'c> {
+    cols: &'c [u32],
+    starts: &'c [u32],
+    pairs: &'c [ChildPair],
+    read: &'c [ChildPair],
+}
+
+impl<'c> Columns<'c> for CutColumns<'c> {
+    const RUN: bool = false;
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.cols.len()
+    }
+    #[inline(always)]
+    fn col(self, x: usize) -> usize {
+        self.cols[x] as usize
+    }
+    #[inline(always)]
+    fn from(self, x: usize) -> Self {
+        CutColumns {
+            cols: &self.cols[x..],
+            starts: &self.starts[x..],
+            ..self
+        }
+    }
+    #[inline(always)]
+    fn ones(self, _: &'c [ChildPair]) -> &'c [ChildPair] {
+        &[]
+    }
+    #[inline(always)]
+    fn cut_pairs(self, x: usize) -> Option<(&'c [ChildPair], &'c [ChildPair])> {
+        let at = self.starts[x] as usize..self.starts[x + 1] as usize;
+        Some((&self.pairs[at.clone()], &self.read[at]))
+    }
 }
 
 /// The columns `.0..` up to `.1`.
@@ -3333,13 +3783,19 @@ fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C:
         let held = filled(&mut held[..(width - c0).min(HELD_COLUMNS)], 0.0);
         for x in 0..held.len() {
             let j = at.col(x);
-            let g = pairs_at::<ONES>(ones, ctx, g_level, j, g_pairs_scratch);
+            let (g, read) = match at.cut_pairs(x) {
+                Some(cut) => cut,
+                None => {
+                    let g = pairs_at::<ONES>(ones, ctx, g_level, j, g_pairs_scratch);
+                    (g, g)
+                }
+            };
             if g.is_empty() {
                 node_idx[row_base + j] = NO_PRODUCT;
                 continue;
             }
             charge(gate, &mut due_at, &mut due, g.len() as u64)?;
-            let (acc, live, exact) = cell.sum(sum, node_idx, j, g);
+            let (acc, live, exact) = cell.sum(sum, node_idx, j, read);
             if !live {
                 continue;
             }
@@ -3538,8 +3994,8 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
             }
             vr.left.unpin();
             vr.right.unpin();
-            let ls = vr.left.read::<false, _, _, _>(isa, row.left, row.node_idx, p1.left.0, sum);
-            let rs = vr.right.read::<true, _, _, _>(isa, row.right, row.node_idx, p1.right.0, sum);
+            let ls = vr.left.read::<false, _, _, _>(isa, row.left, row.node_idx, p1.left.0, WHOLE, sum);
+            let rs = vr.right.read::<true, _, _, _>(isa, row.right, row.node_idx, p1.right.0, WHOLE, sum);
             let (l, r) = (vr.left.row(ls), vr.right.row(rs));
             let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
             return by_flag!(track, |TRACK| by_flag!(check, |CHECK| {
@@ -3555,7 +4011,7 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
     }
     let ones = cols.ones(ones);
     match values {
-        Some(vr) => ones_row_values(isa, sum, (ones, cols, any_dead), vr, eng, row),
+        Some(vr) => ones_row_values(isa, sum, (ones, cols, any_dead), (ones, (WHOLE, WHOLE)), vr, eng, row),
         None => ones_row(sum, (ones, cols, any_dead), eng, row),
     }
 }
@@ -4031,16 +4487,18 @@ fn filled<T: Copy>(cells: &mut [MaybeUninit<T>], v: T) -> &mut [T] {
     unsafe { &mut *(cells as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
-/// [`sum_row`] on a row of f pairs against one-pair columns, the row's
-/// sums in `vr`, each f pair's products read off its child rows where
-/// reading them reads at most [`VALUE_ROW_READS`] cells a column, up to a
-/// [`BLOCK`] of such f pairs at a time on a level with a side's rows for
-/// them.
+/// [`sum_row`] on a row of f pairs against one-pair columns `ones`, the
+/// row's sums in `vr`, each f pair's products read off its child rows where
+/// reading them reads at most [`VALUE_ROW_READS`] cells a column, and
+/// always where the rows are read through a class's `cuts`, `read` then
+/// holding `ones` renumbered into them; up to a [`BLOCK`] of such f pairs
+/// at a time on a level with a side's rows for them.
 #[inline(always)]
 fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>>(
     isa: I,
     sum: &mut S,
     (ones, cols, any_dead): (&[ChildPair], C, bool),
+    (read, cuts): (&[ChildPair], (Cut<'_>, Cut<'_>)),
     vr: &mut ValueRows<'_>,
     eng: &Engine,
     row: WholeRow<'_, '_, L, R>,
@@ -4067,8 +4525,9 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
     let (sums, flags) = (&mut sums[..width], &mut flags[..width]);
     sums.fill(0.0);
     flags.fill(0);
+    let cut = cuts.0.class != NO_SLOT || cuts.1.class != NO_SLOT;
     let reads = |lside: &ValueSide<'_>, rside: &ValueSide<'_>, p: &ChildPair| {
-        lside.cost(p.left.0) + rside.cost(p.right.0) <= VALUE_ROW_READS * width || eager()
+        cut || lside.cost(p.left.0) + rside.cost(p.right.0) <= VALUE_ROW_READS * width || eager()
     };
     let mut at = 0;
     while at < k {
@@ -4080,10 +4539,11 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
             note_block();
             let sides = (&mut *lside, &mut *rside);
             let (rows, out) = ((left, right, &*node_idx), (&mut *sums, &mut *flags));
+            let read = (read, cuts);
             match block.len() {
-                BLOCK => add_read_block::<BLOCK, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
-                3 => add_read_block::<3, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
-                _ => add_read_block::<2, _, _, _, _>(isa, sum, sides, block, rows, out, ones),
+                BLOCK => add_read_block::<BLOCK, _, _, _, _>(isa, sum, sides, block, rows, out, read),
+                3 => add_read_block::<3, _, _, _, _>(isa, sum, sides, block, rows, out, read),
+                _ => add_read_block::<2, _, _, _, _>(isa, sum, sides, block, rows, out, read),
             }
             at += m;
             continue;
@@ -4097,11 +4557,11 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
         }
         lside.unpin();
         rside.unpin();
-        let ls = lside.read::<false, _, _, _>(isa, left, node_idx, a, sum);
-        let rs = rside.read::<true, _, _, _>(isa, right, node_idx, b, sum);
+        let ls = lside.read::<false, _, _, _>(isa, left, node_idx, a, cuts.0, sum);
+        let rs = rside.read::<true, _, _, _>(isa, right, node_idx, b, cuts.1, sum);
         let (l, r) = (lside.row(ls), rside.row(rs));
         let (track, check) = (l.any_dead || r.any_dead, !rows_exact::<S>(l, r));
-        isa.add_pairs::<1, S>((track, check), (sums, flags), ones, ([l], [r]));
+        isa.add_pairs::<1, S>((track, check), (sums, flags), read, ([l], [r]));
     }
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
     flush_ones_block(
@@ -4118,7 +4578,8 @@ fn ones_row_values<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Col
 }
 
 /// The `N` f pairs `block` of [`ones_row_values`] added to the row's sums
-/// `out`, their child rows read into the sides' last slots.
+/// `out` over the columns' pairs `read`, their child rows read through
+/// `cuts` into the sides' last slots.
 #[inline(always)]
 fn add_read_block<const N: usize, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum>(
     isa: I,
@@ -4127,14 +4588,14 @@ fn add_read_block<const N: usize, I: Isa, L: ChildLookup, R: ChildLookup, S: Row
     block: &[ChildPair],
     (left, right, node_idx): (&L, &R, &[u32]),
     out: (&mut [f64], &mut [u8]),
-    ones: &[ChildPair],
+    (ones, cuts): (&[ChildPair], (Cut<'_>, Cut<'_>)),
 ) {
     lside.unpin();
     rside.unpin();
     let (mut ls, mut rs) = ([0usize; N], [0usize; N]);
     for (x, p) in block.iter().enumerate() {
-        ls[x] = lside.read::<false, _, _, _>(isa, left, node_idx, p.left.0, sum);
-        rs[x] = rside.read::<true, _, _, _>(isa, right, node_idx, p.right.0, sum);
+        ls[x] = lside.read::<false, _, _, _>(isa, left, node_idx, p.left.0, cuts.0, sum);
+        rs[x] = rside.read::<true, _, _, _>(isa, right, node_idx, p.right.0, cuts.1, sum);
     }
     let (l, r) = (ls.map(|s| lside.row(s)), rs.map(|s| rside.row(s)));
     let track = l.iter().chain(&r).any(|x| x.any_dead);

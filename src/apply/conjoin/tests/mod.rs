@@ -231,6 +231,9 @@ thread_local! {
     /// The wanted rows this thread has summed a row at a time, of one f
     /// pair and of more ([`note_wanted_row`]).
     pub(crate) static WANTED_ROWS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// Those of them read through their class's cuts, against one-pair
+    /// columns and against others ([`note_cut_row`]).
+    pub(crate) static CUT_ROWS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The streamed float levels this thread has summed off the
     /// description of their pairs ([`note_described_sums`]).
     pub(crate) static DESCRIBED_SUMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -320,6 +323,16 @@ pub(crate) fn note_wanted_row(one: bool) {
     WANTED_ROWS.with(|b| {
         let mut n = b.get();
         n[usize::from(!one)] += 1;
+        b.set(n);
+    });
+}
+
+/// Count a wanted row read through its class's cuts on this thread,
+/// against one-pair columns where `ones`.
+pub(crate) fn note_cut_row(ones: bool) {
+    CUT_ROWS.with(|b| {
+        let mut n = b.get();
+        n[usize::from(!ones)] += 1;
         b.set(n);
     });
 }

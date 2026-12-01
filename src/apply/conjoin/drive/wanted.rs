@@ -772,7 +772,7 @@ fn mark(
 
 const NONE: u32 = u32::MAX;
 
-fn hash(words: &[u64]) -> u64 {
+pub(in crate::apply::conjoin) fn hash(words: &[u64]) -> u64 {
     use std::hash::Hasher;
     let mut h = rustc_hash::FxHasher::default();
     for &w in words {
@@ -785,14 +785,14 @@ fn hash(words: &[u64]) -> u64 {
 /// holds the last class of each hash, `next` the class found before each of
 /// the same hash.
 #[derive(Default)]
-struct Dedup {
+pub(in crate::apply::conjoin) struct Dedup {
     head: rustc_hash::FxHashMap<u64, u32>,
     next: Vec<u32>,
 }
 
 impl Dedup {
     /// The class of hash `h` that `equal` accepts, or a new one.
-    fn find(&mut self, lim: &crate::limits::Limits, h: u64, equal: impl Fn(usize) -> bool) -> Result<usize, OperationError> {
+    pub(in crate::apply::conjoin) fn find(&mut self, lim: &crate::limits::Limits, h: u64, equal: impl Fn(usize) -> bool) -> Result<usize, OperationError> {
         let mut at = self.head.get(&h).copied().unwrap_or(NONE);
         while at != NONE {
             if equal(at as usize) {

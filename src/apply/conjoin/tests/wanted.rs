@@ -175,6 +175,7 @@ fn flushed_runs_sum_and_charge_what_their_cells_do() {
 fn wanted_rows_sum_what_their_cells_sum_bit_for_bit() {
     let mut rng = Lcg::new(0x3a7e_d012);
     let [one_before, more_before] = WANTED_ROWS.with(std::cell::Cell::get);
+    let [ones_before, others_before] = CUT_ROWS.with(std::cell::Cell::get);
     for (n, one_in) in [(10u32, (3, 3)), (10, (7, 7)), (10, (3, 200)), (12, (4, 4)), (12, (4, 600))] {
         let vars: Vec<VarId> = (1..=n).map(VarId).collect();
         for (name, vtree) in bare_roots(vtree_shapes(n)) {
@@ -205,4 +206,7 @@ fn wanted_rows_sum_what_their_cells_sum_bit_for_bit() {
     let [one, more] = WANTED_ROWS.with(std::cell::Cell::get);
     assert!(one > one_before, "no wanted row of one f pair was summed a row at a time");
     assert!(more > more_before, "no wanted row was summed against one-pair columns");
+    let [ones, others] = CUT_ROWS.with(std::cell::Cell::get);
+    assert!(ones > ones_before, "no wanted row was read through its class's cuts against one-pair columns");
+    assert!(others > others_before, "no wanted row was read through its class's cuts against other columns");
 }
