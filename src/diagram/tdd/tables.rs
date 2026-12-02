@@ -12,6 +12,7 @@ use crate::diagram::marginal_ref::ValueRef;
 use crate::diagram::level::{table_value, table_word, CountColumn, PairCount, TableLane, TableState, TABLE_WIDE, WIDE};
 use crate::diagram::{ChildDecoder, ChildPair, EncodedChildRef, LeafLabel, NodeIdx, Tdd, TddLevel};
 use crate::execution::Engine;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::isa::Avx2;
 use crate::isa::avx2_fn;
 use crate::limits::{Limits, OperationError, TableRegions};
