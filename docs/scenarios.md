@@ -481,7 +481,7 @@ is no separate Python implementation to describe.
 
 ### Instances
 
-- [Rust invariants reference](invariants.md) <!-- reviewed: ee518059c4d449f7fa219b2eb8c257d6e9fda2e1cd431852f2a6042e35ebde05 -->
+- [Rust invariants reference](invariants.md) <!-- reviewed: d071f41ed5384e85608556f42e218be67e66ecb75549d5f56777838b3a855a72 -->
 
 ## Reusable components
 
