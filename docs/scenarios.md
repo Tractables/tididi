@@ -368,8 +368,8 @@ omits the literal comparison and represents an empty maximum by zero pairs.
 
 ### Instances
 
-- [Rust walkthrough](examples/statistics.md) <!-- reviewed: 14f176b0a8865395494795fe0084e8dd7c3dc05caf703eacc92682f0bd4c36e7 -->
-- [Rust program](../examples/statistics.rs) <!-- reviewed: f882756a430a0234e44c244235aba63311c633522e32ff45d2bb1ed337bb9b84 -->
+- [Rust walkthrough](examples/statistics.md) <!-- reviewed: 847ed7108298a06c01a25534306072f5233f53435b11a50e21e7928c35379565 -->
+- [Rust program](../examples/statistics.rs) <!-- reviewed: bcbf085345038230ae9057332565a2bf2d75069907e3df0196e5dc867f149ea8 -->
 - [Python walkthrough and program](../bindings/python/examples/09_statistics.py) <!-- reviewed: 6e698a9fc070124582a1d120b54adc47adfe8ca812f2567d1c6423e7baf85578 -->
 - [C statistics](../bindings/c/docs/statistics.rst) <!-- reviewed: 702bd323188f7b67b0b5b6f1d92cfd1e5cef84c7fef8d136f2696344ccb22f75 -->
 - [C program statistics](../bindings/c/examples/statistics.c) <!-- reviewed: bcedbebe74d8d60727651dba9d5501b92b810deaf8c210c5d599a6ac5812bc23 -->
@@ -396,7 +396,7 @@ owns the circuit until finish; unlike Python, freeing the handle ends all checks
 
 ### Instances
 
-- [Rust circuit documentation](../src/diagram/tdd/mod.rs) <!-- reviewed: 266e4b20436bf96b4005dd2e5cdc010891cf58b5fb04101750c12f43b3a99982 -->
+- [Rust circuit documentation](../src/diagram/tdd/mod.rs) <!-- reviewed: 561e510672daf257696338cb31171fc84755a4f204899d2f331129f652e95d0a -->
 - [Python ownership guide](../bindings/python/docs/ownership.rst) <!-- reviewed: 685e0b6279a4115660efab3cb519c70bfca9eac7320a8c905dd5f720637b2723 -->
 - [C ownership](../bindings/c/docs/ownership.rst) <!-- reviewed: 39ab8a8f865680890f676f3022da9389bf6a3c18cdac1c388f3333b4df0757b9 -->
 
@@ -481,7 +481,7 @@ is no separate Python implementation to describe.
 
 ### Instances
 
-- [Rust invariants reference](invariants.md) <!-- reviewed: 1caee7c878afe722cbc578f9228b9599bbbc49f481be61bc85373ef000c7e899 -->
+- [Rust invariants reference](invariants.md) <!-- reviewed: ee518059c4d449f7fa219b2eb8c257d6e9fda2e1cd431852f2a6042e35ebde05 -->
 
 ## Reusable components
 
