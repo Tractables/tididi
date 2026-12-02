@@ -68,3 +68,24 @@ fn vector_remap_matches_scalar() {
         }
     }
 }
+
+/// A group's overlap filter starts empty without the table being written,
+/// and the stamps restart at 1, the table zeroed, when they wrap.
+#[test]
+fn a_group_starts_with_no_pair_seen() {
+    use super::plan::{SeenPair, seen_table_size, start_group};
+    let mut cells = vec![SeenPair::default(); seen_table_size(4)];
+    let mut stamp = u32::MAX - 2;
+    let mut seen = start_group(&mut cells, &mut stamp, 4);
+    for lr in [(1, 2), (2, 1), (0, 0), (u32::MAX, 7)] {
+        seen.file(lr);
+    }
+    assert!(seen.has((1, 2)) && seen.has((2, 1)) && seen.has((0, 0)) && seen.has((u32::MAX, 7)));
+    assert!(!seen.has((1, 1)) && !seen.has((7, u32::MAX)));
+    let mut seen = start_group(&mut cells, &mut stamp, 4);
+    assert!(!seen.has((1, 2)) && !seen.has((0, 0)));
+    seen.file((3, 4));
+    let seen = start_group(&mut cells, &mut stamp, 1);
+    assert_eq!(stamp, 1);
+    assert!(!seen.has((3, 4)) && !seen.has((1, 2)));
+}

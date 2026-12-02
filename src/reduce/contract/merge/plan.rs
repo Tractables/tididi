@@ -125,7 +125,7 @@ pub(super) fn plan_groups(
     bufs: &mut MergeBuffers,
 ) -> Result<(), OperationError> {
     let MergeBuffers {
-        filtered, duplicate_members, keep_pairs_sorted, member_pairs, seen_pairs, sel, group_plans, words, ..
+        filtered, duplicate_members, keep_pairs_sorted, member_pairs, seen_pairs, seen_stamp, sel, group_plans, words, ..
     } = bufs;
     let plain_level = policy.plain_level;
     // Without a marginal level no pair can repeat, and every group takes
@@ -157,25 +157,21 @@ pub(super) fn plan_groups(
         // The overlap filter below holds one group's members and pairs at a
         // time: `filtered` and `duplicate_members` up to the widest group,
         // `keep_pairs_sorted` and `member_pairs` up to the longest pair list,
-        // `seen_pairs` up to one group's pair mass.
+        // `seen_pairs` up to the largest group's pair mass.
+        let mass_of = |group: &[u32]| group.iter().map(|&idx| level.pair_count_at(idx as usize)).sum::<usize>();
         let (mut max_members, mut max_pairs, mut max_mass) = (0usize, 0usize, 0usize);
         for g in 0..group_starts.len() {
             let (start, end) = group_bounds(g);
-            max_members = max_members.max(end - start);
-            let mut mass = 0usize;
-            for &idx in &flat_groups[start..end] {
-                let n = level.pair_count_at(idx as usize);
-                max_pairs = max_pairs.max(n);
-                mass += n;
-            }
-            max_mass = max_mass.max(mass);
+            let group = &flat_groups[start..end];
+            max_members = max_members.max(group.len());
+            max_pairs = group.iter().fold(max_pairs, |m, &idx| m.max(level.pair_count_at(idx as usize)));
+            max_mass = max_mass.max(mass_of(group));
         }
         lim.reserve_exact(filtered, max_members)?;
         lim.reserve_exact(duplicate_members, max_members)?;
         lim.reserve_exact(keep_pairs_sorted, max_pairs)?;
         lim.reserve_exact(member_pairs, max_pairs)?;
-        lim.reserve_set(seen_pairs, max_mass)?;
-        seen_pairs.clear();
+        lim.try_resize(seen_pairs, seen_table_size(max_mass), SeenPair::default())?;
         // The per-group buffers are cleared before each group below.
         for g in 0..group_starts.len() {
             let (start, end) = group_bounds(g);
@@ -183,11 +179,11 @@ pub(super) fn plan_groups(
             let keep = group[0];
             filtered.clear();
             duplicate_members.clear();
-            debug_assert!(seen_pairs.is_empty(), "the previous group emptied the overlap set");
             keep_pairs_sorted.clear();
+            let mut seen = start_group(seen_pairs, seen_stamp, mass_of(group));
             filtered.push(keep);
             for p in level.pairs_iter_of_idx(keep as usize) {
-                seen_pairs.insert((p.left.0, p.right.0));
+                seen.file((p.left.0, p.right.0));
                 keep_pairs_sorted.push((p.left.0, p.right.0));
             }
             keep_pairs_sorted.sort_unstable();
@@ -196,12 +192,12 @@ pub(super) fn plan_groups(
                 member_pairs.clear();
                 for p in level.pairs_iter_of_idx(idx as usize) {
                     let lr = (p.left.0, p.right.0);
-                    overlap |= seen_pairs.contains(&lr);
+                    overlap |= seen.has(lr);
                     member_pairs.push(lr);
                 }
                 if !overlap {
-                    for &(l, r) in member_pairs.iter() {
-                        seen_pairs.insert((l, r));
+                    for &lr in member_pairs.iter() {
+                        seen.file(lr);
                     }
                     filtered.push(idx);
                 } else if parent_marginal {
@@ -211,8 +207,6 @@ pub(super) fn plan_groups(
                     }
                 }
             }
-            // Empty the overlap set for the next group.
-            seen_pairs.clear();
             // Dups are redirected only when no two members have disjoint
             // supports; a mixed group concatenates first, and the duplicate member
             // is then no longer content-equal to the grown survivor, so it
@@ -248,4 +242,75 @@ pub(super) fn plan_groups(
         group_plans.sort_unstable_by_key(|p| sel[p.start as usize]);
     }
     Ok(())
+}
+
+/// A cell of the overlap filter's table: a pair, packed, and the stamp of
+/// the group that filed it. Stamp 0 is a cell never written.
+#[derive(Clone, Copy, Default)]
+pub(in crate::reduce::contract) struct SeenPair {
+    pair: u64,
+    stamp: u32,
+}
+
+/// The cells the overlap filter probes for a group of `mass` pairs: a power
+/// of two at most half full.
+pub(super) fn seen_table_size(mass: usize) -> usize {
+    (2 * mass).next_power_of_two().max(8)
+}
+
+/// One group's view of the overlap filter's table: its first
+/// [`seen_table_size`] cells, where a cell holds a pair of this group only
+/// if it carries this group's stamp.
+pub(super) struct Seen<'a> {
+    cells: &'a mut [SeenPair],
+    stamp: u32,
+    shift: u32,
+}
+
+/// Start the overlap filter of a group of `mass` pairs on `cells`, which
+/// are at least [`seen_table_size`]`(mass)` long. A fresh stamp per group
+/// empties the table without writing it: clearing it cost every group the
+/// cells of the largest one. On u32 wrap the stamps are zeroed and it
+/// restarts at 1.
+pub(super) fn start_group<'a>(cells: &'a mut [SeenPair], stamp: &mut u32, mass: usize) -> Seen<'a> {
+    *stamp = match stamp.checked_add(1) {
+        Some(s) => s,
+        None => {
+            cells.fill(SeenPair::default());
+            1
+        }
+    };
+    let size = seen_table_size(mass);
+    Seen { cells: &mut cells[..size], stamp: *stamp, shift: u64::BITS - size.trailing_zeros() }
+}
+
+impl Seen<'_> {
+    /// The cell holding `pair` under this group's stamp, or else the free
+    /// cell its probe ends at.
+    #[inline]
+    fn probe(&self, pair: u64) -> usize {
+        let mask = self.cells.len() - 1;
+        let mut h = (pair.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize;
+        loop {
+            let cell = self.cells[h];
+            if cell.stamp != self.stamp || cell.pair == pair {
+                return h;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(super) fn has(&self, (l, r): (u32, u32)) -> bool {
+        let pair = (u64::from(l) << 32) | u64::from(r);
+        let cell = self.cells[self.probe(pair)];
+        cell.stamp == self.stamp
+    }
+
+    #[inline]
+    pub(super) fn file(&mut self, (l, r): (u32, u32)) {
+        let pair = (u64::from(l) << 32) | u64::from(r);
+        let h = self.probe(pair);
+        self.cells[h] = SeenPair { pair, stamp: self.stamp };
+    }
 }

@@ -15,7 +15,7 @@ mod plan;
 mod rewrite;
 
 use data::{InOrder, in_order_pairs, rebuild_counted, rebuild_in_order, rebuild_level, reserve_rebuilt};
-pub(in crate::reduce::contract) use plan::{GroupAction, GroupPlan};
+pub(in crate::reduce::contract) use plan::{GroupAction, GroupPlan, SeenPair};
 use plan::{MergePolicy, compute_has_marginal_below_into, plan_groups};
 use rewrite::rewrite_parent;
 pub(in crate::reduce::contract) use rewrite::{DISCARDED, DROPPED, survivor};

@@ -118,14 +118,13 @@ fn merge_buffers_clear_retains_allocations() {
     use super::merge::{GroupAction, GroupPlan};
     use super::scratch::MergeBuffers;
 
-    let mut seen_pairs: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
-    seen_pairs.insert((5, 6));
     let mut b = MergeBuffers {
         filtered: vec![2],
         duplicate_members: vec![3],
         keep_pairs_sorted: vec![(1, 2)],
         member_pairs: vec![(3, 4)],
-        seen_pairs,
+        seen_pairs: vec![super::merge::SeenPair::default(); 8],
+        seen_stamp: 1,
         sel: vec![7, 8],
         group_plans: vec![GroupPlan { action: GroupAction::Concat, start: 0, end: 2 }],
         words: vec![crate::diagram::EncodedNode::inline(crate::diagram::ChildPair::new(
@@ -141,7 +140,6 @@ fn merge_buffers_clear_retains_allocations() {
     assert!(b.duplicate_members.is_empty(), "duplicate_members must be cleared");
     assert!(b.keep_pairs_sorted.is_empty(), "keep_pairs_sorted must be cleared");
     assert!(b.member_pairs.is_empty(), "member_pairs must be cleared");
-    assert!(b.seen_pairs.is_empty(), "seen_pairs must be cleared");
     assert!(b.sel.is_empty(), "sel must be cleared");
     assert!(b.group_plans.is_empty(), "group_plans must be cleared");
     assert!(b.words.is_empty(), "words must be cleared");

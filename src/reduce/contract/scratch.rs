@@ -115,8 +115,11 @@ pub(super) struct MergeBuffers {
     /// The candidate member's pair list, sorted for the same test.
     pub(super) member_pairs: Vec<(u32, u32)>,
     /// Pairs already claimed by an accepted member of the current group
-    /// (support-overlap detection).
-    pub(super) seen_pairs: rustc_hash::FxHashSet<(u32, u32)>,
+    /// (support-overlap detection): an open-addressing table whose cells
+    /// carry the stamp of the group that filed them.
+    pub(super) seen_pairs: Vec<super::merge::SeenPair>,
+    /// The stamp of the current group's cells in `seen_pairs`.
+    pub(super) seen_stamp: u32,
     /// Pass A's flat selection buffer: every acting group's members
     /// contiguously, survivor first. u32 node indices, as above.
     pub(super) sel: Vec<u32>,
@@ -149,7 +152,6 @@ impl MergeBuffers {
         self.duplicate_members.clear();
         self.keep_pairs_sorted.clear();
         self.member_pairs.clear();
-        self.seen_pairs.clear();
         self.sel.clear();
         self.group_plans.clear();
         self.words.clear();
