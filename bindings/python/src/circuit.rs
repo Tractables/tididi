@@ -261,7 +261,8 @@ impl PyCircuit {
     fn node_sizes(&self) -> PyResult<Vec<(u32, usize, usize)>> {
         let f = self.get()?;
         let vtree = f.vtree();
-        Ok(vtree.bottomup().flat_map(|v| { let level = f.level(v);
+        let levels = f.levels().map_err(crate::operation_error)?;
+        Ok(vtree.bottomup().flat_map(|v| { let level = &levels[v.idx()];
             (0..level.nodes().len()).map(move |i| (vtree.home_node(v).0, i, level.node_pairs(i).count())) }).collect())
     }
 
