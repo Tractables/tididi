@@ -238,8 +238,8 @@ fn tabulate_at(tdd: &Tdd, lim: &Limits, t: VtreeIdx, a: &[u32]) -> Result<Option
 }
 
 /// The function merge's key of the structural levels `order` at and under
-/// `t`: per node of `t`, the index of its vector among the distinct ones,
-/// numbered in order of first appearance.
+/// `t`, as [`subtree_levels`] lists them: per node of `t`, the index of its
+/// vector among the distinct ones, numbered in order of first appearance.
 pub(crate) fn distinct_rows(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx], t: VtreeIdx, a: &[u32]) -> Result<Result<Vec<u32>, Refusal>, OperationError> {
     let nodes = match tabulate_in::<u64>(tdd, lim, order, t, a, None)? {
         Tabulation::Done(tab) => tab.nodes,
@@ -263,7 +263,8 @@ fn word(lim: &Limits, wide: &mut Option<TableLane>, x: u128) -> Result<u64, Oper
     }
 }
 
-/// The structural levels at and under `t`, children before parents.
+/// The structural levels at and under `t`, children before parents: each
+/// subtree's left subtree, then its right subtree, then its root.
 pub(crate) fn subtree_levels(tdd: &Tdd, t: VtreeIdx) -> Vec<VtreeIdx> {
     let mut order = Vec::new();
     let mut stack = vec![t];
@@ -1028,7 +1029,8 @@ impl RowSet {
     }
 }
 
-/// One pass over the pairs at and under `t`, bottom-up, each row's products
+/// One pass over the pairs at and under `t`, the levels `order` as
+/// [`subtree_levels`] lists them, bottom-up, each row's products
 /// and bound together. Once a value needs more than `E`, the pass goes on
 /// with the bounds alone and ends `Wide`, unless they refuse: an entry past
 /// `u128` is often certain only near the root, and the bounds find it at a
@@ -1045,13 +1047,14 @@ fn tabulate_in<E: Entry>(
     let mut products = true;
     let mut resume = None;
     let vtree = &tdd.vtree;
-    let n = vtree.num_nodes();
+    let at = positions(tdd, lim, order)?;
+    debug_assert_eq!(order.last(), Some(&t), "the root comes last");
     let (first, mut tabled) = match start {
         Some(r) => (r.at, r.tabled),
         None => {
             let mut tabled: Vec<Option<Tabled<E>>> = Vec::new();
-            lim.reserve_exact(&mut tabled, n)?;
-            tabled.resize_with(n, || None);
+            lim.reserve_exact(&mut tabled, order.len())?;
+            tabled.resize_with(order.len(), || None);
             (0, tabled)
         }
     };
@@ -1062,28 +1065,36 @@ fn tabulate_in<E: Entry>(
     let mut scratch = Scratch::default();
     for (i, &u) in order.iter().enumerate().skip(first) {
         let (l, r) = vtree.children(u);
-        for c in [l, r] {
-            if kind(tdd, c) == Kind::Root && tabled[c.idx()].is_none() {
+        // A table root's rows, read by its parent alone.
+        let mut tables: [Option<Tabled<E>>; 2] = [None, None];
+        for (side, c) in [l, r].into_iter().enumerate() {
+            if kind(tdd, c) == Kind::Root {
                 let Some(tab) = read_table::<E>(tdd, lim, c, a[c.idx()])? else {
                     // Levels tabulated since products stopped hold no rows.
                     let resume = if products { Resume::of(lim, i, &tabled)? } else { resume };
                     return Ok(Tabulation::Wide(resume));
                 };
-                tabled[c.idx()] = Some(tab);
+                tables[side] = Some(tab);
             }
         }
         let au = a[u.idx()];
         let level = &tdd.levels[u.idx()];
         let mut out = Tabled::default();
         lim.reserve_exact(&mut out.nodes, level.slot_count())?;
-        let reader = |c: VtreeIdx| match kind(tdd, c) {
+        let reader = |side: usize, c: VtreeIdx| match kind(tdd, c) {
             Kind::Live => Read::Rows(Rows { a: 1, vecs: &leaves[..], nodes: &leaf_nodes[..] }),
             Kind::Summed => Read::Scalars(Scalars::of(tdd, c)),
-            _ => Read::Rows(tabled[c.idx()].as_ref().expect("a child is tabulated first").rows(a[c.idx()])),
+            _ => {
+                let tab = match &tables[side] {
+                    Some(tab) => tab,
+                    None => tabled[at[i][side] as usize].as_ref().expect("a child is tabulated first"),
+                };
+                Read::Rows(tab.rows(a[c.idx()]))
+            }
         };
         let shape = (au, u == t, trusted);
         let (o, p, s) = (&mut out, &mut products, &mut scratch);
-        let refused = match (reader(l), reader(r)) {
+        let refused = match (reader(0, l), reader(1, r)) {
             (Read::Rows(x), Read::Rows(z)) if au >= GATHER_AU => tabulate_level_isa::<E, _, _, true>(lim, level, (&x, &z), shape, o, p, s)?,
             (Read::Rows(x), Read::Rows(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
             (Read::Rows(x), Read::Scalars(z)) => tabulate_level_isa::<E, _, _, false>(lim, level, (&x, &z), shape, o, p, s)?,
@@ -1097,15 +1108,52 @@ fn tabulate_in<E: Entry>(
             resume = Resume::of(lim, i, &tabled)?;
         }
         // The children's vectors are read by this level alone.
-        for c in [l, r] {
-            tabled[c.idx()] = None;
+        for k in at[i] {
+            if k != NO_LEVEL {
+                tabled[k as usize] = None;
+            }
         }
-        tabled[u.idx()] = Some(out);
+        tabled[i] = Some(out);
     }
     if !products {
         return Ok(Tabulation::Wide(resume));
     }
-    Ok(Tabulation::Done(tabled[t.idx()].take().expect("the root is tabulated")))
+    Ok(Tabulation::Done(tabled.pop().flatten().expect("the root is tabulated")))
+}
+
+/// A child of a level of `order` that is not in it.
+const NO_LEVEL: u32 = u32::MAX;
+
+/// The positions in `order`, the structural levels under a root as
+/// [`subtree_levels`] lists them, of each level's left and right child;
+/// [`NO_LEVEL`] for a child of another kind. Sized by `order`, not by the
+/// vtree: the function merge keys many small subtrees in every reduction.
+fn positions(tdd: &Tdd, lim: &Limits, order: &[VtreeIdx]) -> Result<Vec<[u32; 2]>, OperationError> {
+    let mut at: Vec<[u32; 2]> = Vec::new();
+    lim.reserve_exact(&mut at, order.len())?;
+    // Where each level's subtree starts: `order` lists a subtree's left
+    // subtree, then its right subtree, then its root.
+    let mut first: Vec<u32> = Vec::new();
+    lim.reserve_exact(&mut first, order.len())?;
+    for (i, &u) in order.iter().enumerate() {
+        let (l, r) = tdd.vtree.children(u);
+        let i = i as u32;
+        let right = if kind(tdd, r) == Kind::Structural { i.wrapping_sub(1) } else { NO_LEVEL };
+        let left = match kind(tdd, l) == Kind::Structural {
+            false => NO_LEVEL,
+            true if right == NO_LEVEL => i.wrapping_sub(1),
+            true => first[right as usize].wrapping_sub(1),
+        };
+        assert!(left == NO_LEVEL || order.get(left as usize) == Some(&l), "left child of {} out of place", u.idx());
+        assert!(right == NO_LEVEL || order.get(right as usize) == Some(&r), "right child of {} out of place", u.idx());
+        first.push(match (left, right) {
+            (NO_LEVEL, NO_LEVEL) => i,
+            (NO_LEVEL, right) => first[right as usize],
+            (left, _) => first[left as usize],
+        });
+        at.push([left, right]);
+    }
+    Ok(at)
 }
 
 /// The vectors and bounds of table root `c`'s slots; `None` where a value
