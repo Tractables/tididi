@@ -133,5 +133,5 @@ Server B choices before and after: 12 -> 4
 
 Server B now has one choice, while server A's two variables remain free.
 
-The [complete program](https://github.com/Tractables/tididi/blob/v0.2.0/examples/composition.rs)
+The [complete program](https://github.com/Tractables/tididi/blob/v0.3.0/examples/composition.rs)
 builds and connects both server models.

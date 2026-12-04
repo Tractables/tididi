@@ -104,7 +104,7 @@ It omits the witness, replacement observation and minimization demonstrations.
 
 ### Instances
 
-- [Rust walkthrough](examples/configurations.md) <!-- reviewed: 43dd9c2a35308a92b436e63540b97ae32167be1454e27b3c0715ee81c284f33c -->
+- [Rust walkthrough](examples/configurations.md) <!-- reviewed: f2601595b9b47ebbaeb95ec26e961c0b974358b59a8895088c9ab96e73d97b71 -->
 - [Rust program](../examples/configurations.rs) <!-- reviewed: 7fdacbb62eab3fe20f71a031b2e3cf15800f7c576be3232dd8f2e0c7d9ec294a -->
 - [Python walkthrough and program](../bindings/python/examples/01_configurations.py) <!-- reviewed: 6a369c0d5f4dd63db5fe776ae2f5699ac0d370d32925b2a9bc6a9e9c6ae67006 -->
 - [C configurations](../bindings/c/docs/configurations.rst) <!-- reviewed: ac03abce92815601a4e6410435e1724f471e5ffcd9be87a436fae77a9fd2e392 -->
@@ -132,7 +132,7 @@ explicit copy in Python/C. All queries have identical counts across languages.
 
 ### Instances
 
-- [Rust walkthrough](examples/counting.md) <!-- reviewed: e3e3f6723593099768f89df90b4e0590c730892732eb2270f2d6744479af0cb4 -->
+- [Rust walkthrough](examples/counting.md) <!-- reviewed: 1abd6607d8372ec8b82b162f85dab73ab3ab527e3d142fd7dd4623f752b37283 -->
 - [Rust program](../examples/counting.rs) <!-- reviewed: 86dcdfb29fcec9d6e25b983bbff2c3de8c0d7dd31c98b6073f3de637bf1c3968 -->
 - [Python lesson](../bindings/python/docs/counting.rst) <!-- reviewed: 240a243498376cfae2200bd33b3900fbba718b34db9917317dfee8f8d1b1ca0b -->
 - [C walkthrough](../bindings/c/docs/counting.rst) <!-- reviewed: 7c8e8e8daff3c97e986125d470a0efed7dd42464b01e5f21293555639ce1d0ac -->
@@ -161,7 +161,7 @@ comparison to keep arithmetic and allocation details out of the narrative.
 
 ### Instances
 
-- [Rust walkthrough](examples/probability.md) <!-- reviewed: d4784b6b0ab8006614619f74fd4e32e57c48bd07c6fe9c61e90351116297220f -->
+- [Rust walkthrough](examples/probability.md) <!-- reviewed: 1241ac47f83d937e7538962c3545ff16b1001a36baf1b5d7ce1c3d13d920c3fa -->
 - [Rust program](../examples/probability.rs) <!-- reviewed: bbdfeadd39c192e3adde6d2f555e36ff0834f2def5fbf9b3338a2f9c5abf6b8b -->
 - [Python walkthrough and program](../bindings/python/examples/02_probability.py) <!-- reviewed: 2cb09a4d22d3c587ca0055ee88a9b3d6b72bb5c5a8f049485a9c77d0a47e26a0 -->
 - [C probability](../bindings/c/docs/probability.rst) <!-- reviewed: 70407f3617cf030796406fe1a00da39d51e104f851b1401f59c6106075ab888c -->
@@ -203,7 +203,7 @@ witness; the reachable-set semantics are unchanged.
 
 ### Instances
 
-- [Rust walkthrough](examples/reachability.md) <!-- reviewed: d8708b80ad8898f348ec352babf22cfa63deddd98d8ce8b9aa1dc4bb3928da26 -->
+- [Rust walkthrough](examples/reachability.md) <!-- reviewed: f712e28253d8b65512fd4b7f7d8afed18521cbe264bea1afaea18b814a5ed181 -->
 - [Rust program](../examples/reachability.rs) <!-- reviewed: 730c3db45da14f350ae7f2c50639419e01914abc032398391f49e0cf59036d64 -->
 - [Python walkthrough and program](../bindings/python/examples/03_reachability.py) <!-- reviewed: b2629b1916204112a4814714a701974b0969c5d75faa5a5bf9413fe9fc9daa2d -->
 - [Shared directed graph](reachability.svg) <!-- reviewed: 1ca4b73d89b0d1a06015d9bc9922b5dec95429ba70d2b3f64f246008741ac159 -->
@@ -232,7 +232,7 @@ its update consumes the old circuit and returns a replacement.
 
 ### Instances
 
-- [Rust walkthrough](examples/tables.md) <!-- reviewed: a3390b9a59bb6a5348e1c4d2210ec83f0e4c622eb20b86bf8fdca167c11ed54e -->
+- [Rust walkthrough](examples/tables.md) <!-- reviewed: 142df1ac14e642d14b4af0526f78898cb57706a6aab49c99d6ec38e2aee2af0f -->
 - [Rust program](../examples/tables.rs) <!-- reviewed: 99f20bf64524b51f2e7fc4fd8f9fbe4721031420a022b8c78be21e2d932c6f09 -->
 - [Python walkthrough and program](../bindings/python/examples/04_tables.py) <!-- reviewed: 3a358eef789da12a8173714649e12263c3d8a071704ff18ab4fbf065bb0ba9fb -->
 - [C tables](../bindings/c/docs/tables.rst) <!-- reviewed: 02649c6a1dc387ef940247df81b252c0d4d42cdb3ea006426fc6992ae0d21c68 -->
@@ -258,7 +258,7 @@ equivalence and malformed input are checked separately by the C consumer tests.
 
 ### Instances
 
-- [Rust walkthrough](examples/persistence.md) <!-- reviewed: 04bad2847ea9cd6d67da576cc07b107d2f32578c257ff54a2cf2c1c91faf93f3 -->
+- [Rust walkthrough](examples/persistence.md) <!-- reviewed: 3a5a037070dc6aad87518a21b82d633bb4753a0bb5ec82d3ff3eaea456920216 -->
 - [Rust program](../examples/persistence.rs) <!-- reviewed: 85ae38a2976381de6da135e291e23a0d0cfab24d03e6658ccadcb7bac73762e7 -->
 - [Python walkthrough and program](../bindings/python/examples/05_persistence.py) <!-- reviewed: fdfc429df95bf755e261e8e64ea77c1c8b1f33aff50b6c5f90565b88b15f49bc -->
 - [C persistence](../bindings/c/docs/persistence.rst) <!-- reviewed: 8e370a6820cbd48a418cb57a186c7bb4f37c2ae2587b1144c8c71c6e691ade28 -->
@@ -280,7 +280,7 @@ constructors without adding another construction to the introductory comparison.
 
 ### Instances
 
-- [Rust walkthrough](examples/vtrees.md) <!-- reviewed: 7fa96f571770a58e7584614ab5c51b2e2ebe4985c345e84a3fdf4516478f3f67 -->
+- [Rust walkthrough](examples/vtrees.md) <!-- reviewed: 06e3719b61bdcf858ad293f45a9c5362db63fc5f6512324091fa20ae0cfd5b48 -->
 - [Rust program](../examples/vtrees.rs) <!-- reviewed: b76ab47005caff16eae7bc0563ce408813daaf4c75c76e0b69c7ea6605fc8ddc -->
 - [Python walkthrough and program](../bindings/python/examples/06_vtrees.py) <!-- reviewed: eb7e3d5cdcd211eee86994d058fa5e1ea745bc8dc15ade88141a5c963eb02113 -->
 - [Shared grouping figure](vtree-grouping.svg) <!-- reviewed: e9c0efa139f3728e27c1073aeef91573670de9ded84b519b2a2264f4d1a87e9c -->
@@ -308,7 +308,7 @@ operation failure rather than repeating the constructor-budget demonstration.
 
 ### Instances
 
-- [Rust walkthrough](examples/execution.md) <!-- reviewed: 67e8d66549be62bf9604652a28e38a279b5c5a883ec8677b95ad5b10314343f3 -->
+- [Rust walkthrough](examples/execution.md) <!-- reviewed: 470ebad811a933f694eb6cce4a609047f24412322241720d6a528bc317a44143 -->
 - [Rust program](../examples/execution.rs) <!-- reviewed: e76084bd095ac0e608deb901711bc321718e453dd8cd787ac49277bc1bcc8dbf -->
 - [Python walkthrough and program](../bindings/python/examples/07_execution.py) <!-- reviewed: b49d78efdd305db3f28a88755b9796ffc53f3d2765436b9e269f6e9ce58d6625 -->
 - [C execution](../bindings/c/docs/execution.rst) <!-- reviewed: fcbcae5fd17cc60cdedbcca19811e88043792a963803773f5b29f1bd30df430a -->
@@ -339,7 +339,7 @@ comparison remains in the Rust and Python lessons.
 
 ### Instances
 
-- [Rust walkthrough](examples/optimization.md) <!-- reviewed: 9e3189ce53e143cce7d74415446cdbc525e06928c329845823e676d80b69af53 -->
+- [Rust walkthrough](examples/optimization.md) <!-- reviewed: 45f19f2e08a6ad35cc815a7ef5640b9fba886e69bd1a8e64aefd13cb4e3048e4 -->
 - [Rust program](../examples/optimization.rs) <!-- reviewed: c28b9b461cd1f55e9c0d49d601607164f25e5e703527faee5473b229b46bc72f -->
 - [Python walkthrough and program](../bindings/python/examples/08_minimum_cost.py) <!-- reviewed: 79dce3065ddab786f40085239b1e037fa83dbb734744bb7f262e6184f5e49638 -->
 - [C minimum cost](../bindings/c/docs/minimum_cost.rst) <!-- reviewed: 31066073b902872f8b5ee0ed058b91001fe74c245575b5ce7462e0ebf4d99a05 -->
@@ -368,7 +368,7 @@ omits the literal comparison and represents an empty maximum by zero pairs.
 
 ### Instances
 
-- [Rust walkthrough](examples/statistics.md) <!-- reviewed: 847ed7108298a06c01a25534306072f5233f53435b11a50e21e7928c35379565 -->
+- [Rust walkthrough](examples/statistics.md) <!-- reviewed: 2034c9359f7832928126514c8e197a7652aafdb706abbbb2bc4ad4ea21d6ba11 -->
 - [Rust program](../examples/statistics.rs) <!-- reviewed: bcbf085345038230ae9057332565a2bf2d75069907e3df0196e5dc867f149ea8 -->
 - [Python walkthrough and program](../bindings/python/examples/09_statistics.py) <!-- reviewed: 6e698a9fc070124582a1d120b54adc47adfe8ca812f2567d1c6423e7baf85578 -->
 - [C statistics](../bindings/c/docs/statistics.rst) <!-- reviewed: 702bd323188f7b67b0b5b6f1d92cfd1e5cef84c7fef8d136f2696344ccb22f75 -->
@@ -436,7 +436,7 @@ invariants and marginal levels; Python concentrates on using shared vtrees.
 
 ### Instances
 
-- [Rust data model](tdd.md) <!-- reviewed: 4a10a668d2c825c37603f5a4adcf6d90d884f3792ffe397ba894a277578100dd -->
+- [Rust data model](tdd.md) <!-- reviewed: 28a8a56249ea6c41d4d0a9d6ddc97f1aa67efaee777f1d760089d95dcb7ff10d -->
 - [Python data model](../bindings/python/docs/representation.rst) <!-- reviewed: ed52b71f88c82caf64b54c6227acbe5de4215ce34886e327f1b102cdd338b20c -->
 - [Shared decomposition figure](tdd-basics.svg) <!-- reviewed: 5f2ab1677522a6a53385289841534c2a0096087bc65c8ce7f6c51d3be0e83c12 -->
 
@@ -481,7 +481,7 @@ is no separate Python implementation to describe.
 
 ### Instances
 
-- [Rust invariants reference](invariants.md) <!-- reviewed: ee518059c4d449f7fa219b2eb8c257d6e9fda2e1cd431852f2a6042e35ebde05 -->
+- [Rust invariants reference](invariants.md) <!-- reviewed: d071f41ed5384e85608556f42e218be67e66ecb75549d5f56777838b3a855a72 -->
 
 ## Reusable components
 
@@ -502,7 +502,7 @@ Do not invent a language counterpart that rebuilds the rule instead of reusing i
 
 ### Instances
 
-- [Rust walkthrough](examples/composition.md) <!-- reviewed: ea240e9703fae287e281f7b92a880e06bb853d0e580731c0a512f837de6a7faf -->
+- [Rust walkthrough](examples/composition.md) <!-- reviewed: 5f07bfe0b7d3bf5917708cefcabcae68e583b89efa64e726c6bc6dabdcf1cbc0 -->
 - [Rust program](../examples/composition.rs) <!-- reviewed: f4c322b4e0e6f06bb2ea9abc63ca02973ba93711928921040636afdefa0b2718 -->
 
 ## Care sets
@@ -524,7 +524,7 @@ care-set restriction yet.
 
 ### Instances
 
-- [Rust walkthrough](examples/care.md) <!-- reviewed: a828ec8a0faa948bdd5deb1d6cbc77d25bcf00bb47d194c44057d6aae6668711 -->
+- [Rust walkthrough](examples/care.md) <!-- reviewed: 3e46425d8663a557ce2871020c5495b3999f913e4b3b22c403c6e8bedbabf0b2 -->
 - [Rust program](../examples/care.rs) <!-- reviewed: 2ad5fd3442c8462746d5592f630c06c3865d87ba4e602158acb5c6eb3cfb42fc -->
 
 ## Keeping values
@@ -547,5 +547,5 @@ currently expose structural evaluation, not marginalization or weighted vtrees.
 
 ### Instances
 
-- [Rust walkthrough](examples/marginalization.md) <!-- reviewed: eb741620896e8ad7667318aecb5cfd6a80295a8924ee54410d4ea0dcb762d257 -->
+- [Rust walkthrough](examples/marginalization.md) <!-- reviewed: 39d514b29c579d7bc4f0814520c53bb926ed0271afc1efd3f8a3dca5a55ab420 -->
 - [Rust program](../examples/marginalization.rs) <!-- reviewed: 6636c934ab277d099b07a9e6f241b08d462fffc42c1a98b0d9096158a775c3e0 -->
