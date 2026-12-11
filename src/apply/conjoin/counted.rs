@@ -957,7 +957,7 @@ fn node_products_wide(
 fn products_of(lim: &Limits, run: &ApplyRun<'_, '_>, shape: LevelShape) -> Result<Vec<(u32, u32)>, OperationError> {
     let t = shape.t.idx();
     // The sparse route marks its list finished only after this pass.
-    if run.products.arena.materialized(t).is_some() || run.products.has_list(t) {
+    if run.products.arena.materialized(t).is_some() || run.products.has_list(t) || run.products.is_complete(t) {
         return operands_of(lim, run, t, (shape.f.here, shape.g.here));
     }
     let mut ops = Vec::new();

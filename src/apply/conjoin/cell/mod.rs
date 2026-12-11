@@ -45,7 +45,44 @@ pub(super) struct ChildPlan<'a> {
     /// Whether the row loop reads this side through `row_cols`, or whole
     /// where its lookups kill nothing (`PrefilterSideMasks::rows`).
     pub(crate) rows: bool,
+    /// Whether a summed route reads this side by arithmetic
+    /// ([`with_summed_lookups`]): the child is complete and the side is not
+    /// carried through. `base` then names no grid.
+    pub(crate) complete: bool,
 }
+
+/// `body` with `l` and `r` the lookups of a summed route for `sides`:
+/// [`CompleteLookup`] on a side marked [`complete`](ChildPlan::complete),
+/// and on the other [`MarginalLookup`] where `marginal`, else
+/// [`DenseLookup`].
+macro_rules! with_summed_lookups {
+    (@side $p:expr, true, $m:ident) => {
+        &$crate::apply::conjoin::child_lookup::CompleteLookup::new(&$p)
+    };
+    (@side $p:expr, false, $m:ident) => {
+        &$crate::apply::conjoin::child_lookup::$m::new(&$p)
+    };
+    (@arm $s:expr, $lc:tt, $rc:tt, $m:ident, |$l:ident, $r:ident| $body:expr) => {{
+        let ($l, $r) = (
+            with_summed_lookups!(@side $s.left, $lc, $m),
+            with_summed_lookups!(@side $s.right, $rc, $m),
+        );
+        $body
+    }};
+    ($sides:expr, $marginal:expr, |$l:ident, $r:ident| $body:expr) => {{
+        let s = &$sides;
+        match (s.left.complete, s.right.complete, $marginal) {
+            (true, true, _) => with_summed_lookups!(@arm s, true, true, DenseLookup, |$l, $r| $body),
+            (true, false, true) => with_summed_lookups!(@arm s, true, false, MarginalLookup, |$l, $r| $body),
+            (false, true, true) => with_summed_lookups!(@arm s, false, true, MarginalLookup, |$l, $r| $body),
+            (false, false, true) => with_summed_lookups!(@arm s, false, false, MarginalLookup, |$l, $r| $body),
+            (true, false, false) => with_summed_lookups!(@arm s, true, false, DenseLookup, |$l, $r| $body),
+            (false, true, false) => with_summed_lookups!(@arm s, false, true, DenseLookup, |$l, $r| $body),
+            (false, false, false) => with_summed_lookups!(@arm s, false, false, DenseLookup, |$l, $r| $body),
+        }
+    }};
+}
+pub(crate) use with_summed_lookups;
 
 /// Per-level loop-invariant context passed to all cell/row processing functions.
 pub(super) struct CellCtx<'a> {

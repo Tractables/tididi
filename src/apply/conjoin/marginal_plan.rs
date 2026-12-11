@@ -255,8 +255,31 @@ pub(super) struct ChildGrid {
     pub(super) f_width: usize,
     /// g's width at the child: the grid's column count.
     pub(super) g_width: usize,
-    /// Flat base offset of the grid in `node_idx`.
-    pub(super) base: usize,
+    /// Flat base offset of the grid in `node_idx`; `None` for a complete
+    /// child that has no grid.
+    pub(super) base: Option<usize>,
+}
+
+/// [`build_live_cols_bitmask`] over the grid at `base`, and with no grid
+/// the masks of a complete child, every row the mask of one all-live row.
+fn live_cols(
+    eng: &Engine,
+    (f_width, g_width, base): (usize, usize, Option<usize>),
+    node_idx: &[u32],
+    out: &mut PrefilterSideMasks,
+    shift: u32,
+) -> Result<(), OperationError> {
+    let Some(base) = base else {
+        let mut row = Vec::new();
+        eng.limits().try_resize(&mut row, g_width, 0u32)?;
+        build_live_cols_bitmask(eng, 1, g_width, 0, &row, out, shift)?;
+        let mask = out.live_cols.first().copied().unwrap_or(0);
+        out.live_cols.clear();
+        eng.limits().reserve_exact(&mut out.live_cols, f_width)?;
+        out.live_cols.resize(f_width, mask);
+        return Ok(());
+    };
+    build_live_cols_bitmask(eng, f_width, g_width, base, node_idx, out, shift)
 }
 
 /// One child side's dead-pair liveness masks.
@@ -316,6 +339,7 @@ pub(super) fn build_side_masks<const RIGHT: bool>(
         // The table's pairs are decoded already.
         let child = |p: &crate::diagram::ChildPair| if RIGHT { p.right.raw() } else { p.left.raw() };
         if g_child_width <= 64 {
+            let base = base.expect("a side read by pairs from no grid is complete and builds no masks");
             return build_pair_row_columns(
                 eng,
                 (f_child_width, g_child_width, base),
@@ -327,10 +351,10 @@ pub(super) fn build_side_masks<const RIGHT: bool>(
         out.reach.clear();
         eng.limits().reserve_exact(&mut out.reach, table.pairs().len())?;
         out.reach.extend(table.pairs().iter().map(|p| 1u128 << child(p)));
-        build_live_cols_bitmask(eng, f_child_width, g_child_width, base, node_idx, out, shift)?;
+        live_cols(eng, (f_child_width, g_child_width, base), node_idx, out, shift)?;
         return build_row_columns(eng, &out.live_cols, &out.reach, &mut out.row_cols);
     }
-    build_live_cols_bitmask(eng, f_child_width, g_child_width, base, node_idx, out, shift)?;
+    live_cols(eng, (f_child_width, g_child_width, base), node_idx, out, shift)?;
     build_reach_masks(eng, right_level, g_width, &mut out.reach, side, shift)?;
     if out.rows {
         return build_row_columns(eng, &out.live_cols, &out.reach, &mut out.row_cols);

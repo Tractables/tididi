@@ -283,7 +283,8 @@ pub(crate) fn words_pay(
 }
 
 /// [`words_pay`] for a level read through `MarginalLookup` where
-/// `marginal` says so and off two grids otherwise: a streaming target's
+/// `marginal` says so and off two grids otherwise, a complete side by
+/// arithmetic ([`with_summed_lookups`]): a streaming target's
 /// ([`run_level_rows_stream_words`]) or a sparse-marginal level's
 /// ([`run_level_rows_marginal_sparse_words`]).
 ///
@@ -296,18 +297,9 @@ pub(crate) fn words_pay_marginal(
     f_rows: Sides<usize>,
     node_idx: &[u32],
 ) -> bool {
-    let sides = rows.ctx.sides;
-    if marginal {
-        let (left, right) = (
-            MarginalLookup::new(&sides.left),
-            MarginalLookup::new(&sides.right),
-        );
-        pays(eng, rows, w, &left, &right, f_rows, node_idx)
-    } else {
-        let left = DenseLookup::new(&sides.left);
-        let right = DenseLookup::new(&sides.right);
-        pays(eng, rows, w, &left, &right, f_rows, node_idx)
-    }
+    with_summed_lookups!(rows.ctx.sides, marginal, |left, right| {
+        pays(eng, rows, w, left, right, f_rows, node_idx)
+    })
 }
 
 /// Whether a lookup can answer `NO_PRODUCT`: one that kills, and not a side

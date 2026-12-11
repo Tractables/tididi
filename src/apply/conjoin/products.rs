@@ -7,7 +7,7 @@
 use crate::{Engine, OperationError};
 use crate::diagram::TddLevel;
 use crate::limits::growth::Charged;
-use super::grid_arena::GridArena;
+use super::grid_arena::{GridArena, grid_cells};
 use super::setup::Operands;
 use super::sparse::CellLookup;
 use crate::diagram::Sides;
@@ -718,12 +718,12 @@ impl Products {
         Ok(())
     }
 
-    /// Materialize one child on the dense-parent path: build its product list
-    /// if not already built, then grid it.
+    /// Materialize one child on the dense-parent path: a complete child's
+    /// grid is written in cell order; any other's from its product list,
+    /// built first if it is not yet.
     ///
     /// This is the dense path, so the child is known to be ungridded — the
-    /// identity mapping, or the cell order of a complete child, is the only
-    /// way to build its product list.
+    /// identity mapping is the only other way to build its product list.
     pub(super) fn materialize_dense_child(
         &mut self,
         eng: &Engine,
@@ -734,6 +734,15 @@ impl Products {
     ) -> Result<(), OperationError> {
         cheap_assert!(self.has_pl[idx] || g_identity || f_identity || self.complete[idx],
             "an ungridded child on the dense path has an identity operand or is complete");
+        if self.complete[idx] && !self.has_pl[idx] {
+            let cells = grid_cells(f_width, g_width)?;
+            let base = self.arena.claim(eng, idx, cells)?;
+            self.arena.fill_to(eng, base.idx() + cells)?;
+            self.arena.set_dense(idx, base);
+            let grid = &mut self.arena.slab_mut()[base.idx()..base.idx() + cells];
+            grid.iter_mut().enumerate().for_each(|(k, cell)| *cell = k as u32);
+            return Ok(());
+        }
         self.ensure_product_list_for_child(eng, idx, f_width, g_width, g_identity, f_identity)?;
         self.arena.ensure_grid(eng, idx, f_width, g_width, &self.product_lists[idx])
     }

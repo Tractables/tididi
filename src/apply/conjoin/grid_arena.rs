@@ -280,8 +280,9 @@ impl GridArena {
     }
 
     /// Return a consumed region, coalescing with physically adjacent free
-    /// regions to limit fragmentation. A no-op on a pre-planned layout, which
-    /// owns one contiguous block and must not be freed piecemeal.
+    /// regions to limit fragmentation, and moving the frontier back over a
+    /// region that ends at it. A no-op on a pre-planned layout, which owns one
+    /// contiguous block and must not be freed piecemeal.
     pub(super) fn free(&mut self, base: GridBase, cells: usize) {
         let Some(bump) = &mut self.bump else { return };
         if cells == 0 { return; }
@@ -305,7 +306,11 @@ impl GridArena {
                 break;
             }
         }
-        free.push(region);
+        if region.base.0 + region.len == bump.end {
+            bump.end = region.base.0;
+        } else {
+            free.push(region);
+        }
     }
 
     /// Release child level `v`'s grid (if it has one) and mark it ungridded, so

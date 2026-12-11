@@ -65,6 +65,11 @@ pub(super) const CLOSE_IN_SWEEP_PAIRS: usize = 1 << 20;
 /// the pass-through inline-emit flags, and, where `close` holds, the close of
 /// the level ([`TddLevel::close`]).
 ///
+/// A complete level keeps no grid while the arena bumps: its readers take
+/// its cells by arithmetic or write them again in cell order. `written`
+/// says the build wrote the grid; a build that did not writes only
+/// complete levels.
+///
 /// `close` holds for a level of the plain dense routes in a sweep with no
 /// filter and no memory bound. After its build such a level is read only
 /// through its parent's grid and, at the seat, as a whole, so it can hold
@@ -80,7 +85,7 @@ pub(super) fn finalize_level(
     shape: LevelShape,
     output_grid_base: GridBase,
     passthrough: Sides<bool>,
-    close: bool,
+    (close, written): (bool, bool),
     run: &mut ApplyRun,
     sweep: &mut Sweep<'_>,
 ) {
@@ -100,10 +105,20 @@ pub(super) fn finalize_level(
     }
     // Dense emit wrote `node_idx` in row-major order keyed by `nodes.len()` at
     // each emission, so live cells are strictly monotone.
-    products.arena.set_dense(t_idx, output_grid_base);
+    match written {
+        true => products.arena.set_dense(t_idx, output_grid_base),
+        false => products.arena.set_sparse(t_idx),
+    }
     // And so a level with a node in every cell is complete; a summed
     // level's slots are numbered as the nodes would be.
-    products.note_built(t_idx, shape.f.here, shape.g.here, levels[t_idx].slot_count());
+    let (f_width, g_width) = (shape.f.here, shape.g.here);
+    products.note_built(t_idx, f_width, g_width, levels[t_idx].slot_count());
+    debug_assert!(written || products.is_complete(t_idx), "level {t_idx} has neither a grid nor every cell");
+    if products.is_complete(t_idx) && products.arena.is_bump() && !complete_grids_kept() {
+        products.arena.free(output_grid_base, f_width * g_width);
+        products.arena.set_sparse(t_idx);
+        note_ungridded();
+    }
 
     levels[t_idx].shrink_arrays();
 

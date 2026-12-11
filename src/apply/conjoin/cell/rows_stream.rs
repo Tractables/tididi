@@ -327,29 +327,30 @@ impl Summed {
 /// so a pair's sides are its slots and no pair dies. Each cell is the sum
 /// of its products in pair order, as [`PlainSink`] and [`CheckedSum`] sum
 /// the row loop's cells ([`described_rows`], [`stored_rows`]), appended to
-/// `values` with the next slot, written at `grid_base + n` of the slab,
-/// which is extended over the level's grid as the row loop extends it: the
-/// same values, and the same grid. Returns `false`, having summed nothing,
-/// where the child columns do not read as floats that keep every product a
-/// float ([`described_products`]) or do not hold every slot a pair names,
-/// where the description does not count its nodes in order, and where a
-/// test sums the level as the row loop does.
+/// `values` with the next slot, written at `grid_base + n` of the slab
+/// unless `keep_grid` is false and the level is complete, the slab
+/// extended over the level's grid as the row loop extends it: the same
+/// values, and the same grid. Returns whether it wrote the grid, and
+/// `None`, having summed nothing, where the child columns do not read as
+/// floats that keep every product a float ([`described_products`]) or do
+/// not hold every slot a pair names, where the description does not count
+/// its nodes in order, and where a test sums the level as the row loop
+/// does.
 pub(crate) fn run_level_described_stream(
     eng: &Engine,
     (summed, f): (&Summed, &TddLevel),
     children: Sides<&TddLevel>,
-    slab: &mut Vec<u32>,
-    grid_base: usize,
+    (slab, grid_base, keep_grid): (&mut Vec<u32>, usize, bool),
     values: &mut FloatCol,
     env: StreamEnv<'_>,
-) -> Result<bool, OperationError> {
+) -> Result<Option<bool>, OperationError> {
     if cells_only() || eager() {
-        return Ok(false);
+        return Ok(None);
     }
     if let Summed::Described(product) = summed
         && (product.pairs() == 0 || !product.counts_nodes())
     {
-        return Ok(false);
+        return Ok(None);
     }
     let st = attach_children::<FloatFold>(env, children, values);
     let pools = &eng.scratch.apply;
@@ -357,25 +358,33 @@ pub(crate) fn run_level_described_stream(
     let Some((products, checked)) =
         described_products(eng, (&st.left, &st.right), (&mut *lbuf, &mut *rbuf), summed.places())?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     // A slot below 2^30 is the index of its float under either child view
     // (`ChildDecoder::index`), and a column holds fewer floats.
     let (lo, hi) = summed.slot_range();
     let (left, right) = products.floats();
     if lo.0 < 0 || lo.1 < 0 || hi.0 >= left.len() as i64 || hi.1 >= right.len() as i64 {
-        return Ok(false);
+        return Ok(None);
     }
     let settle = checked && st.counts.unscaled();
     let Some(out) = st.counts.narrow_under(products.scale) else {
-        return Ok(false);
+        return Ok(None);
     };
     let lim = eng.limits();
     let nodes = summed.nodes(f);
     lim.next_slot(out.len() + nodes - 1)?;
     lim.reserve(out, nodes)?;
-    extend_slab(slab, grid_base, grid_base + nodes);
-    let grid = &mut slab[grid_base..grid_base + nodes];
+    // Every cell takes a slot where a node has places, so the level is
+    // complete and its grid is written only where complete levels keep
+    // theirs.
+    let written = keep_grid || summed.places() == 0;
+    let grid: &mut [u32] = if written {
+        extend_slab(slab, grid_base, grid_base + nodes);
+        &mut slab[grid_base..grid_base + nodes]
+    } else {
+        &mut []
+    };
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     let avx2 = Avx2::detect();
     match summed {
@@ -417,7 +426,7 @@ pub(crate) fn run_level_described_stream(
         st.counts.settle_scale();
     }
     note_described_sums(matches!(summed, Summed::Stored(_)));
-    Ok(true)
+    Ok(Some(written))
 }
 
 /// The products [`run_level_described_stream`] sums: two narrow child
@@ -691,35 +700,12 @@ pub(crate) fn run_level_rows_stream_words(
     env: StreamEnv<'_>,
 ) -> Result<(), OperationError> {
     super::super::note_word_cells(super::super::WordNote::Stream);
-    let sides = &rows.ctx.sides;
     if marginal_children {
         super::super::note_word_cells(super::super::WordNote::StreamMarginal);
-        let (left, right) = (
-            MarginalLookup::new(&sides.left),
-            MarginalLookup::new(&sides.right),
-        );
-        stream_words(
-            eng,
-            rows,
-            scratch,
-            (words, f_rows),
-            (&left, &right),
-            stream,
-            env,
-        )
-    } else {
-        let left = DenseLookup::new(&sides.left);
-        let right = DenseLookup::new(&sides.right);
-        stream_words(
-            eng,
-            rows,
-            scratch,
-            (words, f_rows),
-            (&left, &right),
-            stream,
-            env,
-        )
     }
+    with_summed_lookups!(rows.ctx.sides, marginal_children, |left, right| {
+        stream_words(eng, rows, scratch, (words, f_rows), (left, right), stream, env)
+    })
 }
 
 /// [`run_level_rows_stream_words`] on one pair of lookups.

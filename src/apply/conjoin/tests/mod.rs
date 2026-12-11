@@ -406,6 +406,12 @@ thread_local! {
     /// Whether every conjunction level on this thread reads its child sides
     /// from the grid ([`grid_lookups`]).
     static GRID_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether every complete level on this thread keeps its grid and is
+    /// read from it on the summed routes ([`complete_grids`]).
+    static COMPLETE_GRIDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The complete levels on this thread that dropped their grid
+    /// ([`ungridded_census`]).
+    static UNGRIDDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The levels on this thread that read a complete child side by
     /// arithmetic: both sides, the left alone, the right alone; the times a
     /// reserved arena charged the meter for a growth it did not make; the
@@ -943,6 +949,26 @@ pub(super) fn one_sided_masked_levels() -> u64 {
 /// checked against.
 pub(super) fn grid_lookups<R>(f: impl FnOnce() -> R) -> R {
     with_flag(&GRID_LOOKUPS, f)
+}
+
+/// Run `f` with every complete level keeping its grid and its summed
+/// parents reading it from there: the oracle the ungridded complete levels
+/// are checked against.
+pub(super) fn complete_grids<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&COMPLETE_GRIDS, f)
+}
+
+pub(super) fn complete_grids_kept() -> bool {
+    COMPLETE_GRIDS.with(std::cell::Cell::get)
+}
+
+pub(super) fn note_ungridded() {
+    UNGRIDDED.with(|c| c.set(c.get() + 1));
+}
+
+/// The complete levels on this thread so far that dropped their grid.
+pub(super) fn ungridded_census() -> u64 {
+    UNGRIDDED.with(std::cell::Cell::get)
 }
 
 /// The levels on this thread so far that read a complete child side by

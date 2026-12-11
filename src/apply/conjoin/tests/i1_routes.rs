@@ -80,3 +80,31 @@ fn audit_i1_routes_operands_name_no_one() {
         assert!(f.vtree().num_nodes() == 0 || Arc::ptr_eq(f.vtree().link_home().map(|home| &**home).unwrap_or(f.vtree()), g.vtree().link_home().map(|home| &**home).unwrap_or(g.vtree())) || g.vtree().num_nodes() == 0, "{case}: one home");
     }
 }
+
+/// Each conjunction of the route operands, with the grid arena bumping and
+/// without, has the levels it has where every complete level keeps its
+/// grid; and some level dropped its grid.
+#[test]
+fn ungridded_complete_levels_change_no_level() {
+    use crate::limits::{LimitConfig, SparseRoute};
+    let cases = operands();
+    let before = ungridded_census();
+    for route in [None, Some(SparseRoute::new(1, 0)), Some(SparseRoute::new(64, 0))] {
+        let eng = Engine::new();
+        let _scope = route.map(|r| eng.limits().scope(LimitConfig::none().with_sparse_route(r)));
+        for (case, f, g) in &cases {
+            let what = format!("{case}, route {route:?}");
+            let want = complete_grids(|| eng.and(f, g).unwrap());
+            let got = eng.and(f, g).unwrap();
+            assert_eq!((got.node_count(), got.pair_count()), (want.node_count(), want.pair_count()), "{what}");
+            for (t, (a, b)) in got.levels.iter().zip(&want.levels).enumerate() {
+                assert_eq!(a.slot_count(), b.slot_count(), "{what}, level {t}");
+                let (mut a_buf, mut b_buf) = (Vec::new(), Vec::new());
+                for i in 0..a.nodes().len() {
+                    assert_eq!(a.pairs_read(i, &mut a_buf), b.pairs_read(i, &mut b_buf), "{what}, level {t}, node {i}");
+                }
+            }
+        }
+    }
+    assert!(ungridded_census() > before, "no complete level dropped its grid");
+}

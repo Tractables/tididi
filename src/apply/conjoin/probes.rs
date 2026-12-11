@@ -289,6 +289,16 @@ pub(super) fn complete_sides_listed() -> bool {
 
 #[cfg(not(test))]
 #[inline(always)]
+pub(super) fn complete_grids_kept() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn note_ungridded() {}
+
+#[cfg(not(test))]
+#[inline(always)]
 pub(super) fn note_complete_side(_side: crate::diagram::ChildSide) {}
 
 #[cfg(not(test))]

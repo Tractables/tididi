@@ -6,7 +6,7 @@
 use crate::apply::conjoin::held::Held;
 use super::Sweep;
 use crate::Engine;
-use crate::apply::conjoin::cell::GROUPED_MIN_PAIRS;
+use crate::apply::conjoin::cell::{GROUPED_MIN_PAIRS, with_summed_lookups};
 use crate::apply::conjoin::grid_arena::grid_cells;
 use crate::apply::conjoin::price::{built_pairs, census, emit_pair_bound, price_sparse_level};
 use crate::apply::conjoin::*;
@@ -327,8 +327,9 @@ fn fold_child_counts(
     Ok(computed)
 }
 
-/// Give both children a dense grid and bump-allocate this level's own,
-/// returning the base the cell build writes into.
+/// Give both children a dense grid, except a side the level reads by
+/// arithmetic (`unread`), and bump-allocate this level's own, returning the
+/// base the cell build writes into.
 ///
 /// The sparse-marginal route allocates only a reused `g_width`-row scratch instead of
 /// the dense `f_width * g_width` slab: the row driver processes one structural row at a
@@ -341,6 +342,7 @@ fn materialize_children_and_grid(
     run: &mut ApplyRun,
     shape: LevelShape,
     use_sparse_marginal: bool,
+    unread: Sides<bool>,
 ) -> Result<GridBase, OperationError> {
     let LevelShape {
         t,
@@ -357,10 +359,10 @@ fn materialize_children_and_grid(
     // there is nothing to scan — so the identity fast path is the only way to
     // build its product list.
     if run.products.arena.is_bump() {
-        if run.products.arena.is_sparse(li) {
+        if run.products.arena.is_sparse(li) && !unread.left {
             run.materialize_dense_child(eng, li)?;
         }
-        if run.products.arena.is_sparse(ri) {
+        if run.products.arena.is_sparse(ri) && !unread.right {
             run.materialize_dense_child(eng, ri)?;
         }
     }
@@ -525,19 +527,9 @@ fn run_row_loop(
         // carries counts is what picks the lookups: a marginal side is read
         // through `MarginalLookup`, which decodes a count payload or degrades
         // to a dense grid read; structural sides are read positionally.
-        Route::Stream {
-            marginal_children: true,
-        } => {
-            let left = child_lookup::MarginalLookup::new(&cell_ctx.sides.left);
-            let right = child_lookup::MarginalLookup::new(&cell_ctx.sides.right);
-            stream_rows!(&left, &right)
-        }
-        Route::Stream {
-            marginal_children: false,
-        } => {
-            let left = child_lookup::DenseLookup::new(&cell_ctx.sides.left);
-            let right = child_lookup::DenseLookup::new(&cell_ctx.sides.right);
-            stream_rows!(&left, &right)
+        // A complete side is read by arithmetic.
+        Route::Stream { marginal_children } => {
+            with_summed_lookups!(cell_ctx.sides, marginal_children, |left, right| stream_rows!(left, right))
         }
         // A materializing level with at least one marginal child or
         // pass-through side. It runs the same per-cell kernel as the
@@ -584,7 +576,7 @@ fn build_level_prefilter_masks(
     right_level: &TddLevel,
     shape: LevelShape,
     plan: &MarginalPlan,
-    bases: Sides<GridBase>,
+    bases: Sides<Option<GridBase>>,
     (lookups, pairs): (PlainLookups, Option<&liveness::PairTable>),
 ) -> Result<(), OperationError> {
     let LevelShape { f: fw, g: gw, .. } = shape;
@@ -595,7 +587,7 @@ fn build_level_prefilter_masks(
             plan: plan.sides.left,
             f_width: fw.left,
             g_width: gw.left,
-            base: bases.left.idx(),
+            base: bases.left.map(GridBase::idx),
         },
         (matches!(lookups, PlainLookups::CompleteLeft { .. }), pairs),
         run.products.arena.slab(),
@@ -608,7 +600,7 @@ fn build_level_prefilter_masks(
             plan: plan.sides.right,
             f_width: fw.right,
             g_width: gw.right,
-            base: bases.right.idx(),
+            base: bases.right.map(GridBase::idx),
         },
         (matches!(lookups, PlainLookups::CompleteRight { .. }), pairs),
         run.products.arena.slab(),
@@ -700,7 +692,7 @@ fn build_cell_ctx<'a>(
     shape: LevelShape,
     plan: &MarginalPlan,
     output_grid_base: usize,
-    bases: Sides<GridBase>,
+    (bases, summed_complete): (Sides<Option<GridBase>>, Sides<bool>),
     masks: Option<&'a crate::apply::conjoin::liveness::PrefilterMaskScratch>,
     right_cols: Option<&'a RightColumns>,
     wanted: Option<&'a [u64]>,
@@ -708,17 +700,18 @@ fn build_cell_ctx<'a>(
     // A level that built no masks hands the kernel empty ones, so a read of
     // a mask it did not build is out of bounds rather than stale.
     let side = |plan: SidePlan,
-                base: usize,
+                (base, complete): (Option<GridBase>, bool),
                 stride: usize,
                 masks: Option<&'a liveness::PrefilterSideMasks>| ChildPlan {
         plan,
-        base,
+        base: base.map_or(NO_GRID, GridBase::idx),
         stride: stride as u32,
         live_cols: masks.map_or(&[], |m| &m.live_cols),
         reach: masks.map_or(&[], |m| &m.reach),
         reach_cols: masks.map_or(&[], |m| &m.reach_cols),
         row_cols: masks.map_or(&[], |m| &m.row_cols),
         rows: masks.is_some_and(|m| m.rows),
+        complete,
     };
     CellCtx {
         output_grid_base,
@@ -727,13 +720,13 @@ fn build_cell_ctx<'a>(
         sides: Sides {
             left: side(
                 plan.sides.left,
-                bases.left.idx(),
+                (bases.left, summed_complete.left),
                 shape.g.left,
                 masks.map(|m| &m.left),
             ),
             right: side(
                 plan.sides.right,
-                bases.right.idx(),
+                (bases.right, summed_complete.right),
                 shape.g.right,
                 masks.map(|m| &m.right),
             ),
@@ -790,6 +783,28 @@ fn plain_lookups(route: Route, complete: Sides<bool>) -> PlainLookups {
         (false, false) => PlainLookups::Grid,
     }
 }
+
+/// The child sides a level on `route` reads by arithmetic, none of whose
+/// readers needs the child's grid: a complete side of a plain route that
+/// its `lookups` read so, and on a summed route a complete side that is not
+/// carried through ([`ChildPlan::complete`]).
+fn arithmetic_sides(route: Route, lookups: PlainLookups, complete: Sides<bool>, passthrough: Sides<bool>) -> Sides<bool> {
+    match route {
+        Route::PlainDense | Route::Dense => Sides {
+            left: matches!(lookups, PlainLookups::Complete { .. } | PlainLookups::CompleteLeft { .. }),
+            right: matches!(lookups, PlainLookups::Complete { .. } | PlainLookups::CompleteRight { .. }),
+        },
+        Route::Stream { .. } if !grid_lookups_forced() && !complete_grids_kept() => Sides {
+            left: complete.left && !passthrough.left,
+            right: complete.right && !passthrough.right,
+        },
+        _ => Sides { left: false, right: false },
+    }
+}
+
+/// The base a side read by arithmetic carries in place of its grid's: a
+/// read through it is out of every slab.
+const NO_GRID: usize = usize::MAX / 2;
 
 /// `lookups` with the pair capacity the meters were charged for set to
 /// `charged`, where it has one.
@@ -901,24 +916,31 @@ pub(super) fn build_level_dense(
         right: sides.right.is_passthrough(),
     };
     let use_sparse_marginal = route == Route::SparseMarg;
-    // Materialize any sparse child grid and bump-allocate this level's own.
-    // The route is already known, which is what lets this skip `ensure_grid`
-    // for a sparse child on a level that will take the plain-dense emit.
-    let output_grid_base = materialize_children_and_grid(eng, run, shape, use_sparse_marginal)?;
+    let complete = Sides {
+        left: run.products.is_complete(li),
+        right: run.products.is_complete(ri),
+    };
+    let mut lookups = plain_lookups(route, complete);
+    let arithmetic = arithmetic_sides(route, lookups, complete, passthrough);
+    let summed_complete = match route {
+        Route::Stream { .. } => arithmetic,
+        _ => Sides { left: false, right: false },
+    };
+    let unread = match complete_grids_kept() {
+        true => Sides { left: false, right: false },
+        false => arithmetic,
+    };
+    let output_grid_base = materialize_children_and_grid(eng, run, shape, use_sparse_marginal, unread)?;
 
     // Child grid geometry: product `(a, b)` sits at `base + a * g_child_width + b`.
     let bases = Sides {
-        left: run
-            .products
-            .arena
-            .materialized(li)
-            .expect("the left child's grid is materialized"),
-        right: run
-            .products
-            .arena
-            .materialized(ri)
-            .expect("the right child's grid is materialized"),
+        left: run.products.arena.materialized(li),
+        right: run.products.arena.materialized(ri),
     };
+    debug_assert!(
+        (bases.left.is_some() || unread.left) && (bases.right.is_some() || unread.right),
+        "a child read from its grid has one"
+    );
 
     #[cfg(debug_assertions)]
     {
@@ -926,11 +948,6 @@ pub(super) fn build_level_dense(
         run.products.debug_assert_order(li, (fw.left, gw.left), summed(li), false);
         run.products.debug_assert_order(ri, (fw.right, gw.right), summed(ri), false);
     }
-    let complete = Sides {
-        left: run.products.is_complete(li),
-        right: run.products.is_complete(ri),
-    };
-    let mut lookups = plain_lookups(route, complete);
     // Only the grid-reading dead-pair liveness masks are deferred this far: they need
     // the materialized child grids, and either flag implies a route that has them.
     // With both sides complete no mask can clear, and the row loop reads none; on a
@@ -1015,13 +1032,13 @@ pub(super) fn build_level_dense(
             left: &*left_level,
             right: &*right_level,
         };
+        let keep_grid = !run.products.arena.is_bump() || complete_grids_kept();
         let slab = run.products.arena.slab_vec();
-        if run_level_described_stream(
+        if let Some(written) = run_level_described_stream(
             eng,
             (&summed, f_t),
             children,
-            slab,
-            output_grid_base.idx(),
+            (slab, output_grid_base.idx(), keep_grid),
             values,
             env,
         )? {
@@ -1033,7 +1050,7 @@ pub(super) fn build_level_dense(
                 shape,
                 output_grid_base,
                 passthrough,
-                false,
+                (false, written),
                 run,
                 sweep,
             );
@@ -1071,10 +1088,11 @@ pub(super) fn build_level_dense(
                 ChildSide::Left => (complete.left, bases.left, (fw.left, gw.left)),
                 ChildSide::Right => (complete.right, bases.right, (fw.right, gw.right)),
             };
-            match complete {
-                true => Some(super::compose::Block::complete(f_width, g_width)),
-                false if super::super::block_composed_forced_off() => None,
-                false => super::compose::Block::read(&slab[base.idx()..][..f_width * g_width], g_width),
+            match (complete, base) {
+                (true, _) => Some(super::compose::Block::complete(f_width, g_width)),
+                (false, _) if super::super::block_composed_forced_off() => None,
+                (false, Some(base)) => super::compose::Block::read(&slab[base.idx()..][..f_width * g_width], g_width),
+                (false, None) => unreachable!("a side that is not complete has its grid"),
             }
         };
         super::compose::plan(lim, f_t, g_t, shape, grouped, block)
@@ -1172,7 +1190,7 @@ pub(super) fn build_level_dense(
             shape,
             &plan,
             output_grid_base.idx(),
-            bases,
+            (bases, summed_complete),
             masks,
             right_cols.as_ref(),
             wanted.map(super::wanted::Wanted::bits),
@@ -1238,13 +1256,16 @@ pub(super) fn build_level_dense(
         // A level of the plain or streaming routes reads its cells by g-pair
         // vectors (`run_level_rows_words`, `run_level_rows_stream_words`)
         // where `words_pay` says so, by a sample and two cost models; a
-        // streaming level needs a side that is not carried through.
+        // streaming level needs a side that can kill a candidate, one
+        // neither carried through nor complete.
         let words = !pairs
             && wanted.is_none()
             && match route {
                 Route::PlainDense => !single_pair && stream_state.is_none(),
                 Route::Dense => stream_state.is_none(),
-                Route::Stream { .. } => !(passthrough.left && passthrough.right),
+                Route::Stream { .. } => {
+                    !((passthrough.left || summed_complete.left) && (passthrough.right || summed_complete.right))
+                }
                 _ => false,
             }
             && !matches!(lookups, PlainLookups::Complete { .. })
@@ -1321,7 +1342,7 @@ pub(super) fn build_level_dense(
         shape,
         output_grid_base,
         passthrough,
-        close,
+        (close, true),
         run,
         sweep,
     );

@@ -67,12 +67,20 @@ fn sum(
     rows: FloatRows,
     rules: StopRules,
 ) -> (Result<Tdd, OperationError>, u64) {
+    sum_under(parts, targets, rows, LimitConfig::none().with_stop_rules(rules))
+}
+
+/// [`sum`] under `config`.
+fn sum_under(
+    parts: &[Tdd],
+    targets: &[VtreeIdx],
+    rows: FloatRows,
+    config: LimitConfig,
+) -> (Result<Tdd, OperationError>, u64) {
     let eng = Engine::new();
     FLOAT_ROWS.with(|m| m.set(rows));
     let out = {
-        let _scope = eng
-            .limits()
-            .scope(LimitConfig::none().with_stop_rules(rules));
+        let _scope = eng.limits().scope(config);
         match parts {
             [a, b] => crate::test_helpers::and_marginalizing_under(&eng, a, b, targets),
             [a, b, c, d] => eng
@@ -471,4 +479,30 @@ fn levels_taken_from_the_sparse_marginal_route_meter_as_that_route() {
     };
     let floor = least();
     assert_eq!(floor, grid_lookups(least), "the sparse-marginal route kept");
+}
+
+/// The summed conjunctions of the described-sum tables, on the row loop
+/// and off the description, the grid arena bumping, give what they give
+/// where every complete level
+/// keeps its grid and is read from it, with the same work; and some level
+/// dropped its grid.
+#[test]
+fn ungridded_complete_levels_sum_as_kept_grids() {
+    let bumping = || LimitConfig::none().with_sparse_route(crate::limits::SparseRoute::new(64, 0));
+    let before = super::ungridded_census();
+    for (n, m, seed) in [(8, 2, 0x9e1), (8, 4, 0x9e2), (16, 2, 0x9e3)] {
+        let mut rng = Lcg::new(seed);
+        let (vtree, parts) = parts(n, m, false, &[], &mut rng);
+        let depth = n.ilog2() as usize + 1;
+        for h in 1..=depth {
+            let targets = targets_up_to(&vtree, h);
+            for rows in [FloatRows::Cells, FloatRows::Sum] {
+                let (oracle, oracle_work) = super::complete_grids(|| sum_under(&parts, &targets, rows, bumping()));
+                let (out, work) = sum_under(&parts, &targets, rows, bumping());
+                same_sums(&out.unwrap(), &oracle.unwrap());
+                assert_eq!(work, oracle_work, "{n} variables, height {h}: other work");
+            }
+        }
+    }
+    assert!(super::ungridded_census() > before, "no complete level dropped its grid");
 }
