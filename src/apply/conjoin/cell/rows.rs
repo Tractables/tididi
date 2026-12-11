@@ -211,6 +211,8 @@ pub(super) fn f_row<'a>(
 /// What [`CellAction::whole_row`] reads of a row: [`CellArgs`] without the
 /// column and the f row's index.
 pub(super) struct WholeRow<'a, 'c, L, R> {
+    /// The f row, which `row_base` need not name ([`CellArgs::i`]).
+    pub(super) i: usize,
     pub(super) row_base: usize,
     pub(super) f_pairs: &'a [ChildPair],
     pub(super) ctx: &'a CellCtx<'c>,
@@ -361,7 +363,8 @@ where
         right_view,
         f_pairs_scratch,
     );
-    let whole_grid = A::DENSE_SLAB && f_width.saturating_mul(g_width) <= OPEN_GRID_MAX_CELLS;
+    let stride = if A::DENSE_SLAB && !ctx.one_row { g_width } else { 0 };
+    let whole_grid = stride != 0 && f_width.saturating_mul(g_width) <= OPEN_GRID_MAX_CELLS;
     if whole_grid {
         let base = ctx.output_grid_base;
         open_row(slab, base, base + f_width * g_width);
@@ -373,7 +376,7 @@ where
         cols.clear();
         lim.reserve(&mut cols, g_width)?;
         for i in 0..f_width {
-            let row_base = ctx.output_grid_base + if A::DENSE_SLAB { i * g_width } else { 0 };
+            let row_base = ctx.output_grid_base + i * stride;
             if !whole_grid && !extend_slab(slab, row_base, row_base + g_width) {
                 mark_dead(&mut slab[row_base..row_base + g_width]);
             }
@@ -409,6 +412,7 @@ where
             }
             if !cols.is_empty() {
                 let row = WholeRow {
+                    i,
                     row_base,
                     f_pairs,
                     ctx,
@@ -445,7 +449,7 @@ where
         return poll.flush();
     }
     let mut first_row = 0;
-    if A::ROW_RUNS && !by_rows && !cull_left && !cull_right {
+    if A::ROW_RUNS && stride != 0 && !by_rows && !cull_left && !cull_right {
         first_row = action.whole_rows(
             eng,
             WholeRows {
@@ -465,7 +469,7 @@ where
         )?;
     }
     for i in first_row..f_width {
-        let row_base = ctx.output_grid_base + if A::DENSE_SLAB { i * g_width } else { 0 };
+        let row_base = ctx.output_grid_base + i * stride;
         if !whole_grid && !extend_slab(slab, row_base, row_base + g_width) {
             mark_dead(&mut slab[row_base..row_base + g_width]);
         }
@@ -492,6 +496,7 @@ where
                 continue;
             }
             let row = WholeRow {
+                i,
                 row_base,
                 f_pairs,
                 ctx,
@@ -653,7 +658,7 @@ impl<L: ChildLookup, R: ChildLookup, S: PairSink> CellAction<L, R> for Emit<S> {
         row: WholeRow<'_, '_, L, R>,
     ) -> Result<usize, OperationError> {
         if S::COEFS {
-            self.sink.row((row.row_base - row.ctx.output_grid_base) / row.ctx.g_width.max(1));
+            self.sink.row(row.i);
         }
         emit_row(&mut self.sink, row)
     }
@@ -836,6 +841,7 @@ fn emit_row<L: ChildLookup, R: ChildLookup, S: PairSink>(
         left,
         right,
         gate,
+        ..
     } = row;
     let (k, width) = (f_pairs.len(), ctx.g_width);
     if k > ROW_PAIRS {

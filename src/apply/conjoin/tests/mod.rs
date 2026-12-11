@@ -412,6 +412,9 @@ thread_local! {
     /// The complete levels on this thread that dropped their grid
     /// ([`ungridded_census`]).
     static UNGRIDDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The summed levels on this thread built in one grid row
+    /// ([`one_row_census`]).
+    static ONE_ROW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The levels on this thread that read a complete child side by
     /// arithmetic: both sides, the left alone, the right alone; the times a
     /// reserved arena charged the meter for a growth it did not make; the
@@ -969,6 +972,16 @@ pub(super) fn note_ungridded() {
 /// The complete levels on this thread so far that dropped their grid.
 pub(super) fn ungridded_census() -> u64 {
     UNGRIDDED.with(std::cell::Cell::get)
+}
+
+pub(super) fn note_one_row() {
+    ONE_ROW.with(|c| c.set(c.get() + 1));
+}
+
+/// The summed levels on this thread so far known complete before their
+/// build, which built every row in grid row 0.
+pub(super) fn one_row_census() -> u64 {
+    ONE_ROW.with(std::cell::Cell::get)
 }
 
 /// The levels on this thread so far that read a complete child side by

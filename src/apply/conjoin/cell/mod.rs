@@ -90,6 +90,10 @@ pub(super) struct CellCtx<'a> {
     pub(crate) output_grid_base: usize,
     /// Number of g nodes at this level (column count of the product grid).
     pub(crate) g_width: usize,
+    /// Every row is built in grid row 0, which is all the level claims of
+    /// the slab: a summed level known complete before it is built, whose
+    /// grid no reader needs. Only [`run_level_rows`] reads it.
+    pub(crate) one_row: bool,
     /// Whether the level built its dead-pair masks, each side's `live_cols`
     /// and `reach`: both operand levels multi-pair, a side read from a grid,
     /// and a grid of `liveness::MASK_MIN_CELLS` cells or more; or one

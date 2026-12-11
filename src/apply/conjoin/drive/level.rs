@@ -691,7 +691,7 @@ fn finish_sparse_marginal_level(
 fn build_cell_ctx<'a>(
     shape: LevelShape,
     plan: &MarginalPlan,
-    output_grid_base: usize,
+    (output_grid_base, one_row): (usize, bool),
     (bases, summed_complete): (Sides<Option<GridBase>>, Sides<bool>),
     masks: Option<&'a crate::apply::conjoin::liveness::PrefilterMaskScratch>,
     right_cols: Option<&'a RightColumns>,
@@ -716,6 +716,7 @@ fn build_cell_ctx<'a>(
     CellCtx {
         output_grid_base,
         g_width: shape.g.here,
+        one_row,
         masked: masks.is_some(),
         sides: Sides {
             left: side(
@@ -883,6 +884,14 @@ fn complete_level_size(
     ))
 }
 
+/// Whether each of the `width` nodes of `level` has a pair. A summed level
+/// over two child sides read by arithmetic, neither carried through, of
+/// operand levels where this holds kills no candidate and takes a slot in
+/// every cell: it is complete before it is built.
+fn every_node_paired(level: &TddLevel, width: usize) -> bool {
+    census(level).1 == width as u128
+}
+
 /// Build one level on the dense product grid: route plan, child grids, cell
 /// context, emit-growth mode, the row loop, and the per-level tail.
 pub(super) fn build_level_dense(
@@ -930,6 +939,12 @@ pub(super) fn build_level_dense(
         true => Sides { left: false, right: false },
         false => arithmetic,
     };
+    let one_row = summed_complete.left
+        && summed_complete.right
+        && wanted.is_none()
+        && run.products.arena.is_bump()
+        && every_node_paired(f_t, fw.here)
+        && every_node_paired(g_t, gw.here);
     let output_grid_base = materialize_children_and_grid(eng, run, shape, use_sparse_marginal, unread)?;
 
     // Child grid geometry: product `(a, b)` sits at `base + a * g_child_width + b`.
@@ -1189,7 +1204,7 @@ pub(super) fn build_level_dense(
         let cell_ctx = build_cell_ctx(
             shape,
             &plan,
-            output_grid_base.idx(),
+            (output_grid_base.idx(), one_row),
             (bases, summed_complete),
             masks,
             right_cols.as_ref(),
@@ -1336,13 +1351,16 @@ pub(super) fn build_level_dense(
     // `finalize_level`.
     // A counted level closes after its coefficients are put on.
     let close = plain && lim.memory_unbounded() && !counted;
+    if one_row {
+        note_one_row();
+    }
     finalize_level(
         eng,
         stream_state,
         shape,
         output_grid_base,
         passthrough,
-        (close, true),
+        (close, !one_row),
         run,
         sweep,
     );

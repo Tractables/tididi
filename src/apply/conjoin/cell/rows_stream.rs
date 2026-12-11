@@ -2938,8 +2938,7 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
         cols: &[u32],
     ) -> Result<bool, OperationError> {
         if let (Some(cuts), Some(vr)) = (&self.cuts, self.values.as_mut()) {
-            let i = (row.row_base - row.ctx.output_grid_base) / row.ctx.g_width;
-            let k = cuts.of[i] as usize;
+            let k = cuts.of[row.i] as usize;
             // A row a cull narrowed is not its class's columns.
             if let Some(c) = cuts.classes.get(k).filter(|c| c.width as usize == cols.len())
                 && let Some((at, sides)) = cuts.class(k)
@@ -3921,6 +3920,7 @@ fn row_cells<'c, const ONES: bool, L: ChildLookup, R: ChildLookup, S: RowSum, C:
         left,
         right,
         gate,
+        ..
     } = row;
     let width = cols.len();
     let (mut due_at, mut due) = (gate.due_in(), gate.due_in());
@@ -4117,8 +4117,7 @@ fn sum_row<'c, I: Isa, L: ChildLookup, R: ChildLookup, S: RowSum, C: Columns<'c>
         let p1 = row.f_pairs[0];
         if let Some(vr) = values {
             if C::RUN && !vr.ahead.sums.is_empty() {
-                let width = row.ctx.g_width;
-                let i = (row.row_base - row.ctx.output_grid_base) / width;
+                let (width, i) = (row.ctx.g_width, row.i);
                 if let Some(k) = vr.ahead.take(i, p1) {
                     let at = k * width..(k + 1) * width;
                     return isa.ahead_row(

@@ -182,7 +182,7 @@ fn unmasked_single_right_ctx() -> super::CellCtx<'static> {
         base: 0, stride: 1, live_cols: &[], reach: &[], reach_cols: &[], row_cols: &[], rows: false, complete: false,
     };
     super::CellCtx {
-        output_grid_base: 0, g_width: 1,
+        output_grid_base: 0, g_width: 1, one_row: false,
         masked: false,
         sides: Sides { left: side, right: side },
         right_cols: None,
@@ -362,7 +362,7 @@ fn the_per_cell_column_fallback_walks_what_the_table_would_have() {
     let f_pairs = [pair(1, 2), pair(4, 5)];
     let walk = |right_cols| {
         let ctx = CellCtx {
-            output_grid_base: 0, g_width,
+            output_grid_base: 0, g_width, one_row: false,
             masked: true,
             sides: Sides { left: side(lm), right: side(rm) },
             right_cols,
@@ -508,7 +508,7 @@ fn the_grouped_walk_emits_the_pairs_of_the_ungrouped_walk() {
         let cols = RightColumns::build(&eng, &level, 2, views.0, views.1, grouped).expect("unbudgeted");
         assert_eq!(cols.runs(0).is_some(), grouped);
         let ctx = CellCtx {
-            output_grid_base: 0, g_width: 2,
+            output_grid_base: 0, g_width: 2, one_row: false,
             masked: true,
             sides: Sides { left: side, right: side },
             right_cols: Some(&cols),

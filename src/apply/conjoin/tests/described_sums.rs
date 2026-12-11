@@ -485,11 +485,11 @@ fn levels_taken_from_the_sparse_marginal_route_meter_as_that_route() {
 /// and off the description, the grid arena bumping, give what they give
 /// where every complete level
 /// keeps its grid and is read from it, with the same work; and some level
-/// dropped its grid.
+/// dropped its grid, and some row loop wrote none.
 #[test]
 fn ungridded_complete_levels_sum_as_kept_grids() {
     let bumping = || LimitConfig::none().with_sparse_route(crate::limits::SparseRoute::new(64, 0));
-    let before = super::ungridded_census();
+    let (before, one_row) = (super::ungridded_census(), super::one_row_census());
     for (n, m, seed) in [(8, 2, 0x9e1), (8, 4, 0x9e2), (16, 2, 0x9e3)] {
         let mut rng = Lcg::new(seed);
         let (vtree, parts) = parts(n, m, false, &[], &mut rng);
@@ -505,4 +505,44 @@ fn ungridded_complete_levels_sum_as_kept_grids() {
         }
     }
     assert!(super::ungridded_census() > before, "no complete level dropped its grid");
+    assert!(super::one_row_census() > one_row, "no summed level was built in one grid row");
+}
+
+/// The same tables summed as model counts and as exact weighted counts,
+/// the grid arena bumping, give what they give where every complete level
+/// keeps its grid and is read from it, with the same work; and some summed
+/// level was built in one grid row.
+#[test]
+fn one_row_levels_count_as_kept_grids() {
+    let bumping = || LimitConfig::none().with_sparse_route(crate::limits::SparseRoute::new(64, 0));
+    let before = super::one_row_census();
+    for (n, m, seed) in [(8, 2, 0x9e4), (8, 4, 0x9e5), (16, 2, 0x9e6)] {
+        for weighted in [false, true] {
+            let mut rng = Lcg::new(seed);
+            let mut vtree = Vtree::balanced(n);
+            if weighted {
+                let weights = Weights::new(weights(&mut rng, n, false), Arithmetic::ExactRational);
+                vtree = vtree.with_weights(weights).unwrap();
+            }
+            let vtree = Arc::new(vtree);
+            let home = crate::vtree::Home::unchecked(&vtree);
+            let eng = Engine::new();
+            let parts: Vec<Tdd> = (0..m).map(|j| affine_function(&eng, &home, m, j, &mut rng)).collect();
+            for h in 1..=n.ilog2() as usize + 1 {
+                let targets = targets_up_to(&vtree, h);
+                let (oracle, oracle_work) = super::complete_grids(|| sum_under(&parts, &targets, FloatRows::Sum, bumping()));
+                let (out, work) = sum_under(&parts, &targets, FloatRows::Sum, bumping());
+                let (out, oracle) = (out.unwrap(), oracle.unwrap());
+                let what = format!("{n} variables, {m} parts, weighted {weighted}, height {h}");
+                assert!(out.same_levels(&oracle), "{what}: other levels");
+                for (t, (a, b)) in out.levels.iter().zip(&oracle.levels).enumerate() {
+                    assert_eq!(a.slot_count(), b.slot_count(), "{what}, level {t}");
+                    assert_eq!(a.marginal_counts(), b.marginal_counts(), "{what}, level {t}");
+                    assert_eq!(format!("{:?}", a.weight_values()), format!("{:?}", b.weight_values()), "{what}, level {t}");
+                }
+                assert_eq!(work, oracle_work, "{what}: other work");
+            }
+        }
+    }
+    assert!(super::one_row_census() > before, "no summed level was built in one grid row");
 }

@@ -241,9 +241,9 @@ fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup, S: PairSink>(
 ) -> Result<usize, OperationError> {
     const { assert!(K == 1 || K == 2, "a whole row holds one or two f pairs") };
     let WholeRow {
+        i,
         row_base,
         f_pairs,
-        ctx,
         node_idx,
         left,
         right,
@@ -253,7 +253,7 @@ fn lone_row<const K: usize, L: ChildLookup, R: ChildLookup, S: PairSink>(
     let Ok(f) = <&[ChildPair; K]>::try_from(f_pairs) else {
         return Ok(0);
     };
-    if S::COEFS && !sink.row_ones((row_base - ctx.output_grid_base) / lone.len()) {
+    if S::COEFS && !sink.row_ones(i) {
         return Ok(0);
     }
     let width = lone.len();

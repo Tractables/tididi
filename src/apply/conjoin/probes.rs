@@ -299,6 +299,10 @@ pub(super) fn note_ungridded() {}
 
 #[cfg(not(test))]
 #[inline(always)]
+pub(super) fn note_one_row() {}
+
+#[cfg(not(test))]
+#[inline(always)]
 pub(super) fn note_complete_side(_side: crate::diagram::ChildSide) {}
 
 #[cfg(not(test))]
