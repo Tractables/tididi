@@ -9,16 +9,13 @@ use std::cell::Cell;
 use crate::Engine;
 use crate::limits::{Charged, Limits};
 
-/// Maximum retained scratch capacity between operations. Larger buffers are
-/// released so an unusually large operation does not permanently retain them.
-/// Sized so a repeated wide conjunction keeps the buffers it fills — a
-/// smaller cap re-grows them, and pays their page faults, on every call.
-/// Level arenas have a separate limit, `diagram::PARKED_LEVEL_ARENA_BYTES`.
-pub(crate) const SCRATCH_RETAIN_BYTES: usize = 128 * 1024 * 1024;
-
-/// Combined capacity estimate parked in one engine, including recycled diagram levels.
-/// This counts backing storage, not allocator metadata or live operation results.
-pub(crate) const ENGINE_RETAIN_BYTES: usize = 256 * 1024 * 1024;
+/// Capacity one engine parks between operations, in all its pools, recycled
+/// diagram levels included, and the most one parked buffer may hold. It
+/// counts backing storage, not allocator metadata or live results. Parked
+/// bytes sit on top of the caller's peak, so the figure is small; a larger
+/// buffer is freed and grown again by the next operation that needs it.
+/// Level arenas have a limit of their own, `diagram::PARKED_LEVEL_ARENA_BYTES`.
+pub(crate) const SCRATCH_RETAIN_BYTES: usize = 16 * 1024 * 1024;
 
 /// A scratch value parked between operations, absent while checked out.
 ///
@@ -75,6 +72,8 @@ impl<T: PooledScratch> Pool<T> {
         if eng.scratch.ledger.admit(bytes) {
             self.bytes.set(bytes);
             self.value.set(Some(value));
+        } else {
+            eng.limits().release_bytes(bytes as u64);
         }
     }
 }
@@ -107,7 +106,7 @@ pub(crate) trait Pools {
 }
 
 /// The capacity an engine's pools hold between operations, kept within
-/// [`ENGINE_RETAIN_BYTES`].
+/// [`SCRATCH_RETAIN_BYTES`].
 ///
 /// It belongs with the pools rather than with the batch's [`Limits`]: a batch
 /// ends by replacing the limits, and the pools and this total carry over.
@@ -122,7 +121,7 @@ impl ScratchLedger {
     #[inline]
     fn admit(&self, bytes: usize) -> bool {
         let total = self.0.get().saturating_add(bytes);
-        let fits = total <= ENGINE_RETAIN_BYTES;
+        let fits = total <= SCRATCH_RETAIN_BYTES;
         if fits { self.0.set(total); }
         fits
     }

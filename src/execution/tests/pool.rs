@@ -164,23 +164,38 @@ impl PooledScratch for Capacity {
 
 #[test]
 fn independent_pools_share_one_ceiling_and_release_their_claims() {
-    use crate::execution::pool::ENGINE_RETAIN_BYTES;
+    use crate::execution::pool::SCRATCH_RETAIN_BYTES;
     let eng = crate::Engine::new();
     let first = Pool::<Capacity>::default();
     let second = Pool::<Capacity>::default();
-    let half = ENGINE_RETAIN_BYTES / 2;
+    let half = SCRATCH_RETAIN_BYTES / 2;
     first.put(&eng, Capacity(half));
     second.put(&eng, Capacity(half + 1));
     assert_eq!(eng.scratch.ledger.bytes(), half);
     assert!(!second.occupied());
     second.put(&eng, Capacity(half));
-    assert_eq!(eng.scratch.ledger.bytes(), ENGINE_RETAIN_BYTES);
+    assert_eq!(eng.scratch.ledger.bytes(), SCRATCH_RETAIN_BYTES);
     let checked_out = first.take(&eng);
     assert_eq!(eng.scratch.ledger.bytes(), half);
     second.drain(&eng);
     first.put(&eng, checked_out);
     first.drain(&eng);
     assert_eq!(eng.scratch.ledger.bytes(), 0);
+}
+
+#[test]
+fn a_working_set_over_the_ceiling_returns_its_bytes_to_the_meter() {
+    use crate::execution::pool::SCRATCH_RETAIN_BYTES;
+    let eng = crate::Engine::new();
+    let blocker = Pool::<Capacity>::default();
+    blocker.put(&eng, Capacity(SCRATCH_RETAIN_BYTES));
+    let pool = Pool::<Vec<u64>>::default();
+    let mut buf = Vec::new();
+    eng.limits().reserve(&mut buf, 1024).unwrap();
+    assert!(eng.limits().meters().in_flight_bytes > 0);
+    pool.put(&eng, buf);
+    assert!(!pool.occupied());
+    assert_eq!(eng.limits().meters().in_flight_bytes, 0);
 }
 
 #[test]
@@ -206,11 +221,11 @@ fn nested_return_replaces_its_claim_and_unwind_leaves_other_pools_usable() {
 
 #[test]
 fn recycled_levels_and_scratch_use_the_same_allowance() {
-    use crate::execution::pool::ENGINE_RETAIN_BYTES;
+    use crate::execution::pool::SCRATCH_RETAIN_BYTES;
     use crate::diagram::{take_levels, return_levels};
     let eng = crate::Engine::new();
     let blocker = Pool::<Capacity>::default();
-    blocker.put(&eng, Capacity(ENGINE_RETAIN_BYTES));
+    blocker.put(&eng, Capacity(SCRATCH_RETAIN_BYTES));
     return_levels(&eng, take_levels(&eng, 3));
     assert_eq!(eng.scratch.levels.occupancy(), 0);
     blocker.drain(&eng);
