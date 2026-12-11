@@ -387,3 +387,68 @@ fn stream_writing_propagates_partial_write_failures() {
     }
     write_tdd(&mut FailingWriter { remaining: expected.len() }, &f).unwrap();
 }
+
+/// The `I` lines equal those written number by number from the numbering,
+/// over random formulas on every vtree shape.
+#[test]
+fn internal_lines_match_a_number_by_number_rendering() {
+    use crate::diagram::ChildDecoder;
+    use crate::io::numbering::{number_reachable, OMITTED};
+    use crate::test_helpers::vtree_shapes;
+    let mut rng = Lcg::new(0x0034_17e5);
+    for _ in 0..8 {
+        let n = 10 + (rng.next_u64() % 7) as u32;
+        let shape = CnfShape { clauses: 2 * n as usize, width: 4 };
+        for (name, vtree) in vtree_shapes(n) {
+            let cnf = rand_cnf(&mut rng, n, shape);
+            let f = compile_clauses_on(&Engine::new(), &vtree, &cnf);
+            if f.is_zero() || f.is_one() {
+                continue;
+            }
+            let numbering = number_reachable(&f);
+            let d = ChildDecoder::structural();
+            let mut expected = String::new();
+            for (t, l, r) in f.vtree.internal_bottomup() {
+                let local = &numbering[t.idx()].local;
+                let (lmap, rmap) = (&numbering[l.idx()].local, &numbering[r.idx()].local);
+                for (i, pairs) in f.stored_level(t).internal_inputs_iter() {
+                    if local[i] == OMITTED {
+                        continue;
+                    }
+                    expected += &format!("I {} {} {}", f.vtree.topo_pos(t), f.vtree.topo_pos(l), f.vtree.topo_pos(r));
+                    for p in pairs {
+                        expected += &format!(" {} {}", lmap[d.node(p.left).idx()], rmap[d.node(p.right).idx()]);
+                    }
+                    expected.push('\n');
+                }
+            }
+            let written = write_tdd_string(&f);
+            let lines: String = written.lines().filter(|l| l.starts_with("I ")).map(|l| format!("{l}\n")).collect();
+            assert_eq!(lines, expected, "{name}: {cnf:?}");
+        }
+    }
+}
+
+/// Pieces that do not fit the line buffer's room pass what it holds on
+/// first, so the bytes are those of the pieces in order.
+#[test]
+fn text_pieces_cross_the_line_buffer_whole() {
+    use crate::io::write::{render, Lines};
+    let numbers = [0, 7, 42, 1234, 99_999, u32::MAX - 1];
+    let mut texts = Vec::new();
+    render(&numbers, &mut texts);
+    let mut expected = Vec::new();
+    let mut sink = Vec::new();
+    let mut out = Lines { w: &mut sink, buf: vec![0; 30], pos: 0 };
+    for (i, a) in numbers.iter().enumerate() {
+        for (j, b) in numbers.iter().enumerate() {
+            out.pair(&texts[i], &texts[j]).unwrap();
+            expected.extend_from_slice(format!(" {a} {b}").as_bytes());
+        }
+        out.bytes(b"\nI 3 1 2").unwrap();
+        expected.extend_from_slice(b"\nI 3 1 2");
+    }
+    let rest = out.buf[..out.pos].to_vec();
+    sink.extend_from_slice(&rest);
+    assert_eq!(String::from_utf8(sink).unwrap(), String::from_utf8(expected).unwrap());
+}

@@ -130,9 +130,8 @@ pub fn write_tdd<W: Write>(w: &mut W, tdd: &Tdd) -> Result<(), IoError> {
         buf.push(b'\n');
     }
     w.write_all(&buf)?;
-    buf.clear();
 
-    write_internal_lines(w, tdd, &numbering, &mut buf)
+    write_internal_lines(w, tdd, &numbering)
 }
 
 /// A compact record reference travels with the data; the full specification is in rustdoc.
@@ -186,46 +185,95 @@ fn push_problem_line(buf: &mut Vec<u8>, tdd: &Tdd, out_local: Option<u32>) {
 }
 
 /// The `I` lines: one per reachable internal node, its pairs written through
-/// `numbering` so the reader's sequential local indices line up. Flushed to `w` in
-/// buffer-sized chunks rather than held in one allocation.
-fn write_internal_lines<W: Write>(
-    w: &mut W,
-    tdd: &Tdd,
-    numbering: &[LevelNumbering],
-    buf: &mut Vec<u8>,
-) -> Result<(), IoError> {
+/// `numbering` so the reader's sequential local indices line up.
+fn write_internal_lines<W: Write>(w: &mut W, tdd: &Tdd, numbering: &[LevelNumbering]) -> Result<(), IoError> {
+    let mut out = Lines { w, buf: vec![0; 64 << 10], pos: 0 };
+    let mut head = Vec::new();
+    let (mut left, mut right) = (Vec::new(), Vec::new());
     for (t, left_vtree, right_vtree) in tdd.vtree.internal_bottomup() {
         let local = &numbering[t.idx()].local;
-        let left_remap = &numbering[left_vtree.idx()].local;
-        let right_remap = &numbering[right_vtree.idx()].local;
+        render(&numbering[left_vtree.idx()].local, &mut left);
+        render(&numbering[right_vtree.idx()].local, &mut right);
+        head.clear();
+        head.extend_from_slice(b"I ");
+        push_num(&mut head, tdd.vtree.topo_pos(t));
+        head.push(b' ');
+        push_num(&mut head, tdd.vtree.topo_pos(left_vtree));
+        head.push(b' ');
+        push_num(&mut head, tdd.vtree.topo_pos(right_vtree));
         for (i, pairs) in tdd.stored_level(t).internal_inputs_iter() {
             if local[i] == OMITTED {
                 continue;
             }
-            buf.extend_from_slice(b"I ");
-            push_num(buf, tdd.vtree.topo_pos(t));
-            buf.push(b' ');
-            push_num(buf, tdd.vtree.topo_pos(left_vtree));
-            buf.push(b' ');
-            push_num(buf, tdd.vtree.topo_pos(right_vtree));
+            out.bytes(&head)?;
             // Marginal levels are refused at entry, so both sides are plain
-            // node indices — no value ref can appear here.
+            // node indices.
             for pair in pairs {
-                buf.push(b' ');
-                push_num(buf, left_remap[ChildDecoder::structural().node(pair.left).idx()]);
-                buf.push(b' ');
-                push_num(buf, right_remap[ChildDecoder::structural().node(pair.right).idx()]);
+                let decoder = ChildDecoder::structural();
+                out.pair(&left[decoder.node(pair.left).idx()], &right[decoder.node(pair.right).idx()])?;
             }
-            buf.push(b'\n');
-            if buf.len() > 64 * 1024 {
-                w.write_all(buf)?;
-                buf.clear();
-            }
-        }
-        if !buf.is_empty() {
-            w.write_all(buf)?;
-            buf.clear();
+            out.bytes(b"\n")?;
         }
     }
+    out.w.write_all(&out.buf[..out.pos])?;
     Ok(())
+}
+
+/// A file index as text after a space, padded; the last byte holds the
+/// text's length, so the slot is copied whole and the cursor moved by the
+/// length.
+pub(super) type Text = [u8; 12];
+
+/// The text of each of a level's file indices, rendered once for all the
+/// pairs that name the node.
+pub(super) fn render(local: &[u32], out: &mut Vec<Text>) {
+    out.clear();
+    out.extend(local.iter().map(|&n| {
+        let mut slot = [0; 12];
+        if n != OMITTED {
+            let mut b = itoa::Buffer::new();
+            let digits = b.format(n).as_bytes();
+            slot[0] = b' ';
+            slot[1..=digits.len()].copy_from_slice(digits);
+            slot[11] = digits.len() as u8 + 1;
+        }
+        slot
+    }));
+}
+
+/// A buffer of fixed length filled up to `pos` and passed to `w` when the
+/// next piece would not fit, so a piece is copied at a fixed length and a
+/// line may be split across writes.
+pub(super) struct Lines<'w, W: Write> {
+    pub(super) w: &'w mut W,
+    pub(super) buf: Vec<u8>,
+    pub(super) pos: usize,
+}
+
+impl<W: Write> Lines<'_, W> {
+    #[inline(always)]
+    fn room(&mut self, n: usize) -> Result<(), IoError> {
+        if self.pos + n > self.buf.len() {
+            self.w.write_all(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bytes(&mut self, b: &[u8]) -> Result<(), IoError> {
+        self.room(b.len())?;
+        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+        self.pos += b.len();
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn pair(&mut self, left: &Text, right: &Text) -> Result<(), IoError> {
+        self.room(24)?;
+        self.buf[self.pos..self.pos + 12].copy_from_slice(left);
+        self.pos += left[11] as usize;
+        self.buf[self.pos..self.pos + 12].copy_from_slice(right);
+        self.pos += right[11] as usize;
+        Ok(())
+    }
 }
