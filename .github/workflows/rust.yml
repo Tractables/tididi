@@ -104,7 +104,7 @@ jobs:
       # The last commit since the newest tag that broke the public API on
       # purpose, so the check keeps catching breaks after it; empty compares
       # with the tag. Each release commit empties it.
-      BREAKING_BASE: ""
+      BREAKING_BASE: dab2bd8a83528bddfb6a07050fac17265bd8499a
     steps:
     - uses: actions/checkout@v4
       with:
