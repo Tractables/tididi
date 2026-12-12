@@ -87,16 +87,18 @@ pub(crate) fn into_owned(eng: &Engine, f: Cow<'_, Tdd>) -> Result<Tdd, Operation
 }
 
 /// `f` placed on `into`, which holds its leaf set: for an operand read with
-/// something built for one vtree.
-pub(crate) fn onto<'a>(eng: &Engine, f: &'a Tdd, into: &Arc<Vtree>) -> Result<Cow<'a, Tdd>, OperationError> {
+/// something built for one vtree. An owned `f` is placed by moving its
+/// levels.
+pub(crate) fn onto<'a>(eng: &Engine, f: impl Into<Cow<'a, Tdd>>, into: &Arc<Vtree>) -> Result<Cow<'a, Tdd>, OperationError> {
+    let f = f.into();
     if Arc::ptr_eq(&f.vtree, into) {
-        return Ok(Cow::Borrowed(f));
+        return Ok(f);
     }
     match Vtree::leaf_sets(&f.vtree, into)? {
         LeafSets::Equal(_) | LeafSets::AInB if into.num_nodes() != 0 => {}
         _ => return Err(OperationError::VtreeMismatch),
     }
-    extend_one(eng, Cow::Borrowed(f), into, false)
+    extend_one(eng, f, into, false)
 }
 
 /// `result` of an operation on projections, trimmed to the leaves it names;

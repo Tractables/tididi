@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- `Tdd::expand_variables` and `Engine::expand_variables` take the diagram
+  by value. Levels that reference no class leaf move into the result and
+  each other level is released once rewritten, so the input and the result
+  are no longer held whole at once. Migration: pass the diagram, or a clone
+  of one still needed.
+
 ## 0.3.0
 
 Every diagram now lives on a home vtree and is stored on the projection of

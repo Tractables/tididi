@@ -16,7 +16,7 @@ use super::ExpandError;
 
 use crate::Engine;
 use crate::diagram::{
-    ChildPair, ChildRef, EncodedChildRef, LevelView, Literal, NodeIdx, Tdd, TddLevel, TddNodeId,
+    ChildPair, ChildRef, EncodedChildRef, Literal, NodeIdx, Tdd, TddLevel, TddNodeId,
     NEG_LEAF_IDX, ONE_LEAF_IDX, POS_LEAF_IDX, ZERO,
 };
 use crate::limits::OperationError;
@@ -101,6 +101,11 @@ impl Tdd {
     /// and a diagram with summed-out levels is refused. Runs on this diagram's
     /// context; use [`Engine::expand_variables`] inside a bounded batch.
     ///
+    /// The diagram is consumed: a level that references no class leaf is
+    /// moved into the result, and each other level is released once its
+    /// rewrite is built, so the input and the result are never both held
+    /// whole. Clone a diagram that is still needed.
+    ///
     /// ```
     /// use tididi::vtree::Home;
     /// use tididi::{Literal, Tdd, Vtree};
@@ -137,8 +142,8 @@ impl Tdd {
     /// carries [`OperationError::MarginalLevel`] for a diagram with a
     /// summed-out level, and a refused allocation or an armed stop. The
     /// expansion is checked before any level of the result is built.
-    pub fn expand_variables(&self, expansion: &VariableExpansion) -> Result<Tdd, ExpandError> {
-        self.context().run(|eng| eng.expand_variables(self, expansion))
+    pub fn expand_variables(self, expansion: &VariableExpansion) -> Result<Tdd, ExpandError> {
+        Arc::clone(self.context()).run(|eng| eng.expand_variables(self, expansion))
     }
 }
 
@@ -153,14 +158,12 @@ impl Engine {
     ///
     /// As [`Tdd::expand_variables`], with refused work reported as
     /// [`ExpandError::Operation`].
-    pub fn expand_variables(&self, tdd: &Tdd, expansion: &VariableExpansion) -> Result<Tdd, ExpandError> {
+    pub fn expand_variables(&self, tdd: Tdd, expansion: &VariableExpansion) -> Result<Tdd, ExpandError> {
         let lim = self.limits();
         let _op = lim.enter()?;
         tdd.require_structure()?;
-        let uncounted = Tdd::uncounted(lim, std::borrow::Cow::Borrowed(tdd))?;
-        let tdd = &*uncounted;
-        let widened = widened_onto_classes(self, tdd, expansion)?;
-        let tdd = widened.as_ref().unwrap_or(tdd);
+        let tdd = Tdd::uncounted(lim, std::borrow::Cow::Owned(tdd))?.into_owned();
+        let tdd = widened_onto_classes(self, tdd, expansion)?;
         expansion.check(self, tdd.vtree())?;
         let classes = &expansion.classes;
         let class_tree = tdd.vtree().expand_leaves(
@@ -174,10 +177,12 @@ impl Engine {
         let mut expanded = match tdd.vtree().num_nodes() {
             0 => crate::build::constant_on(self, &home, true)?,
             _ => {
-                let class_vars = tdd.vtree().leaf_bottomup().flat_map(|(_, var)| classes[var.idx()].iter().map(|literal| literal.var));
                 let class_vtree = match expansion.constants.is_empty() && expansion.free.is_empty() {
                     true => Arc::clone(&home),
-                    false => Vtree::projection(&home, class_vars)?,
+                    false => {
+                        let class_vars = tdd.vtree().leaf_bottomup().flat_map(|(_, var)| classes[var.idx()].iter().map(|literal| literal.var));
+                        Vtree::projection(&home, class_vars)?
+                    }
                 };
                 let (mut expanded, padded) = expand_classes(self, tdd, &class_vtree, classes)?;
                 if padded {
@@ -213,11 +218,11 @@ fn expanded_home(context: &Arc<crate::Context>, class_tree: Vtree, expansion: &V
     Ok(Home::new(context.bind(grafted)))
 }
 
-/// `tdd` copied onto the projection of its home over its own variables and
+/// `tdd` placed on the projection of its home over its own variables and
 /// every home variable with a class, when that projection is wider than its
-/// vtree; `None` when it is not.
-fn widened_onto_classes(eng: &Engine, tdd: &Tdd, expansion: &VariableExpansion) -> Result<Option<Tdd>, ExpandError> {
-    let Some(home) = tdd.vtree().home() else { return Ok(None) };
+/// vtree.
+fn widened_onto_classes(eng: &Engine, tdd: Tdd, expansion: &VariableExpansion) -> Result<Tdd, ExpandError> {
+    let Some(home) = tdd.vtree().home() else { return Ok(tdd) };
     let vtree = tdd.vtree();
     let added: Vec<VarId> = (0..expansion.classes.len())
         .filter(|&r| !expansion.classes[r].is_empty())
@@ -225,11 +230,11 @@ fn widened_onto_classes(eng: &Engine, tdd: &Tdd, expansion: &VariableExpansion) 
         .filter(|&var| vtree.leaf_of(var).is_none() && home.rank(var).is_some())
         .collect();
     if added.is_empty() {
-        return Ok(None);
+        return Ok(tdd);
     }
     let into = Vtree::projection(&home, vtree.leaf_bottomup().map(|(_, var)| var).chain(added))?;
     let widened = crate::apply::extend::onto(eng, tdd, &into).map_err(ExpandError::Operation)?;
-    Ok(Some(widened.into_owned()))
+    Ok(widened.into_owned())
 }
 
 /// The node a structural reference into a leaf level names.
@@ -243,9 +248,9 @@ fn leaf_node(level: &TddLevel, side: EncodedChildRef) -> usize {
 /// `tdd` on `class_vtree`, its vtree with each leaf replaced by the leaf's
 /// class, before the constants are added; and whether it names a leaf
 /// `One`, which a class of one literal keeps.
-fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[Vec<Literal>]) -> Result<(Tdd, bool), OperationError> {
+fn expand_classes(eng: &Engine, mut tdd: Tdd, class_vtree: &Arc<Vtree>, classes: &[Vec<Literal>]) -> Result<(Tdd, bool), OperationError> {
     let lim = eng.limits();
-    let reduced = tdd.vtree();
+    let reduced = &*Arc::clone(&tdd.vtree);
     let idx_map = lockstep_map(reduced, class_vtree);
     let mut out = crate::diagram::TddBuilder::empty(eng, class_vtree)?;
 
@@ -309,12 +314,14 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
         }
     }
 
+    // Only the leaf levels are read after their own turn, so each internal
+    // level is taken out at its turn and moved or released.
     for (t, left, right) in reduced.internal_bottomup() {
         let expanded = idx_map[t.idx()];
+        let level = std::mem::take(&mut tdd.levels[t.idx()]);
         let (left_map, right_map) = (remap[left.idx()].as_ref(), remap[right.idx()].as_ref());
         if left_map.is_none() && right_map.is_none() {
-            let level = LevelView::unweighted(tdd.stored_level(t)).expect("a structural level has no weighted column");
-            out.replace_level(eng, expanded, level)?;
+            out.put_level(expanded, level);
             continue;
         }
         // A reference into a class leaf goes to the node built for it, or
@@ -330,7 +337,6 @@ fn expand_classes(eng: &Engine, tdd: &Tdd, class_vtree: &Arc<Vtree>, classes: &[
             },
             _ => ([side; 2], 1),
         };
-        let level = tdd.stored_level(t);
         let mut pairs = Vec::new();
         for node in level.nodes() {
             pairs.clear();

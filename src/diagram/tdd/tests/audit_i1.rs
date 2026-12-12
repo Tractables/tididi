@@ -313,7 +313,7 @@ fn random_case(a: &mut Audit, eng: &Engine, home: &crate::vtree::Home, used: &[u
     a.run("expand_variables", || {
         let classes = (1..=n).map(|v| vec![lit(VarId(v), true)]).collect();
         let expansion = crate::restructure::VariableExpansion { classes, constants: Vec::new(), free: Vec::new(), num_vars: n };
-        eng.expand_variables(&f, &expansion).map_err(|e| format!("{e:?}"))
+        eng.expand_variables(f.clone(), &expansion).map_err(|e| format!("{e:?}"))
     });
     a.run("rotation_search_with", || {
         let config = RotationSearchConfig { max_inner_pairs: 64, ..Default::default() };

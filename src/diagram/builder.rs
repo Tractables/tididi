@@ -413,6 +413,14 @@ impl TddBuilder {
         Ok(())
     }
 
+    /// [`replace_level`](Self::replace_level) by a move, for a structural,
+    /// unweighted level with no coefficients.
+    pub(crate) fn put_level(&mut self, t: VtreeIdx, level: TddLevel) {
+        debug_assert!(!level.is_marginal() && level.pairs.counts().is_none(), "a moved level is structural and uncounted");
+        self.levels[t.idx()] = level;
+        if let Some(table) = self.interned.get_mut(t.idx()) { *table = None; }
+    }
+
     /// Seat the diagram on `output` and hand it back.
     ///
     /// The result is well-formed but not necessarily canonical: it may hold

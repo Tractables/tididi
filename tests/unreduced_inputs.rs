@@ -33,7 +33,7 @@ fn expansion_of_a_twice_negated_diagram_negates() {
     let a = eng.negate(&f).unwrap();
     let b = eng.negate(&a).unwrap();
     check_determinism(&b).unwrap();
-    let g = eng.expand_variables(&b, &identity_with_free(3, 1)).unwrap();
+    let g = eng.expand_variables(b.clone(), &identity_with_free(3, 1)).unwrap();
     let neg = eng.negate(&g).unwrap();
     assert_eq!(g.model_count().unwrap(), 12u32.into());
     assert_eq!(neg.model_count().unwrap(), 4u32.into());
@@ -139,7 +139,7 @@ fn check_result(eng: &Engine, r: &Tdd, n: u32, want: &Table) -> Result<(), Strin
 /// A random expansion of `f` counts `|f| · 2^free` and negates correctly.
 fn check_expansion(eng: &Engine, f: &Tdd, n: u32, rng: &mut Rng) -> Result<(), String> {
     let ex = random_expansion(rng, n);
-    let g = eng.expand_variables(f, &ex).map_err(|e| e.to_string())?;
+    let g = eng.expand_variables(f.clone(), &ex).map_err(|e| e.to_string())?;
     let want = f.model_count().unwrap() << ex.free.len();
     let total = BigUint::from(1u32) << ex.num_vars;
     let got = g.model_count().unwrap();

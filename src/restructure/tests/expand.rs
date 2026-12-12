@@ -91,12 +91,12 @@ fn a_negative_singleton_exchanges_the_literals_and_keeps_true() {
     for (local, expected) in [(POS_LEAF_IDX, NEG_LEAF_IDX), (NEG_LEAF_IDX, POS_LEAF_IDX)] {
         let f = leaf_diagram(&eng, local);
         assert_canonical(&f);
-        let g = eng.expand_variables(&f, &expansion).unwrap();
+        let g = eng.expand_variables(f.clone(), &expansion).unwrap();
         assert_canonical(&g);
         assert_eq!(g.output().local, expected);
     }
     // True on a home is the constant on its empty projection, and stays so.
-    let g = eng.expand_variables(&leaf_diagram(&eng, ONE_LEAF_IDX), &expansion).unwrap();
+    let g = eng.expand_variables(leaf_diagram(&eng, ONE_LEAF_IDX), &expansion).unwrap();
     assert_canonical(&g);
     assert!(g.is_one() && g.vtree().num_nodes() == 0);
 }
@@ -122,7 +122,7 @@ fn a_class_referenced_as_true_and_as_a_literal_repeats_no_pair() {
         num_vars: 4,
         ..VariableExpansion::default()
     };
-    let g = eng.expand_variables(&f, &expansion).unwrap();
+    let g = eng.expand_variables(f.clone(), &expansion).unwrap();
     assert_canonical(&g);
     let expected = expected_models(&models(&f, 3), &expansion);
     assert_eq!(models(&g, 4), expected);
@@ -142,7 +142,7 @@ fn a_class_with_constants_and_a_free_variable_reconstructs_the_count() {
     for (local, count) in [(POS_LEAF_IDX, 2u32), (NEG_LEAF_IDX, 2), (ONE_LEAF_IDX, 4)] {
         let f = leaf_diagram(&eng, local);
         assert_canonical(&f);
-        let g = eng.expand_variables(&f, &expansion).unwrap();
+        let g = eng.expand_variables(f.clone(), &expansion).unwrap();
         assert_canonical(&g);
         let mut vars: Vec<u32> = g.home().leaf_bottomup().map(|(_, var)| var.0).collect();
         vars.sort_unstable();
@@ -166,7 +166,7 @@ fn random_expansions_hold_exactly_on_the_expanded_models() {
                 let f = compile_clauses_on(&eng, &vtree, &clauses);
                 assert_canonical(&f);
                 let expansion = random_expansion(&mut rng, n);
-                let g = eng.expand_variables(&f, &expansion).unwrap();
+                let g = eng.expand_variables(f.clone(), &expansion).unwrap();
                 assert_canonical(&g);
                 assert_eq!(g.vtree().num_vars(), expansion.num_vars);
                 assert!(Arc::ptr_eq(g.context(), f.context()), "{shape}");
@@ -186,13 +186,13 @@ fn the_constants_false_and_true_diagrams_expand() {
         free: vec![VarId(4)],
         num_vars: 5,
     };
-    let zero = eng.expand_variables(&Tdd::zero(&vtree), &expansion).unwrap();
+    let zero = eng.expand_variables(Tdd::zero(&vtree), &expansion).unwrap();
     assert_canonical(&zero);
     assert!(zero.is_zero());
     assert_eq!((zero.home().num_leaves(), zero.vtree().num_leaves()), (5, 0));
     // True over the reduced variables: each class agrees, the constant holds
     // and variable 4 is free.
-    let one = eng.expand_variables(&Tdd::one(&vtree), &expansion).unwrap();
+    let one = eng.expand_variables(Tdd::one(&vtree), &expansion).unwrap();
     assert_canonical(&one);
     assert_eq!(one.model_count().unwrap(), 8u32.into());
 }
@@ -211,7 +211,7 @@ fn the_result_home_is_the_expanded_leaves_grafted_with_constants_and_free_variab
         free: vec![VarId(7)],
         num_vars: 7,
     };
-    let g = eng.expand_variables(&f, &expansion).unwrap();
+    let g = eng.expand_variables(f.clone(), &expansion).unwrap();
     assert_canonical(&g);
     let classes = vtree.expand_leaves(|v| expansion.classes[v.idx()].iter().map(|l| l.var), 7).unwrap();
     let constants = Vtree::balanced_over(&[VarId(5), VarId(6)]).unwrap();
@@ -235,7 +235,7 @@ fn a_class_of_a_home_variable_off_the_projection_only_agrees() {
             num_vars: 5,
             ..VariableExpansion::default()
         };
-        let g = eng.expand_variables(&f, &expansion).unwrap();
+        let g = eng.expand_variables(f.clone(), &expansion).unwrap();
         assert_canonical(&g);
         assert_eq!(models(&g, 5), expected_models(&truth, &expansion), "{class:?}");
     }
@@ -244,7 +244,7 @@ fn a_class_of_a_home_variable_off_the_projection_only_agrees() {
         num_vars: 4,
         ..VariableExpansion::default()
     };
-    assert_eq!(eng.expand_variables(&f, &off_home).unwrap_err(), ExpandError::ClassWithoutLeaf { variable: VarId(4) });
+    assert_eq!(eng.expand_variables(f.clone(), &off_home).unwrap_err(), ExpandError::ClassWithoutLeaf { variable: VarId(4) });
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn an_identity_expansion_keeps_the_function() {
         let clauses = [vec![1, -3], vec![2, 4], vec![-1, -4]];
         let f = compile_clauses_on(&eng, &vtree, &clauses);
         assert_canonical(&f);
-        let g = eng.expand_variables(&f, &identity(&vtree)).unwrap();
+        let g = eng.expand_variables(f.clone(), &identity(&vtree)).unwrap();
         assert_canonical(&g);
         assert_eq!(g.home().to_text(), vtree.to_text(), "{shape}");
         assert_eq!(models(&g, 4), truth_table(4, &clauses), "{shape}");
@@ -269,7 +269,7 @@ fn a_weighted_diagram_expands_without_its_weights() {
     let vtree = Home::new(Vtree::balanced(2).with_weights(weights).unwrap());
     let f = Tdd::clause(&vtree, [1, 2]).unwrap();
     let expansion = VariableExpansion { classes: vec![vec![pos(3)], vec![pos(1), pos(2)]], num_vars: 3, ..VariableExpansion::default() };
-    let g = eng.expand_variables(&f, &expansion).unwrap();
+    let g = eng.expand_variables(f.clone(), &expansion).unwrap();
     assert_canonical(&g);
     assert!(g.weights().is_none());
     assert_eq!(g.model_count().unwrap(), 3u32.into());
@@ -279,7 +279,7 @@ fn a_weighted_diagram_expands_without_its_weights() {
 fn a_diagram_with_summed_out_levels_is_refused() {
     for (f, _) in marginal_diagrams(3, 4, 3..6) {
         let eng = Engine::new();
-        let error = eng.expand_variables(&f, &identity(f.vtree())).unwrap_err();
+        let error = eng.expand_variables(f.clone(), &identity(f.vtree())).unwrap_err();
         assert!(matches!(error, ExpandError::Operation(OperationError::MarginalLevel(_))), "{error:?}");
     }
 }
@@ -290,7 +290,7 @@ fn expansions_that_do_not_fit_the_diagram_are_refused() {
     let vtree = Home::new(Vtree::balanced(2));
     let f = Tdd::clause(&vtree, [1, -2]).unwrap();
     assert_canonical(&f);
-    let refused = |expansion: VariableExpansion| eng.expand_variables(&f, &expansion).unwrap_err();
+    let refused = |expansion: VariableExpansion| eng.expand_variables(f.clone(), &expansion).unwrap_err();
     let base = || VariableExpansion { classes: vec![vec![pos(1)], vec![neg(2), pos(3)]], num_vars: 5, ..VariableExpansion::default() };
 
     assert_eq!(refused(VariableExpansion { classes: vec![vec![pos(1)]], ..base() }), ExpandError::MissingClass { variable: VarId(2) });
@@ -300,7 +300,7 @@ fn expansions_that_do_not_fit_the_diagram_are_refused() {
     assert_eq!(refused(extra), ExpandError::ClassWithoutLeaf { variable: VarId(3) });
     let mut empty_extra = base();
     empty_extra.classes.push(vec![]);
-    assert!(eng.expand_variables(&f, &empty_extra).is_ok(), "an empty class needs no leaf");
+    assert!(eng.expand_variables(f.clone(), &empty_extra).is_ok(), "an empty class needs no leaf");
 
     assert_eq!(refused(VariableExpansion { free: vec![VarId(6)], ..base() }), ExpandError::VariableOutOfRange { variable: VarId(6), num_vars: 5 });
     assert_eq!(refused(VariableExpansion { constants: vec![pos(0)], ..base() }), ExpandError::VariableOutOfRange { variable: VarId(0), num_vars: 5 });
@@ -323,7 +323,7 @@ fn an_armed_stop_comes_before_the_expansion_is_checked() {
     assert_canonical(&f);
     let _stop = eng.limits().scope(LimitConfig::none().with_stop_callback(Some(StopCallback::new(|_, _| StopDecision::Stop))));
     let missing = VariableExpansion::default();
-    assert_eq!(eng.expand_variables(&f, &missing).unwrap_err(), ExpandError::Operation(OperationError::Stopped));
+    assert_eq!(eng.expand_variables(f.clone(), &missing).unwrap_err(), ExpandError::Operation(OperationError::Stopped));
 }
 
 /// A stop at a poll of the expansion, in the class rebuild, the constants'
@@ -350,7 +350,7 @@ fn a_stop_at_a_poll_is_refused_work_and_a_retry_expands() {
     });
     {
         let _full = eng.limits().edit(|config| config.with_stop_callback(Some(counting)));
-        let g = eng.expand_variables(&f, &expansion).unwrap();
+        let g = eng.expand_variables(f.clone(), &expansion).unwrap();
         assert_canonical(&g);
         assert_eq!(g.model_count().unwrap(), expected);
     }
@@ -363,7 +363,7 @@ fn a_stop_at_a_poll_is_refused_work_and_a_retry_expands() {
             if seen.fetch_add(1, Ordering::Relaxed) >= allowed { StopDecision::Stop } else { StopDecision::Continue }
         });
         let _scope = eng.limits().edit(|config| config.with_stop_callback(Some(stop_after)));
-        match eng.expand_variables(&f, &expansion) {
+        match eng.expand_variables(f.clone(), &expansion) {
             Err(ExpandError::Operation(OperationError::Stopped)) => stopped += 1,
             Err(error) => panic!("stopped at poll {allowed}: {error}"),
             Ok(g) => {
@@ -375,7 +375,7 @@ fn a_stop_at_a_poll_is_refused_work_and_a_retry_expands() {
     // The entry, the step to the constants and the conjunction each test the
     // stop.
     assert!(stopped >= 3, "{stopped} of {total} polls stopped the expansion");
-    let retry = eng.expand_variables(&f, &expansion).unwrap();
+    let retry = eng.expand_variables(f.clone(), &expansion).unwrap();
     assert_canonical(&retry);
     assert_eq!(retry.model_count().unwrap(), expected);
 }
@@ -393,12 +393,12 @@ fn every_refused_reserve_of_an_expansion_leaves_the_operand() {
             let f = compile_clauses_on(&eng, &vtree, &rand_cnf(&mut rng, n, CnfShape { clauses: n as usize + 1, width: 3 }));
             let expansion = random_expansion(&mut rng, n);
             let count = f.model_count().unwrap();
-            let want = eng.expand_variables(&f, &expansion).unwrap();
+            let want = eng.expand_variables(f.clone(), &expansion).unwrap();
             refused += eng
                 .sweep_reserves(
                     &crate::restructure::ExpandError::Operation(crate::OperationError::OverBudget),
                     || {
-                        let out = eng.expand_variables(&f, &expansion);
+                        let out = eng.expand_variables(f.clone(), &expansion);
                         assert_eq!(f.model_count().unwrap(), count, "{shape} n={n}");
                         out
                     },
@@ -426,7 +426,7 @@ fn a_constant_on_a_home_expands_over_the_classes() {
     };
     for (f, value) in [(eng.one(&home), true), (eng.zero(&home), false)] {
         assert_eq!(f.vtree().num_leaves(), 0);
-        let g = eng.expand_variables(&f, &expansion).unwrap();
+        let g = eng.expand_variables(f.clone(), &expansion).unwrap();
         assert_canonical(&g);
         assert_eq!(models(&g, 5), expected_models(&[value; 4], &expansion), "{value}");
     }
