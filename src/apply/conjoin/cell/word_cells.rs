@@ -202,6 +202,9 @@ impl SideVectors {
         let base = self.vectors.len();
         let s = (base / words) as u32;
         self.slots[r as usize] = s;
+        // Amortized: `try_resize` reserves exactly, which reallocated both
+        // buffers at every slot when no parked capacity covered the level.
+        lim.reserve(&mut self.vectors, words)?;
         lim.try_resize(&mut self.vectors, base + words, 0)?;
         let v = &mut self.vectors[base..];
         let row = lookup.row(r);
@@ -214,6 +217,7 @@ impl SideVectors {
             }
         }
         let sum_base = self.summaries.len();
+        lim.reserve(&mut self.summaries, words.div_ceil(64))?;
         lim.try_resize(&mut self.summaries, sum_base + words.div_ceil(64), 0)?;
         for (word, &x) in v.iter().enumerate() {
             self.summaries[sum_base + word / 64] |= u64::from(x != 0) << (word % 64);
