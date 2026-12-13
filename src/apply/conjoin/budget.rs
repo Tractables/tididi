@@ -37,8 +37,13 @@ pub(super) fn try_resize_dead(
     v: &mut Vec<u32>,
     new_len: usize,
 ) -> Result<(), OperationError> {
-    let lim = eng.limits();
-    lim.try_resize(v, new_len, NO_PRODUCT)
+    let len = v.len();
+    if len >= new_len {
+        return Ok(());
+    }
+    eng.limits().reserve_exact(v, new_len - len)?;
+    super::grid_arena::fill_dead(v, new_len);
+    Ok(())
 }
 
 /// Fallible pair push: stores into `level.pairs`, routing growth through the

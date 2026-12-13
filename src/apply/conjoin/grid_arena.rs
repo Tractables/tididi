@@ -441,9 +441,29 @@ pub(super) fn extend_slab(slab: &mut Vec<u32>, start: usize, end: usize) -> bool
         // Safety: the `n` slots past the length were written above.
         unsafe { slab.set_len(end) };
     } else {
-        slab.resize(end, NO_PRODUCT);
+        fill_dead(slab, end);
     }
     len <= start
+}
+
+const _: () = assert!(NO_PRODUCT == u32::MAX, "`fill_dead` writes `NO_PRODUCT` as 0xFF bytes");
+
+/// Extend `slab` to `end` cells, `NO_PRODUCT`-filled, within its capacity.
+///
+/// One `memset`: `Vec::resize` stores a cell an iteration, which cost a
+/// compile whose conjunctions each grow the slab anew 0.4% of its
+/// instructions.
+#[inline]
+pub(super) fn fill_dead(slab: &mut Vec<u32>, end: usize) {
+    let len = slab.len();
+    let new = &mut slab.spare_capacity_mut()[..end - len];
+    // Safety: every byte of the `end - len` slots past the length is written
+    // with 0xFF, which is `NO_PRODUCT` in each, so all of them are
+    // initialized; the slice's bounds check holds them within capacity.
+    unsafe {
+        new.as_mut_ptr().write_bytes(0xFF, new.len());
+        slab.set_len(end);
+    }
 }
 
 /// Write `cells` at `start` of `slab`, extending it into the capacity a
