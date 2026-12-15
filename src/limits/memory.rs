@@ -27,13 +27,19 @@ pub(crate) fn vas_headroom_with_margin(limit: u64, mapped: u64) -> u64 {
 /// reads the host again: an eighth.
 const ROOM_READING_SPAN_SHIFT: u32 = 3;
 
-/// An address-space headroom read from the host, with the in-flight meter
-/// and the bytes released when it was read.
+/// An address-space headroom read from the host under the ceiling `limit`,
+/// with the in-flight meter and the bytes released at its last rebase, and
+/// `before`, the bytes charged between the read and that rebase.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RoomReading {
     headroom: u64,
+    limit: u64,
     in_flight: u64,
     released: u64,
+    before: u64,
+    /// Whether the reading was kept across an operation's entry, a meter
+    /// reset or an installation; it then answers at most half its room.
+    carried: bool,
 }
 
 impl super::Limits {
@@ -51,8 +57,11 @@ impl super::Limits {
                 let headroom = vas_headroom_with_margin(limit, mem.mapped_bytes());
                 self.room_reading.set(Some(RoomReading {
                     headroom,
+                    limit,
                     in_flight: self.in_flight_bytes.get(),
                     released: self.released_bytes.get(),
+                    before: 0,
+                    carried: false,
                 }));
                 headroom
             },
@@ -63,28 +72,58 @@ impl super::Limits {
     /// `None` when `bytes` fit in the [`headroom`](Self::headroom), and
     /// otherwise the headroom, read afresh.
     ///
-    /// Under the address-space ceiling, the room the operation's last read
-    /// of the host's mapped bytes left, less every byte charged since,
-    /// answers that `bytes` fit when it covers them and those charged bytes
-    /// are at most an eighth of that room; otherwise the host is read. A
-    /// charged byte maps at most one byte, and one freed and charged again
-    /// counts twice, so the room it answers from is never more than a read
-    /// would find, but for what was mapped since without a charge. A
-    /// headroom returned is always a read, so whatever a caller refuses or
-    /// bounds on it is decided as it was on a read before every call.
+    /// Under the address-space ceiling, the room the last read of the
+    /// host's mapped bytes left, less every byte charged since, answers that
+    /// `bytes` fit when it covers them and those charged bytes are at most
+    /// an eighth of that room; otherwise the host is read. A reading kept
+    /// past the operation it was read in answers only for `bytes` of at
+    /// most half that room, and only while the ceiling is the one it was
+    /// read under. A charged byte maps at most one byte, and one freed and
+    /// charged again counts twice, so the room it answers from is never
+    /// more than a read would find, but for what was mapped since without a
+    /// charge. A headroom returned is always a read, so whatever a caller
+    /// refuses or bounds on it is decided as it was on a read before every
+    /// call.
     #[inline]
     pub(crate) fn headroom_short_of(&self, bytes: u64) -> Option<u64> {
         if !self.budget_armed.get()
             && let Some(seen) = self.room_reading.get()
+            && self.address_space_limit() == Some(seen.limit)
         {
-            let released = self.released_bytes.get().wrapping_sub(seen.released);
-            let charged = self.in_flight_bytes.get().saturating_add(released).saturating_sub(seen.in_flight);
-            if charged <= seen.headroom >> ROOM_READING_SPAN_SHIFT && bytes <= seen.headroom - charged {
-                return None;
+            let charged = self.charged_since(seen);
+            if charged <= seen.headroom >> ROOM_READING_SPAN_SHIFT {
+                let room = seen.headroom - charged;
+                if bytes <= if seen.carried { room / 2 } else { room } {
+                    return None;
+                }
             }
         }
         let headroom = self.headroom();
         (bytes > headroom).then_some(headroom)
+    }
+
+    /// The bytes charged since `seen` was read.
+    #[inline]
+    fn charged_since(&self, seen: RoomReading) -> u64 {
+        let released = self.released_bytes.get().wrapping_sub(seen.released);
+        seen.before
+            .saturating_add(self.in_flight_bytes.get())
+            .saturating_add(released)
+            .saturating_sub(seen.in_flight)
+    }
+
+    /// Keep the room reading past the end of what it was read for, rebased
+    /// to an in-flight meter that reads `in_flight` from here on.
+    pub(super) fn carry_room_reading(&self, in_flight: u64) {
+        if let Some(seen) = self.room_reading.get() {
+            self.room_reading.set(Some(RoomReading {
+                in_flight,
+                released: self.released_bytes.get(),
+                before: self.charged_since(seen),
+                carried: true,
+                ..seen
+            }));
+        }
     }
 
     /// The installed address-space ceiling, answered once per install.
@@ -119,11 +158,15 @@ impl MemoryHooks {
     ///
     /// The address-space ceiling is cached until the next limits installation;
     /// the other callbacks run when growth or a new conjunction asks for them.
-    /// Within one operation, a conjunction level that fits in the room the
-    /// last mapped-bytes reading left, less the bytes the operation charged
-    /// since, is priced without another reading while those bytes stay under
-    /// an eighth of that room: memory mapped meanwhile outside the
-    /// operation's charges is seen at the next reading.
+    /// A conjunction level or a buffer that fits in the room the last
+    /// mapped-bytes reading left, less the bytes the engine charged since,
+    /// is sized without another reading while those bytes stay under an
+    /// eighth of that room. The reading outlives the operation that took it,
+    /// a meter reset and an installation of the same hooks under the same
+    /// ceiling; it then answers only for at most half that room. Memory the
+    /// host maps outside the engine's charges is seen at the next reading,
+    /// which may come operations later. A refusal is always decided on a
+    /// fresh reading.
     /// Captured state must support transfer between threads.
     pub fn new(
         preflight: impl Fn(u64) + Send + Sync + 'static,
@@ -142,6 +185,14 @@ impl MemoryHooks {
     /// Whether no hooks are installed.
     pub(crate) fn is_none(&self) -> bool {
         self.0.is_none()
+    }
+
+    /// Whether `self` and `other` are the same hooks, or both none.
+    pub(crate) fn same(&self, other: &MemoryHooks) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
     }
 
     /// The host's mapped and retained bytes, or zero with no observer.

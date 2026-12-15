@@ -380,7 +380,7 @@ impl<'a> ProjectedEmitSink<'a> {
         let more_nodes = nodes_to.saturating_sub(level.nodes.stored_mut().capacity());
         let bytes = (more_pairs * std::mem::size_of::<ChildPair>()
             + more_nodes * std::mem::size_of::<EncodedNode>()) as u64;
-        if bytes == 0 || bytes > lim.headroom() / 2 {
+        if bytes == 0 || lim.headroom_short_of(bytes.saturating_mul(2)).is_some() {
             return Ok(());
         }
         super::super::note_pairs_grown();
@@ -484,7 +484,8 @@ fn grow_projected(
     let len = v.len();
     if rows != 0 && row != 0 {
         let to = projected_len(len, start, row, rows, most);
-        if to > len && ((to - len) * std::mem::size_of::<ChildPair>()) as u64 <= lim.headroom() / 2
+        if to > len
+            && lim.headroom_short_of((((to - len) * std::mem::size_of::<ChildPair>()) as u64).saturating_mul(2)).is_none()
         {
             return lim.reserve_exact(v, to - len);
         }

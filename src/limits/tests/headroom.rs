@@ -87,8 +87,66 @@ fn a_reading_answers_fits_until_charges_pass_an_eighth_of_its_room() {
     assert_eq!(lim.headroom_short_of(1), None);
     assert_eq!(read(), 3);
     drop(_op);
-    // A new operation reads afresh.
+    // A new operation keeps the reading, whose room is ROOM / 2, and it
+    // answers for at most half of it.
     let _op = lim.begin_operation();
+    assert_eq!(lim.headroom_short_of(ROOM / 4), None);
+    assert_eq!(read(), 3);
+    assert_eq!(lim.headroom_short_of(ROOM / 4 + 1), None);
+    assert_eq!(read(), 4);
+    // The charges of the operation that ends count past its end.
+    lim.charge_bytes(ROOM / 32).unwrap();
+    drop(_op);
+    let _op = lim.begin_operation();
+    assert_eq!(lim.headroom_short_of(ROOM / 4 - ROOM / 64), None);
+    assert_eq!(read(), 4);
+    assert_eq!(lim.headroom_short_of(ROOM / 4 - ROOM / 64 + 1), None);
+    assert_eq!(read(), 5);
+}
+
+#[test]
+fn a_reading_outlives_resets_and_installs_of_the_same_hooks_under_the_same_ceiling() {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    const ROOM: u64 = 8 << 20;
+    let reads = Arc::new(AtomicU64::new(0));
+    let ceiling = Arc::new(AtomicU64::new(SOFT_HEADROOM_MARGIN_BYTES + ROOM));
+    let (counted, limit) = (Arc::clone(&reads), Arc::clone(&ceiling));
+    let hooks = MemoryHooks::new(
+        |_| {},
+        move || { counted.fetch_add(1, Ordering::Relaxed); 0 },
+        move || Some(limit.load(Ordering::Relaxed)),
+        || {},
+    );
+    let eng = Engine::new();
+    let lim = eng.limits();
+    let _hooks = lim.scope(LimitConfig::none().with_memory_hooks(hooks));
+    let read = || reads.load(Ordering::Relaxed);
+    assert_eq!(lim.headroom_short_of(1), None);
+    assert_eq!(read(), 1);
+    lim.charge_bytes(ROOM / 16).unwrap();
+    lim.reset_meters();
+    {
+        let _deadline = lim.edit(|c| c.with_deadline(None));
+        assert_eq!(lim.headroom_short_of((ROOM - ROOM / 16) / 2), None);
+        assert_eq!(read(), 1);
+    }
+    // Past an eighth of the room charged since the read, reset or not.
+    lim.charge_bytes(ROOM / 16 + 1).unwrap();
+    lim.reset_meters();
+    assert_eq!(lim.headroom_short_of(1), None);
+    assert_eq!(read(), 2);
+    // A new ceiling, or other hooks, read the host again.
+    ceiling.store(SOFT_HEADROOM_MARGIN_BYTES + 2 * ROOM, Ordering::Relaxed);
+    {
+        let _deadline = lim.edit(|c| c.with_deadline(None));
+        assert_eq!(lim.headroom_short_of(1), None);
+        assert_eq!(read(), 3);
+    }
+    let other = MemoryHooks::new(|_| {}, || 0, || Some(SOFT_HEADROOM_MARGIN_BYTES + ROOM), || {});
+    {
+        let _other = lim.edit(|c| c.with_memory_hooks(other));
+        assert_eq!(lim.headroom_short_of(1), None);
+    }
     assert_eq!(lim.headroom_short_of(1), None);
     assert_eq!(read(), 4);
 }

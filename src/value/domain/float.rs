@@ -765,7 +765,7 @@ impl ValueDomain for FloatFold {
     #[inline]
     fn stream_capacity(eng: &Engine, cells: usize, widest: usize) -> usize {
         let bytes = (cells as u64).saturating_mul(FloatCol::NARROW_BYTES as u64);
-        if bytes <= eng.limits().headroom() / 2 { cells } else { widest }
+        if eng.limits().headroom_short_of(bytes.saturating_mul(2)).is_none() { cells } else { widest }
     }
 
     #[inline]

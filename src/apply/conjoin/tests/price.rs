@@ -137,3 +137,53 @@ fn the_count_a_level_is_priced_by_is_the_pairs_it_holds() {
         }
     }
 }
+
+/// Many small conjunctions under memory hooks on one engine read the host's
+/// mapped bytes a bounded number of times: a reading outlives the operation
+/// that took it. A level the reading cannot answer for is read afresh and
+/// refused on that reading.
+#[test]
+fn small_conjunctions_under_hooks_read_the_host_rarely_and_a_level_over_the_room_is_refused_on_a_fresh_reading() {
+    use crate::limits::MemoryHooks;
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    const CEILING: u64 = 4 << 30;
+    let (_, joined, f, g, pairs) = every_product(7, false);
+    let need = output_bytes(pairs);
+    // A room a carried reading answers for less than the level within.
+    let room = need + need / 2;
+    let probe = Engine::new();
+    let _probe = probe.limits().scope(LimitConfig::none().with_memory_hooks(MemoryHooks::new(|_| {}, || 0, || Some(CEILING), || {})));
+    let mapped = Arc::new(AtomicU64::new(probe.limits().headroom() - room));
+    let reads = Arc::new(AtomicU64::new(0));
+    let (counted, host) = (Arc::clone(&reads), Arc::clone(&mapped));
+    let hooks = MemoryHooks::new(
+        |_| {},
+        move || { counted.fetch_add(1, Ordering::Relaxed); host.load(Ordering::Relaxed) },
+        || Some(CEILING),
+        || {},
+    );
+    let eng = Engine::new();
+    let _hooks = eng.limits().scope(LimitConfig::none().with_memory_hooks(hooks));
+
+    let vtree = Home::new(Vtree::balanced(8));
+    let vars: Vec<u32> = (1..=8).collect();
+    let mut rng = Lcg::new(0x5eed);
+    const CONJUNCTIONS: u64 = 200;
+    for _ in 0..CONJUNCTIONS {
+        let a = rand_conj_over(&vtree, &vars, 4, 3, false, &mut rng);
+        let b = rand_conj_over(&vtree, &vars, 4, 3, false, &mut rng);
+        eng.and(a, b).unwrap();
+    }
+    let small = reads.load(Ordering::Relaxed);
+    assert!((1..=CONJUNCTIONS / 10).contains(&small), "{small} reads for {CONJUNCTIONS} conjunctions");
+
+    // The host maps more on its own: only a fresh reading sees it.
+    mapped.fetch_add(need, Ordering::Relaxed);
+    let out = eng.and(f, g);
+    assert_eq!(out.err(), Some(OperationError::OverBudget));
+    let refused = eng.limits().meters().refused_level.expect("the level was priced");
+    assert_eq!(refused.level, joined);
+    assert_eq!(refused.headroom_bytes, room - need);
+    assert!(refused.needed_bytes >= need, "{refused:?}");
+    assert!(reads.load(Ordering::Relaxed) > small);
+}

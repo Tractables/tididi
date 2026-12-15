@@ -259,7 +259,7 @@ impl GridArena {
         if bump.end > cap {
             let lim = eng.limits();
             let doubled = cap.saturating_mul(2).max(bump.end);
-            let fits = (doubled as u64).saturating_mul(CELL_BYTES) <= lim.headroom() / 2;
+            let fits = lim.headroom_short_of((doubled as u64).saturating_mul(CELL_BYTES).saturating_mul(2)).is_none();
             let target = if fits { doubled } else { bump.end };
             let additional = target - self.cells.len();
             lim.reserve_exact(&mut self.cells, additional)?;

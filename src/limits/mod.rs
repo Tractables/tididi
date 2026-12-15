@@ -644,9 +644,9 @@ pub struct Limits {
     /// The address-space ceiling, answered once per install: it is stable for
     /// the life of the memory hooks, and the growth machinery asks per huge level.
     vas_limit: Cell<Option<Option<u64>>>,
-    /// The last address-space headroom read from the host in this
-    /// operation, with the meters at that read
-    /// ([`Limits::headroom_short_of`]); cleared where the meters are.
+    /// The last address-space headroom read from the host, with the meters
+    /// at that read ([`Limits::headroom_short_of`]); rebased where the
+    /// meters are zeroed, and cleared where the hooks change.
     room_reading: Cell<Option<memory::RoomReading>>,
     /// Bytes [`Limits::release_bytes`] has given back, never reset: with the
     /// in-flight meter, the bytes charged since a reading.
@@ -900,9 +900,13 @@ impl Limits {
         self.function_merge.set(set.function_merge);
         self.merge_clock.set(set.merge_clock);
         self.hooked.set(!set.memory_hooks.is_none());
+        if self.memory_hooks.borrow().same(&set.memory_hooks) {
+            self.carry_room_reading(self.in_flight_bytes.get());
+        } else {
+            self.room_reading.set(None);
+        }
         self.memory_hooks.replace(set.memory_hooks);
         self.vas_limit.set(None);
-        self.room_reading.set(None);
         prior
     }
 
@@ -985,8 +989,8 @@ impl Limits {
     /// charges reservations of its own between operations and wants them
     /// metered from zero.
     pub fn reset_meters(&self) {
+        self.carry_room_reading(0);
         self.in_flight_bytes.set(0);
-        self.room_reading.set(None);
         self.refused_bytes.set(None);
     }
 
@@ -1016,8 +1020,8 @@ impl Limits {
 
     /// Zero the meters an operation reads from its entry.
     fn zero_operation_meters(&self) {
+        self.carry_room_reading(0);
         self.in_flight_bytes.set(0);
-        self.room_reading.set(None);
         self.pairs_in_flight.set(0);
         self.pairs_level_charge.set(0);
         self.bounded_growth.set(false);

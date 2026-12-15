@@ -570,7 +570,7 @@ fn projected_growth(
     let bytes = (want as u64)
         .saturating_mul(3)
         .saturating_mul(std::mem::size_of::<ChildPair>() as u64);
-    if want <= spare || bytes >= lim.headroom() {
+    if want <= spare || lim.headroom_short_of(bytes.saturating_add(1)).is_some() {
         return None;
     }
     Some(want)
@@ -1697,7 +1697,7 @@ fn reserve_walk_ahead(
         to[i] = from[i] + (projected + projected / 8).min(most) as usize;
         bytes += (to[i].saturating_sub(caps[i]) * SIZES[i]) as u64;
     }
-    if bytes == 0 || bytes > lim.headroom() / 2 {
+    if bytes == 0 || lim.headroom_short_of(bytes.saturating_mul(2)).is_some() {
         return Ok(usize::MAX);
     }
     if to[0] > caps[0] {

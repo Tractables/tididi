@@ -465,7 +465,7 @@ fn seed_output(
         + nodes
             * (std::mem::size_of::<crate::diagram::EncodedNode>()
                 + std::mem::size_of::<ProductEntry>())) as u64;
-    if bytes.saturating_mul(3) >= lim.headroom() {
+    if lim.headroom_short_of(bytes.saturating_mul(3).saturating_add(1)).is_some() {
         return Ok(());
     }
     let arena = level.pairs.stored_mut();
