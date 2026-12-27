@@ -115,7 +115,7 @@ pub(super) struct CellCtx<'a> {
 
 mod columns;
 pub(super) use columns::{RightColumns, ColumnSlice};
-pub(super) use columns::GROUPED_MIN_PAIRS;
+pub(super) use columns::{GROUPED_MIN_PAIRS, GROUPED_SUM_PAIRS, Grouping, order_by_left};
 mod kernel;
 pub(super) use kernel::*;
 mod sink;

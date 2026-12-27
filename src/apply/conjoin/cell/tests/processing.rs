@@ -57,7 +57,7 @@ fn columns_match_per_cell_decode() {
     
     let (lvl, g_width) = marginal_shaped_level();
     let (lm, rm) = (ChildDecoder::structural(), ChildDecoder::marginal()); // right child marginal
-    let cols = RightColumns::build(&eng, &lvl, g_width, lm, rm, false).expect("a marginal side must build");
+    let cols = RightColumns::build(&eng, &lvl, g_width, lm, rm, Grouping::Never).expect("a marginal side must build");
     let mut scratch: Vec<ChildPair> = Vec::new();
     for j in 0..g_width {
         let want = lvl.pairs_view_decoded(j, &mut scratch, lm, rm).to_vec();
@@ -73,7 +73,7 @@ fn columns_match_per_cell_decode() {
 fn columns_borrow_identity_mask_storage() {
     let eng = Engine::new();
     let (lvl, g_width) = marginal_shaped_level();
-    let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), false)
+    let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), Grouping::Never)
         .expect("identity masks must build a borrowing table");
     let mut scratch: Vec<ChildPair> = Vec::new();
     for j in 0..g_width {
@@ -95,7 +95,7 @@ fn columns_skip_marginal_levels() {
     let eng = Engine::new();
     let (mut lvl, g_width) = marginal_shaped_level();
     lvl.set_counts_state(vec![0u128; g_width], None);
-    assert!(RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), false).is_none());
+    assert!(RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), Grouping::Never).is_none());
 }
 
 /// Budget guard: the marginal-mask decode arena charges the apply soft budget
@@ -114,7 +114,7 @@ fn columns_charge_and_release_the_soft_budget() {
         let lim = eng.limits();
     lim.set_budget(Some(1 << 20));
         let h0 = lim.budget_headroom().expect("budget installed");
-        let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::marginal(), false)
+        let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::marginal(), Grouping::Never)
             .expect("within budget");
         let h_alive = lim.budget_headroom().unwrap();
         assert!(h_alive < h0, "arena reservation must charge the soft budget");
@@ -132,7 +132,7 @@ fn columns_charge_and_release_the_soft_budget() {
         let lim = eng.limits();
     lim.set_budget(Some(1 << 20));
         let h0 = lim.budget_headroom().expect("budget installed");
-        let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), false).expect("within budget");
+        let cols = RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::structural(), Grouping::Never).expect("within budget");
         assert_eq!(
             lim.budget_headroom().unwrap(),
             h0,
@@ -147,7 +147,7 @@ fn columns_charge_and_release_the_soft_budget() {
         let lim = eng.limits();
     lim.set_budget(Some(8));
         let h1 = lim.budget_headroom().unwrap();
-        assert!(RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::marginal(), false).is_none());
+        assert!(RightColumns::build(&eng, &lvl, g_width, ChildDecoder::structural(), ChildDecoder::marginal(), Grouping::Never).is_none());
         assert_eq!(
             lim.budget_headroom().unwrap(),
             h1,
@@ -347,7 +347,7 @@ fn the_per_cell_column_fallback_walks_what_the_table_would_have() {
     let eng = Engine::new();
     let (lvl, g_width) = marginal_shaped_level();
     let (lm, rm) = (ChildDecoder::structural(), ChildDecoder::marginal());
-    let cols = RightColumns::build(&eng, &lvl, g_width, lm, rm, false)
+    let cols = RightColumns::build(&eng, &lvl, g_width, lm, rm, Grouping::Never)
         .expect("a marginal side must build");
 
     // Nothing culled: every column is reachable and every f row live, so the
@@ -397,7 +397,7 @@ fn columns_reuse_descriptors_after_the_source_level_is_dropped() {
         let (mut level, _) = marginal_shaped_level();
         if iteration % 2 == 0 { level.push_internal_node(&[pair(2, 3)]); }
         let decoder = if iteration % 3 == 0 { ChildDecoder::marginal() } else { ChildDecoder::structural() };
-        let columns = RightColumns::build(&eng, &level, level.nodes().len(), ChildDecoder::structural(), decoder, false).unwrap();
+        let columns = RightColumns::build(&eng, &level, level.nodes().len(), ChildDecoder::structural(), decoder, Grouping::Never).unwrap();
         let mut scratch = Vec::new();
         for j in 0..level.nodes().len() {
             assert_eq!(columns.get(j), level.pairs_view_decoded(j, &mut scratch, ChildDecoder::structural(), decoder));
@@ -432,13 +432,13 @@ fn columns_record_the_runs_of_long_columns_on_grouped_levels() {
     let eng = Engine::new();
     let level = long_and_short_columns();
     let views = (ChildDecoder::structural(), ChildDecoder::structural());
-    let grouped = RightColumns::build(&eng, &level, 2, views.0, views.1, true).expect("unbudgeted");
+    let grouped = RightColumns::build(&eng, &level, 2, views.0, views.1, Grouping::Stored).expect("unbudgeted");
     let want = run_ends_of(grouped.get(0));
     assert_eq!(want.len(), 3, "the fixture's long column holds three runs");
     assert_eq!(grouped.runs(0), Some(&want[..]));
     assert_eq!(grouped.runs(1), None, "a column under the grouping length is not grouped");
     drop(grouped);
-    let plain = RightColumns::build(&eng, &level, 2, views.0, views.1, false).expect("unbudgeted");
+    let plain = RightColumns::build(&eng, &level, 2, views.0, views.1, Grouping::Never).expect("unbudgeted");
     assert_eq!((plain.runs(0), plain.runs(1)), (None, None));
 }
 
@@ -454,7 +454,7 @@ fn column_runs_charge_the_soft_budget_and_degrade_when_refused() {
     let lim = eng.limits();
     lim.set_budget(Some(1 << 20));
     let h0 = lim.budget_headroom().expect("budget installed");
-    let table = RightColumns::build(&eng, &level, 2, views.0, views.1, true).expect("within budget");
+    let table = RightColumns::build(&eng, &level, 2, views.0, views.1, Grouping::Stored).expect("within budget");
     assert!(table.runs(0).is_some());
     assert!(lim.budget_headroom().unwrap() < h0, "the runs must charge the soft budget");
     drop(table);
@@ -464,7 +464,7 @@ fn column_runs_charge_the_soft_budget_and_degrade_when_refused() {
     let lim = eng.limits();
     lim.set_budget(Some(4));
     let h1 = lim.budget_headroom().unwrap();
-    let table = RightColumns::build(&eng, &level, 2, views.0, views.1, true)
+    let table = RightColumns::build(&eng, &level, 2, views.0, views.1, Grouping::Stored)
         .expect("identity columns borrow and need no budget");
     assert_eq!(table.runs(0), None, "a refused run push leaves the column ungrouped");
     assert_eq!(table.get(0).len(), 70, "the table itself still serves the column");
@@ -504,9 +504,9 @@ fn the_grouped_walk_emits_the_pairs_of_the_ungrouped_walk() {
         base: 0, stride: 2, live_cols: &live_cols, reach: &reach, reach_cols: &[], row_cols: &[], rows: false, complete: false,
     };
     let f_pairs: Vec<ChildPair> = (0..66u32).map(|k| pair(k / 6, 2 * k)).collect();
-    let walk = |grouped| {
-        let cols = RightColumns::build(&eng, &level, 2, views.0, views.1, grouped).expect("unbudgeted");
-        assert_eq!(cols.runs(0).is_some(), grouped);
+    let walk = |grouping| {
+        let cols = RightColumns::build(&eng, &level, 2, views.0, views.1, grouping).expect("unbudgeted");
+        assert_eq!(cols.runs(0).is_some(), matches!(grouping, Grouping::Stored));
         let ctx = CellCtx {
             output_grid_base: 0, g_width: 2, one_row: false,
             masked: true,
@@ -524,10 +524,10 @@ fn the_grouped_walk_emits_the_pairs_of_the_ungrouped_walk() {
         out
     };
 
-    let ungrouped = walk(false);
+    let ungrouped = walk(Grouping::Never);
     assert!(!ungrouped.is_empty(), "the fixture must emit pairs to compare");
     assert!(ungrouped.len() < f_pairs.len() * 70, "the fixture must kill some combinations");
-    assert_eq!(walk(true), ungrouped);
+    assert_eq!(walk(Grouping::Stored), ungrouped);
 }
 
 /// `push_kept` grows the sink's buffer at the survivors that pushing each
@@ -570,5 +570,39 @@ fn push_kept_grows_where_pushing_each_survivor_would() {
                 assert_eq!(kept.capacity(), each.capacity(), "cap {cap}, filled {filled}, {n} candidates");
             }
         }
+    }
+}
+
+/// A summed level's long columns hold their pairs in one run a left child,
+/// the others as the level stores them, and none is grouped where no row is
+/// long.
+#[test]
+fn a_summed_levels_grouped_columns_hold_one_run_a_left_child() {
+    let mut level = TddLevel::new();
+    let mixed = |n: u32| (0..n).map(|k| pair(k % 5, k / 5)).collect::<Vec<ChildPair>>();
+    let ordered: Vec<ChildPair> = (0..20u32).map(|k| pair(k / 4, 19 - k)).collect();
+    for pairs in [mixed(70), mixed(15), ordered, mixed(16)] {
+        level.push_internal_node(&pairs);
+    }
+    let eng = Engine::new();
+    let (left, right) = (ChildDecoder::structural(), ChildDecoder::marginal());
+    let mut scratch = Vec::new();
+    let table = RightColumns::build(&eng, &level, 4, left, right, Grouping::Summed(&level, 4)).unwrap();
+    for j in 0..4 {
+        let mut want = level.pairs_view_decoded(j, &mut scratch, left, right).to_vec();
+        if j != 1 && j != 2 {
+            want.sort_unstable_by_key(|p| (p.left.0, p.right.0));
+        }
+        assert_eq!(table.get(j), want);
+        let runs = (j != 1).then(|| run_ends_of(&want));
+        assert!(runs.as_ref().is_none_or(|ends| ends.len() == 5));
+        assert_eq!(table.runs(j), runs.as_deref());
+    }
+    let mut short = TddLevel::new();
+    short.push_internal_node(&mixed(15));
+    let table = RightColumns::build(&eng, &level, 4, left, right, Grouping::Summed(&short, 1)).unwrap();
+    for j in 0..4 {
+        assert_eq!(table.get(j), level.pairs_view_decoded(j, &mut scratch, left, right));
+        assert_eq!(table.runs(j), None);
     }
 }

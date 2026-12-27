@@ -86,6 +86,70 @@ fn a_spine_folded_on_its_wanted_cells_counts_what_the_whole_fold_counts() {
     assert!(folded > folded_before, "no level was folded on its wanted cells");
 }
 
+/// Functions of a few classes of the assignments to each half of the
+/// variables, whose nodes under the root hold tens of pairs with few left
+/// children, each node's pairs in a random order: summed in floats, their
+/// cells give the exact value to rounding. The two functions are over the
+/// same variables or alternate ones, whose levels are complete and summed
+/// in one grid row.
+#[test]
+fn grouped_float_cells_of_shuffled_pairs_sum_to_the_exact_value() {
+    let mut rng = Lcg::new(0x9120_77c5);
+    for (n, split) in [(14u32, false), (24, true)] {
+        let vtree = Arc::new(Vtree::balanced(n));
+        let values: Vec<_> = (0..n)
+            .map(|_| LiteralWeights {
+                negative: rat(1 + rng.below(7) as i64, 8),
+                positive: rat(1 + rng.below(5) as i64, 6),
+            })
+            .collect();
+        let mut operand = |first: u32| {
+            let vars: Vec<VarId> = (first..=n).step_by(if split { 2 } else { 1 }).map(VarId).collect();
+            let half = vars.len() / 2;
+            let mut class = || (0..1 << half).map(|_| rng.below(3)).collect::<Vec<u64>>();
+            let (low, high) = (class(), class());
+            let models: Vec<u64> = (0..1u64 << vars.len())
+                .filter(|m| (low[(m & ((1 << half) - 1)) as usize] + high[(m >> half) as usize]).is_multiple_of(3))
+                .collect();
+            let t = Tdd::from_models(&crate::vtree::Home::unchecked(&vtree), &vars, &models).unwrap();
+            let mut longest = 0;
+            let mut levels = t.levels.to_vec();
+            for v in vtree.bottomup().filter(|&v| !vtree.node(v).is_leaf()) {
+                let mut level = TddLevel::new();
+                for node in 0..levels[v.idx()].node_count() {
+                    let mut pairs: Vec<_> = levels[v.idx()].pairs_iter_of_idx(node).collect();
+                    for k in (1..pairs.len()).rev() {
+                        pairs.swap(k, rng.below(k as u64 + 1) as usize);
+                    }
+                    longest = longest.max(pairs.len());
+                    level.push_internal_node(&pairs);
+                }
+                levels[v.idx()] = level;
+            }
+            assert!(longest >= 16, "the longest node holds {longest} pairs");
+            (levels, t.output)
+        };
+        let (f, g) = (operand(1), operand(if split { 2 } else { 1 }));
+        let targets: Vec<VtreeIdx> = vtree.bottomup().filter(|&v| !vtree.node(v).is_leaf()).collect();
+        let one_row = super::one_row_census();
+        let value = |arithmetic| {
+            let weights = Weights::new(RationalWeights::from_literals(&values), arithmetic);
+            let on = Arc::new(Vtree::clone(&vtree).with_weights(weights).unwrap());
+            let place = |(levels, output): &(Vec<TddLevel>, _)| Tdd::from_levels_unchecked(Arc::clone(&on), levels.clone(), *output);
+            marginalize(&place(&f), &place(&g), &targets).weighted_value().unwrap().unwrap()
+        };
+        let WeightValue::Exact(exact) = value(Arithmetic::ExactRational) else {
+            panic!("expected an exact value")
+        };
+        let exact = num_traits::ToPrimitive::to_f64(&exact).unwrap();
+        for arithmetic in [Arithmetic::ScaledFloat, Arithmetic::SignedLog] {
+            let sum = signed(&value(arithmetic));
+            assert!((sum - exact).abs() <= 1e-12 * exact, "{n} variables, {arithmetic:?}: {sum} against {exact}");
+        }
+        assert!(!split || super::one_row_census() > one_row, "no level was summed in one grid row");
+    }
+}
+
 /// The bits of the value of `f` and `g` with `targets` summed out, on the
 /// forced spine folded on its wanted cells, each streamed float level
 /// summed the way `rows` says.

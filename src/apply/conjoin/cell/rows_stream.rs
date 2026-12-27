@@ -239,7 +239,7 @@ fn float_level<const WORDS: bool, I: Isa, L: ChildLookup, R: ChildLookup>(
     if let Some(products) = PlainProducts::of(&st.left, &st.right)
         && let Some(out) = st.counts.narrow_under(products.scale)
     {
-        let sink: PlainSink<'_, WORDS> = PlainSink::new(isa.leaves(), products, out);
+        let sink: PlainSink<'_, WORDS> = PlainSink::new(eng, isa.leaves(), products, out);
         if cells_only() {
             return run_level_rows::<false, _, _, _>(
                 eng,
@@ -746,7 +746,7 @@ fn stream_words<L: ChildLookup, R: ChildLookup>(
             if let Some(products) = PlainProducts::of(&st.left, &st.right)
                 && let Some(out) = st.counts.narrow_under(products.scale)
             {
-                let sink: PlainSink<'_> = PlainSink::new(Base.leaves(), products, out);
+                let sink: PlainSink<'_> = PlainSink::new(eng, Base.leaves(), products, out);
                 return super::word_cells::rows_by_words::<true, _, _, _>(
                     eng,
                     (rows, scratch),
@@ -1101,10 +1101,15 @@ struct PlainSink<'a, const WORDS: bool = false> {
     /// The buffer [`PairSink::buf`] names, never written: the sink has no
     /// room, so every pair comes through [`PairSink::pair`].
     none: Vec<ChildPair>,
+    /// The open row ([`PairSink::row`]), and the f pairs of row
+    /// `ordered_row` in [`order_by_left`]'s order.
+    row: usize,
+    ordered: Transient<'a, Vec<ChildPair>>,
+    ordered_row: usize,
 }
 
 impl<'a, const WORDS: bool> PlainSink<'a, WORDS> {
-    fn new(leaves: Leaves, products: PlainProducts<'a>, out: &'a mut Vec<f64>) -> Self {
+    fn new(eng: &'a Engine, leaves: Leaves, products: PlainProducts<'a>, out: &'a mut Vec<f64>) -> Self {
         PlainSink {
             leaves,
             products,
@@ -1112,6 +1117,9 @@ impl<'a, const WORDS: bool> PlainSink<'a, WORDS> {
             sum: 0.0,
             live: false,
             none: Vec::new(),
+            row: 0,
+            ordered: Transient::new(eng.limits(), Vec::new()),
+            ordered_row: usize::MAX,
         }
     }
 
@@ -1149,6 +1157,11 @@ impl<const WORDS: bool> PairSink for PlainSink<'_, WORDS> {
     ) -> Result<(), OperationError> {
         let v = self.products.product(lc, rc);
         self.push(eng, node_idx, grid_pos, v)
+    }
+
+    #[inline(always)]
+    fn row(&mut self, i: usize) {
+        self.row = i;
     }
 
     #[inline(always)]
@@ -1191,7 +1204,8 @@ impl<const WORDS: bool> PairSink for PlainSink<'_, WORDS> {
         self.push(eng, node_idx, grid_pos, v)
     }
 
-    /// [`cell_two_sided`]'s walk, in the same pair order, with its pairs
+    /// [`cell_two_sided`]'s walk, its pairs in the same order but where it
+    /// groups them, from [`GROUPED_SUM_PAIRS`] f pairs on,
     /// summed in a leaf function compiled apart from the row loop, which
     /// it calls once per block of the cell the gate does not come due
     /// inside; the gate is charged and polled between blocks as a poll per
@@ -1209,7 +1223,7 @@ impl<const WORDS: bool> PairSink for PlainSink<'_, WORDS> {
         gate: &mut crate::limits::PollGate,
     ) -> Result<(), OperationError> {
         let mask = |side: &ChildPlan<'_>| if ctx.masked { side.reach.get(j).copied().unwrap_or(0) } else { 0 };
-        let c = NxmCell {
+        let mut c = NxmCell {
             products: self.products,
             pairs: (f_pairs, g_pairs),
             node_idx: &*node_idx,
@@ -1220,11 +1234,27 @@ impl<const WORDS: bool> PairSink for PlainSink<'_, WORDS> {
         };
         let (n1, n2) = (f_pairs.len(), g_pairs.len());
         let mut acc = (0.0, false);
-        if n1 >= GROUPED_MIN_PAIRS
+        if n1 >= GROUPED_SUM_PAIRS
             && self.products.sums_runs()
             && let Some(g_runs) = ctx.right_cols.and_then(|cols| cols.runs(j))
         {
             debug_assert!(!left.passthrough() && !right.passthrough());
+            if self.ordered_row != self.row {
+                self.ordered.clear();
+                eng.limits().reserve(&mut self.ordered, n1)?;
+                self.ordered.extend_from_slice(f_pairs);
+                order_by_left(&mut self.ordered);
+                self.ordered_row = self.row;
+            }
+            debug_assert!(
+                {
+                    let mut want = f_pairs.to_vec();
+                    order_by_left(&mut want);
+                    want[..] == self.ordered[..]
+                },
+                "the ordered pairs are another row's than {}'s", self.row
+            );
+            c.pairs.0 = &self.ordered;
             let (mut at, mut paid) = (0, 0u64);
             while at < n1 {
                 let limit = gate.due_in().saturating_sub(1).saturating_add(paid);
@@ -2904,6 +2934,7 @@ impl<L: ChildLookup, R: ChildLookup, S: RowSum, I: Isa> CellAction<L, R> for Sum
 
     #[inline(always)]
     fn cell(&mut self, eng: &Engine, a: CellArgs<'_, '_, L, R>) -> Result<(), OperationError> {
+        self.sum.cells().row(a.i);
         process_cell::<_, _, _>(
             (eng, a.ctx),
             (a.j, a.row_base),

@@ -88,7 +88,7 @@ pub(crate) trait PairSink {
     const SLAB: bool = true;
 
     /// The f row the cells that follow are of, for a sink that records
-    /// where each cell it finishes sits.
+    /// where each cell it finishes sits or keeps something a row.
     #[inline(always)]
     fn row(&mut self, _i: usize) {}
 

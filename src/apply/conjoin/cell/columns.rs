@@ -5,8 +5,34 @@ use crate::diagram::{decoded, ChildDecoder, Pairs};
 use crate::limits::Transient;
 
 /// Pairs a g column and an f row both need before the N×M walk groups their
-/// cell by shared `.left`.
+/// cell by shared `.left`, on a level whose pairs are written.
 pub(crate) const GROUPED_MIN_PAIRS: usize = 64;
+
+/// [`GROUPED_MIN_PAIRS`] on a level summed in floats, whose cells keep no
+/// order of their pairs: both sides' are put in order of `.left` first, so
+/// the groups pay from fewer.
+pub(crate) const GROUPED_SUM_PAIRS: usize = 16;
+
+/// How a level's N×M cells may be grouped by shared `.left`.
+#[derive(Clone, Copy)]
+pub(crate) enum Grouping<'f> {
+    Never,
+    /// In the order the columns hold their pairs.
+    Stored,
+    /// On a level summed in floats, against the first so many nodes of the f
+    /// level: from [`GROUPED_SUM_PAIRS`] pairs, the columns' in
+    /// [`order_by_left`]'s order.
+    Summed(&'f TddLevel, usize),
+}
+
+/// Put `pairs`, a node's, in order of `.left`, then of `.right`: the fewest
+/// runs of pairs sharing `.left` the grouped walk can take them in.
+#[inline(never)]
+pub(crate) fn order_by_left(pairs: &mut [ChildPair]) {
+    if !pairs.is_sorted_by_key(|p| p.left.0) {
+        pairs.sort_unstable_by_key(|p| (p.left.0, p.right.0));
+    }
+}
 
 /// One g column's resolved pair slice, held as raw parts.
 ///
@@ -75,9 +101,9 @@ impl<'t> ColumnList<'t> {
 /// that reservation is refused `build` returns `None` and the walkers decode
 /// per cell instead.
 ///
-/// On a level whose N×M cells can be grouped, every column of at least
-/// [`GROUPED_MIN_PAIRS`] pairs also has its runs of pairs sharing `.left`
-/// recorded here, once, rather than found again by every row that reaches it.
+/// On a level whose N×M cells can be grouped, every long column also has its
+/// runs of pairs sharing `.left` recorded here, once, rather than found again
+/// by every row that reaches it ([`Grouping`]).
 ///
 /// `cols` is pooled scratch (`eng.scratch.apply.right_cols`), not budget-charged.
 pub(crate) struct RightColumns<'a> {
@@ -130,16 +156,17 @@ impl<'a> RightColumns<'a> {
     /// we), an arena past `u32::MAX` pairs (one that large has no business
     /// existing), or a budget that rejects the arena / descriptor reservation.
     ///
-    /// `grouped` says the level's N×M cells can take the grouped walk: both
-    /// operand levels hold multi-pair nodes and neither child side is a
-    /// pass-through. Only then are the long columns' runs recorded.
+    /// `grouping` says whether the level's N×M cells can take the grouped
+    /// walk, both operand levels holding multi-pair nodes and neither child
+    /// side a pass-through, and from how many pairs. Only then are the long
+    /// columns' runs recorded.
     pub(crate) fn build(
         eng: &'a Engine,
         right_level: &'a TddLevel,
         g_width: usize,
         left_view: ChildDecoder,
         right_view: ChildDecoder,
-        grouped: bool,
+        grouping: Grouping<'_>,
     ) -> Option<RightColumns<'a>> {
         let lim = eng.limits();
         if right_level.is_marginal() {
@@ -188,7 +215,13 @@ impl<'a> RightColumns<'a> {
                 let s = stored.of_idx(j);
                 cols.push(ColumnSlice { ptr: s.as_ptr(), len: s.len(), run_range: (0, 0) });
             }
-        } else {
+        }
+        let mut least = match grouping {
+            Grouping::Never => None,
+            Grouping::Stored => Some(GROUPED_MIN_PAIRS),
+            Grouping::Summed(..) => Some(GROUPED_SUM_PAIRS),
+        };
+        if borrowed.is_none() {
             // Pass 1: every column's pairs into the arena, recording only
             // lengths — the arena's base is not final until it is full: a
             // stored level's slices, and an implicit level's nodes, `k`
@@ -213,6 +246,21 @@ impl<'a> RightColumns<'a> {
                     *p = decoded(*p, left_view, right_view);
                 }
             }
+            if let Grouping::Summed(f_level, f_width) = grouping {
+                let long = |n: usize| n >= GROUPED_SUM_PAIRS;
+                if cols.iter().any(|c| long(c.len)) && (0..f_width).any(|i| long(f_level.pair_count_at(i))) {
+                    let mut rest = &mut flat[..];
+                    for c in &cols {
+                        let (pairs, after) = rest.split_at_mut(c.len);
+                        if long(c.len) {
+                            order_by_left(pairs);
+                        }
+                        rest = after;
+                    }
+                } else {
+                    least = None;
+                }
+            }
             // Pass 2: point each descriptor at its subrange of the finished
             // arena. The lengths sum to `flat.len()` by construction, so the
             // running offset never passes the end.
@@ -228,21 +276,20 @@ impl<'a> RightColumns<'a> {
         }
 
         let mut table = RightColumns { flat, cols, run_ends: Transient::new(lim, Vec::new()), eng };
-        if grouped {
-            table.record_runs();
+        if let Some(least) = least {
+            table.record_runs(least);
         }
         Some(table)
     }
 
-    /// Record the runs of every column of at least [`GROUPED_MIN_PAIRS`]
-    /// pairs.
+    /// Record the runs of every column of at least `least` pairs.
     ///
     /// A push the budget refuses stops the recording there: that column and
     /// the ones after it stay ungrouped, and their cells take the ungrouped
     /// walk, which emits the same pairs in another order.
-    fn record_runs(&mut self) {
+    fn record_runs(&mut self, least: usize) {
         let lim = self.eng.limits();
-        let long = |c: &ColumnSlice| c.len >= GROUPED_MIN_PAIRS;
+        let long = |c: &ColumnSlice| c.len >= least;
         // No run end and no index into `run_ends` exceeds the long columns' total
         // pair count, so a level within `u32` stores both as `u32`.
         let total: usize = self.cols.iter().filter(|c| long(c)).map(|c| c.len).sum();

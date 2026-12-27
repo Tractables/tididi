@@ -6,7 +6,7 @@
 use crate::apply::conjoin::held::Held;
 use super::Sweep;
 use crate::Engine;
-use crate::apply::conjoin::cell::{GROUPED_MIN_PAIRS, with_summed_lookups};
+use crate::apply::conjoin::cell::{GROUPED_MIN_PAIRS, Grouping, with_summed_lookups};
 use crate::apply::conjoin::grid_arena::grid_cells;
 use crate::apply::conjoin::price::{built_pairs, census, emit_pair_bound, price_sparse_level};
 use crate::apply::conjoin::*;
@@ -1188,6 +1188,11 @@ pub(super) fn build_level_dense(
         let (left_level, right_level) = (&*left_level, &*right_level);
 
         // A level read by pairs reads its columns off its pair table.
+        let grouping = match (grouped, &stream_state) {
+            (false, _) => Grouping::Never,
+            (true, Some(StreamLevelState::Float(_))) => Grouping::Summed(f_t, fw.here),
+            (true, _) => Grouping::Stored,
+        };
         let right_cols = (!pairs && column_table_pays(f_t, g_t, fw.here, gw.here, grouped))
             .then(|| {
                 RightColumns::build(
@@ -1196,7 +1201,7 @@ pub(super) fn build_level_dense(
                     gw.here,
                     sides.left.view,
                     sides.right.view,
-                    grouped,
+                    grouping,
                 )
             })
             .flatten();

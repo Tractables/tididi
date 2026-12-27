@@ -393,7 +393,8 @@ pub(super) fn plan_sums(
 /// against an affine `g` level whose description counts its nodes: cell
 /// `(i, j)` sums every pair of `f`'s node `i` against every pair of `g`'s
 /// node `j`, `f`'s pairs outer, as the row loop sums a cell it does not
-/// group. A level whose cells the row loop may group is left to it.
+/// group. A level that may hold a cell of [`GROUPED_MIN_PAIRS`] pairs a side
+/// is left to the row loop's groups.
 fn plan_stored(
     lim: &crate::limits::Limits,
     (f, g): (&TddLevel, &TddLevel),
