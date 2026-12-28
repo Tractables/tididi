@@ -943,8 +943,8 @@ pub(crate) fn trim(eng: &Engine, f: &mut Tdd, home: &Home, dropped: Option<&[Vtr
 }
 
 /// The plan of the own internal node whose chain runs from `top` to `end`;
-/// `None` when a node of `top` stands for a multiple of a node of `end` that
-/// `end`'s level cannot hold and `keep_full` is not set.
+/// `None` when `keep_full` is not set and the nodes of `top` hold those of
+/// `end` in a way `end`'s level cannot, as [`merge`] finds.
 fn plan(eng: &Engine, f: &Tdd, shape: &Shape, top: VtreeIdx, end: VtreeIdx, keep_full: bool) -> Result<Option<Plan>, OperationError> {
     let lim = eng.limits();
     let vtree = &*f.vtree;
@@ -982,7 +982,11 @@ fn plan(eng: &Engine, f: &Tdd, shape: &Shape, top: VtreeIdx, end: VtreeIdx, keep
     Ok(Some(Plan { top, end, form, sides, room }))
 }
 
-/// How `end`'s level takes `top`'s numbering, as [`plan`].
+/// How `end`'s level takes `top`'s numbering, as [`plan`]. Where nothing is
+/// summed out under `end`, its level holds no pair twice, in one node or
+/// across two. It is then `None`, before every region is kept, when a node of
+/// `top` holds more than one node of `end`, one or several times, or two nodes
+/// of `top` hold the same one: they would be equal nodes.
 fn merge(
     eng: &Engine,
     f: &Tdd,
@@ -995,6 +999,7 @@ fn merge(
     let lim = eng.limits();
     let vtree = &*f.vtree;
     let width = f.levels[top.idx()].slot_count();
+    let one_each = !shape.adds.is_empty() && !shape.adds[end.idx()] && !keep_full;
     let mut gate = lim.gate();
     let mut owner = Vec::new();
     lim.reserve_exact(&mut owner, width)?;
@@ -1014,7 +1019,10 @@ fn merge(
                     let named = &mut below[side_ref(p, side) as usize];
                     if *named != UNNAMED || k > 1 {
                         gate.flush()?;
-                        return merge_counted(eng, f, shape, top, end, sides, keep_full);
+                        if one_each {
+                            return Ok(None);
+                        }
+                        return merge_counted(eng, f, shape, top, end, sides).map(Some);
                     }
                     *named = o;
                 }
@@ -1031,9 +1039,7 @@ fn merge(
             held[o as usize + 1] += 1;
         }
     }
-    // A node holding two nodes of `end` holds their sum, which no merge of
-    // pair lists holds where nothing is summed out under `end`.
-    if !shape.adds.is_empty() && !keep_full && !shape.adds[end.idx()] && held[1..].iter().any(|&h| h > 1) {
+    if one_each && held[1..].iter().any(|&h| h > 1) {
         return Ok(None);
     }
     if held[1..].iter().all(|&h| h == 1) {
@@ -1063,8 +1069,7 @@ fn merge(
 /// [`merge`] where a node of the chain is named twice, by one node of `top`
 /// or by two: each node of `top` reads as a multiset of nodes of `end`. A
 /// multiple is held as that many copies of the node's pairs where a
-/// summed-out level is under `end`; elsewhere it is `None` before every
-/// region is kept, and taken once after.
+/// summed-out level is under `end`, and taken once elsewhere.
 #[cold]
 #[inline(never)]
 fn merge_counted(
@@ -1074,8 +1079,7 @@ fn merge_counted(
     top: VtreeIdx,
     end: VtreeIdx,
     sides: &[Option<Vec<u32>>; 2],
-    keep_full: bool,
-) -> Result<Option<Form>, OperationError> {
+) -> Result<Form, OperationError> {
     let lim = eng.limits();
     let vtree = &*f.vtree;
     let summed = !shape.adds.is_empty();
@@ -1127,14 +1131,10 @@ fn merge_counted(
         t = child(vtree, t, side);
     }
     gate.flush()?;
-    let several = || starts.windows(2).any(|w| w[1] - w[0] > 1);
-    if summed && !shape.adds[end.idx()] && (members.iter().any(|&(_, k)| k > 1) || !keep_full && several()) {
-        if !keep_full {
-            return Ok(None);
-        }
+    if summed && !shape.adds[end.idx()] {
         members.iter_mut().for_each(|m| m.1 = 1);
     }
-    built(eng, f, end, sides, &starts, &members).map(Some)
+    built(eng, f, end, sides, &starts, &members)
 }
 
 /// `end`'s level in `top`'s numbering: node `o` holds the pairs of each node

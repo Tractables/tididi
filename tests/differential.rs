@@ -25,6 +25,9 @@
 //!   levels summed out, add to a diagram that counts every assignment of the
 //!   variables left as the halves together do; with nothing summed out the
 //!   sum is their disjunction, or refused where they share a model.
+//! - [`full_sums_match_enumeration`] — a sum with a subtree summed out, cut to
+//!   the assignments its variables are free in, holds no pair twice after any
+//!   reduction that drops the subtree, and answers Boolean operations.
 //! - [`text_round_trip`] — a diagram written to `.tdd` and read back is the
 //!   same diagram.
 //! - [`binary_round_trip`] — the binary format reads back the diagram the
@@ -89,6 +92,7 @@ use tididi::test_helpers::{
     assert_canonical, assert_restrict_ok, assert_same_shape, brute_force_count,
     compile_clauses_pairwise, eval, rand_cnf, truth_table, weighted_sum, CnfShape, Lcg,
 };
+use tididi::reduce::{ContentTwinPolicy, ReductionPlan};
 use tididi::vtree::{FreeVars, Home, VarId, Vtree, VtreeIdx, VtreeNode};
 use tididi::{and, Engine, OperationError, Tdd};
 
@@ -275,12 +279,13 @@ fn step(name: &'static str) {
 fn check_case(case: &Case) {
     /// One claim of the battery, by the name a failure report gives it.
     type Claim = (&'static str, fn(&Case));
-    let claims: [Claim; 17] = [
+    let claims: [Claim; 18] = [
         ("count against enumeration", count_matches_enumeration),
         ("operation orders agree", orders_agree),
         ("operations against enumeration", operations_match_enumeration),
         ("marginalizing preserves the count", marginalizing_preserves_the_count),
         ("sums against enumeration", sums_match_enumeration),
+        ("full sums against enumeration", full_sums_match_enumeration),
         ("text round trip", text_round_trip),
         ("binary round trip", binary_round_trip),
         ("weighted counts against enumeration", weighted_counts_match_enumeration),
@@ -540,6 +545,99 @@ fn sums_match_enumeration(case: &Case) {
             .collect();
         counter.observe(&observed).unwrap();
         assert_eq!(counter.model_count().unwrap(), BigUint::from(count), "a sum at {:?}", assignment(left, n));
+    }
+}
+
+/// Two to four small formulas of the case's variables, one subtree summed out
+/// of each, added and cut to the assignments whose count is 0 or `2^k`, `k`
+/// the number of variables summed out: the region is full and may go. Two
+/// nodes over it can be equal; the drop must not leave them so. The subtree
+/// is drawn beside an internal node and not under the root, where such nodes
+/// arise.
+fn full_sums_match_enumeration(case: &Case) {
+    let n = case.num_vars;
+    let mut rng = Lcg::new(case.seed ^ 0x_f011_5a3d);
+    let vtree = &case.vtree;
+    let places: Vec<VtreeIdx> = vtree
+        .internal_bottomup()
+        .filter(|&(p, _, _)| vtree.node(p).parent().is_some())
+        .flat_map(|(_, l, r)| [(l, r), (r, l)])
+        .filter(|&(t, beside)| !vtree.node(t).is_leaf() && !vtree.node(beside).is_leaf())
+        .map(|(t, _)| t)
+        .collect();
+    if places.is_empty() {
+        return;
+    }
+    let targets = [places[rng.below(places.len() as u64) as usize]];
+    let hidden = vars_under(vtree, targets[0]);
+    let (summed, kept): (Vec<VarId>, Vec<VarId>) = (1..=n).map(VarId).partition(|v| hidden >> (v.0 - 1) & 1 == 1);
+    let eng = Engine::new();
+    let mut counts = std::collections::BTreeMap::<u32, u64>::new();
+    let mut sum: Option<Tdd> = None;
+    for _ in 0..2 + rng.below(3) {
+        // Only the first clause names the summed variables, all of them: a
+        // sum is refused where the operands have summed out different ones.
+        let clauses: Vec<Vec<i32>> = (0..2 + rng.below(4))
+            .map(|at| {
+                let mut vars: Vec<u32> = (0..1 + rng.below(3)).map(|_| kept[rng.below(kept.len() as u64) as usize].0).collect();
+                if at == 0 {
+                    vars.extend(summed.iter().map(|v| v.0));
+                }
+                vars.sort_unstable();
+                vars.dedup();
+                vars.iter().map(|&v| if rng.coin() { v as i32 } else { -(v as i32) }).collect()
+            })
+            .collect();
+        for (mask, &holds) in truth_table(n, &clauses).iter().enumerate() {
+            *counts.entry(mask as u32 & !hidden).or_default() += u64::from(holds);
+        }
+        let mut f = compile_clauses(vtree, &clauses);
+        eng.marginalize(&mut f, under(vtree, &targets)).expect("an unarmed engine refuses nothing");
+        sum = match sum {
+            None => Some(f),
+            Some(g) => match eng.add(g, f) {
+                Ok(sum) => Some(sum),
+                Err(OperationError::MarginalLevel(_) | OperationError::SharedModel) => return,
+                Err(e) => panic!("a sum with a subtree summed out: {e}"),
+            },
+        };
+    }
+    let whole = 1u64 << hidden.count_ones();
+    let models: Vec<u64> = counts
+        .iter()
+        .filter(|&(_, &count)| count == whole)
+        .map(|(&mask, _)| kept.iter().enumerate().fold(0, |row, (i, v)| row | u64::from(mask >> (v.0 - 1) & 1) << i))
+        .collect();
+    if models.is_empty() {
+        return;
+    }
+    let filter = eng.from_models(vtree, &kept, &models).unwrap();
+    let cut = eng.and(sum.expect("two operands at least"), filter).unwrap();
+    let want: Vec<bool> = (0..1u32 << n).map(|mask| counts[&(mask & !hidden)] == whole).collect();
+    for plan in [ReductionPlan::Full(ContentTwinPolicy::Skip), ReductionPlan::Contract, ReductionPlan::Prune] {
+        let mut f = cut.clone();
+        eng.reduce(&mut f, plan).unwrap();
+        if f.has_marginal_level() {
+            assert_eq!(f.model_count().unwrap(), BigUint::from(whole * models.len() as u64), "a full sum with its region");
+            f.minimize().unwrap();
+        }
+        if f.has_marginal_level() {
+            continue;
+        }
+        for level in f.levels().unwrap() {
+            let mut seen = std::collections::HashSet::new();
+            let twice = (0..level.nodes().len()).any(|i| level.node_pairs(i).any(|(p, _)| !seen.insert((p.left.raw(), p.right.raw()))));
+            assert!(!twice, "a full sum holds a pair twice");
+        }
+        assert_truth(&diagram_truth(&f, n), &want, n, "a full sum");
+        let not = f.clone().negate().unwrap();
+        assert_truth(&diagram_truth(&not, n), &want.iter().map(|w| !w).collect::<Vec<_>>(), n, "a full sum negated");
+        let v = kept[rng.below(kept.len() as u64) as usize];
+        let either: Vec<bool> = (0..want.len()).map(|m| want[m] || want[m ^ 1 << (v.0 - 1)]).collect();
+        let mut some = f.exists_var(v).unwrap();
+        some.minimize().unwrap();
+        assert_truth(&diagram_truth(&some, n), &either, n, "a full sum projected");
+        assert_eq!(some.model_count().unwrap(), BigUint::from(either.iter().filter(|&&w| w).count()));
     }
 }
 

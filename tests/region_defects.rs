@@ -11,6 +11,7 @@ use std::sync::Arc;
 use num_bigint::BigUint;
 use num_rational::BigRational;
 use tididi::diagram::{Arithmetic, ChildPair, LiteralWeights, RationalWeights, TddNodeId, Weights, POS_LEAF_IDX};
+use tididi::reduce::{ContentTwinPolicy, ReductionPlan};
 use tididi::vtree::{Home, VarId, Vtree, VtreeIdx};
 use tididi::{Engine, OperationError, Tdd};
 
@@ -111,6 +112,75 @@ fn with_a_region() -> (Home, Tdd) {
     f.marginalize(under(&home, &[left])).unwrap();
     assert!(f.vtree().bottomup().any(|t| f.vtree().node(t).is_region()), "the diagram has a region");
     (home, f)
+}
+
+/// Whether a level of `f`, which has nothing summed out, holds a pair twice.
+fn holds_a_pair_twice(f: &Tdd) -> bool {
+    f.levels().unwrap().iter().any(|level| {
+        let mut seen = std::collections::HashSet::new();
+        (0..level.nodes().len()).any(|i| level.node_pairs(i).any(|(p, _)| !seen.insert((p.left.raw(), p.right.raw()))))
+    })
+}
+
+/// On `(((1..4), (5, 6)), (7..9))` with x5 and x6 summed out, the sum of
+/// `x1 x2 x7 x8 + -x1 x3 x5 x6 x7 x8` and `x1 x2 -x7 x9 + -x1 -x3 x5 x6 x7
+/// -x8`, and x1: `x1 x2` with `x7 x8` and with `-x7 x9`, the region full in
+/// both. The two nodes over `x1 x2` and the region are equal, as only a
+/// summed-out level under them allows, so a drop of the region that keeps
+/// them apart leaves two equal nodes of a Boolean diagram.
+#[test]
+fn a_full_region_under_two_equal_nodes_leaves_no_pair_twice() {
+    let eng = Engine::new();
+    let over = |vars: &[u32]| Vtree::balanced_over(&vars.iter().map(|&v| VarId(v)).collect::<Vec<_>>()).unwrap();
+    let tree = join(&join(&over(&[1, 2, 3, 4]), &over(&[5, 6])), &over(&[7, 8, 9]));
+    for (kind, home) in [("plain", Home::new(tree.clone())), ("counted", Home::counted(tree).unwrap())] {
+        let cube = |literals: &[i32]| eng.cube(&home, literals.iter().copied()).unwrap();
+        let operand = |a: &[i32], b: &[i32]| {
+            let mut f = eng.or(cube(a), cube(b)).unwrap();
+            f.minimize().unwrap();
+            f.marginalize(|v| v.0 == 5 || v.0 == 6).unwrap();
+            f
+        };
+        let f = operand(&[1, 2, 7, 8], &[-1, 3, 5, 6, 7, 8]);
+        let g = operand(&[1, 2, -7, 9], &[-1, -3, 5, 6, 7, -8]);
+        let sum = eng.add(f, g).unwrap().and_clause([1]).unwrap();
+        let reduced = |plan: Option<ReductionPlan<'_>>| {
+            let mut f = sum.clone();
+            match plan {
+                Some(plan) => eng.reduce(&mut f, plan).unwrap(),
+                None => drop(f.trim(&home).unwrap()),
+            }
+            f
+        };
+        for (name, f) in [
+            ("fresh", reduced(Some(ReductionPlan::Full(ContentTwinPolicy::Fresh)))),
+            ("skip", reduced(Some(ReductionPlan::Full(ContentTwinPolicy::Skip)))),
+            ("contract", reduced(Some(ReductionPlan::Contract))),
+            ("prune", reduced(Some(ReductionPlan::Prune))),
+            ("trim", reduced(None)),
+        ] {
+            let what = format!("{kind} home, {name}");
+            assert!(f.has_marginal_level() || !holds_a_pair_twice(&f), "{what}: a pair twice");
+            // A region still there refuses what needs a Boolean diagram.
+            let count = |step: &str, f: Result<Tdd, OperationError>, want: u32| match f {
+                Ok(mut f) => {
+                    f.minimize().unwrap();
+                    assert_eq!(f.model_count().unwrap(), BigUint::from(want), "{what}: {step}");
+                }
+                Err(e) => assert!(name != "fresh" && matches!(e, OperationError::MarginalLevel(_)), "{what}: {step}: {e}"),
+            };
+            count("as it is", Ok(f.clone()), 64);
+            count("negate", f.clone().negate(), 448);
+            count("exists x7", f.clone().exists_var(VarId(7)), 96);
+            count("exists x7, x8, x9", f.clone().exists_vars(&[7, 8, 9].map(VarId)), 128);
+            count("or itself", eng.or(f.clone(), f.clone()), 64);
+            count("condition on x2", f.clone().condition([2]), 128);
+            let mut minimized = f;
+            minimized.minimize().unwrap();
+            assert!(!minimized.has_marginal_level(), "{what}: minimize keeps the region");
+            count("minimize and negate", minimized.negate(), 448);
+        }
+    }
 }
 
 #[test]

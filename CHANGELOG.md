@@ -10,6 +10,17 @@
   are no longer held whole at once. Migration: pass the diagram, or a clone
   of one still needed.
 
+### Fixed
+
+- A diagram from `Tdd::add` or `Engine::add` with variables summed out could
+  come out of a trim holding two equal nodes: the variables summed out were
+  dropped as free, and only they allowed the equal nodes above them. Its own
+  count was right; `negate`, `exists_var`, `exists_vars` and `or` on it could
+  then count wrongly. `minimize` was not affected; `Tdd::trim` and a
+  reduction by `ReductionPlan::Prune`, `ReductionPlan::Contract` or
+  `ContentTwinPolicy::Skip` were. Those variables now stay summed out until a
+  reduction has merged the nodes.
+
 ## 0.3.0
 
 Every diagram now lives on a home vtree and is stored on the projection of
