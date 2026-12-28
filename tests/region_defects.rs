@@ -478,5 +478,40 @@ fn finish_refuses_pairs_that_name_a_slot_a_region_lacks() {
     assert!(built(&inline).is_err(), "finish accepted a pair at a slot the region lacks");
 }
 
+/// On `((x2 y) x1)` with the 34 variables of `y` summed out, a function with
+/// another count of `y` under each value of `x1` and `x2`, cut to one of
+/// them: only the region is left, its output at any of its value slots, and
+/// its conjunction with a constant has its count.
+#[test]
+fn a_region_alone_is_counted_with_a_constant() {
+    let eng = Engine::new();
+    let y = Vtree::balanced_over(&(3..37).map(VarId).collect::<Vec<_>>()).unwrap();
+    let home = Home::new(join(&join(&leaf(2), &y), &leaf(1)));
+    // Under each value, how many of x3, x4 and x5 are in a clause.
+    let rows = [([-1, -2], 1), ([1, -2], 3), ([-1, 2], 2), ([1, 2], 3)];
+    let mut f = Tdd::zero(&home);
+    for (x, among) in rows {
+        let g = eng.and_clause(eng.cube(&home, x).unwrap(), &(3..3 + among).collect::<Vec<_>>()).unwrap();
+        f = eng.or(f, eng.and_clause(g, &(6..37).collect::<Vec<_>>()).unwrap()).unwrap();
+    }
+    eng.marginalize(&mut f, |v| v.0 > 2).unwrap();
+    let mut highest = 0;
+    for ([x1, x2], among) in rows {
+        let h = f.clone().condition([x1]).unwrap().condition([x2]).unwrap();
+        assert!(h.vtree().node(h.vtree().root()).is_region(), "only the region is left");
+        highest = highest.max(h.output().local.0);
+        // x1 and x2 are free, and one of x6 to x36 is true.
+        let want = BigUint::from(4 * (8 - (8u64 >> among)) * ((1 << 31) - 1));
+        assert_eq!(h.model_count().unwrap(), want);
+        for (constant, want) in [(Tdd::one(&home), want), (Tdd::zero(&home), BigUint::ZERO)] {
+            for summed in [false, true] {
+                assert_eq!(eng.and_model_count(h.clone(), constant.clone(), |_| summed).unwrap(), want, "under {x1} {x2}");
+                assert_eq!(eng.and_model_count(constant.clone(), h.clone(), |_| summed).unwrap(), want, "under {x1} {x2}, the constant first");
+            }
+        }
+    }
+    assert!(highest >= 3, "no output at a slot past a leaf's labels");
+}
+
 #[allow(dead_code)]
 fn unused(_: BigUint) {}

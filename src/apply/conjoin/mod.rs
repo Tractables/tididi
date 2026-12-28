@@ -1062,6 +1062,11 @@ impl crate::Engine {
                 self.model_count(&marginalizing_where(self, f, g, &summable)?)
             });
         }
+        // Placed with a constant, a diagram that is one region has it as the
+        // root, which the sweep reads by a leaf's grid: three slots at most.
+        if f.vtree().num_nodes() == 0 || g.vtree().num_nodes() == 0 {
+            return self.model_count(&projected::conjoin_constant(self, Cow::Owned(f), Cow::Owned(g))?);
+        }
         let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
         let vtree = Arc::clone(f.vtree());
         let summed = |t: VtreeIdx| f.stored_level(t).is_marginal() || g.stored_level(t).is_marginal();

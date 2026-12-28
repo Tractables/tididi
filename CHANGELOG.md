@@ -35,6 +35,10 @@
 - `TddBuilder::finish` accepted a pair naming a value slot of a summed-out
   region that has none, as levels copied from two diagrams can hold, and then
   panicked. It now returns an error.
+- `Engine::and_model_count` of a constant and a diagram of which only
+  variables summed out are left, all under one node of the vtree over 30 or
+  more, could return a wrong count or panic. `and` and
+  `and_marginalizing_where` were not affected.
 
 ## 0.3.0
 
