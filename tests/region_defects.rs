@@ -183,6 +183,61 @@ fn a_full_region_under_two_equal_nodes_leaves_no_pair_twice() {
     }
 }
 
+/// A region of 31 variables, y, whose values are 2^30, 2^31 - 1 and 2^31, and
+/// one cube of three kept, the one with every assignment of y: a reduction
+/// that drops the region as full reads its pair, whichever slot holds 2^31.
+/// Slot 2 has the number of a leaf's negative literal. On `((x1 x2) y) (x3
+/// x4)` the level over the region is dropped onto the one over x1 and x2, on
+/// `(x1 y) (x2 x3 x4)` onto the leaf of x1.
+#[test]
+fn a_region_dropped_as_full_is_read_at_every_slot() {
+    let eng = Engine::new();
+    let over = |vars: &[u32]| Vtree::balanced_over(&vars.iter().map(|&v| VarId(v)).collect::<Vec<_>>()).unwrap();
+    let summed: Vec<i32> = (11..42).collect();
+    let y = over(&summed.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    let below = join(&join(&over(&[1, 2]), &y), &over(&[3, 4]));
+    let beside = join(&join(&leaf(1), &y), &over(&[2, 3, 4]));
+    let cubes: [&[i32]; 3] = [&[1, 2, 3], &[1, -2, 4], &[-1, 2, 3, 4]];
+    for (shape, home) in [
+        ("x1 and x2 beside y", Home::new(below.clone())),
+        ("x1 and x2 beside y, counted", Home::counted(below).unwrap()),
+        ("x1 beside y", Home::new(beside.clone())),
+        ("x1 beside y, counted", Home::counted(beside).unwrap()),
+    ] {
+        // The cube with all of y, with y's first variable, with some of y.
+        for [all, first, some] in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let cube = |i: usize| eng.cube(&home, cubes[i].iter().copied()).unwrap();
+            let mut parts = [(all, cube(all)), (first, eng.and_clause(cube(first), &[11]).unwrap()), (some, eng.and_clause(cube(some), &summed).unwrap())];
+            parts.sort_by_key(|&(i, _)| i);
+            let mut f = Tdd::zero(&home);
+            for (_, part) in parts {
+                f = eng.or(f, part).unwrap();
+            }
+            eng.minimize(&mut f).unwrap();
+            eng.marginalize(&mut f, |v| v.0 > 10).unwrap();
+            for &l in cubes[all] {
+                f = eng.and_clause(f, &[l]).unwrap();
+            }
+            let want = BigUint::from(1u32) << (31 + 4 - cubes[all].len());
+            assert_eq!(f.model_count().unwrap(), want, "{shape}, cube {all} full, {first} halved: before a reduction");
+            for (name, plan) in [
+                ("trim", None),
+                ("contract", Some(ReductionPlan::Contract)),
+                ("prune", Some(ReductionPlan::Prune)),
+                ("skip", Some(ReductionPlan::Full(ContentTwinPolicy::Skip))),
+                ("fresh", Some(ReductionPlan::Full(ContentTwinPolicy::Fresh))),
+            ] {
+                let mut g = f.clone();
+                match plan {
+                    Some(plan) => eng.reduce(&mut g, plan).unwrap(),
+                    None => drop(g.trim(&home).unwrap()),
+                }
+                assert_eq!(g.model_count().unwrap(), want, "{shape}, cube {all} full, {first} halved: {name}");
+            }
+        }
+    }
+}
+
 #[test]
 fn finish_refuses_pairs_that_name_a_region_as_a_literal() {
     let eng = Engine::new();

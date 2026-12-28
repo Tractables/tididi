@@ -26,6 +26,12 @@
   refusal are now regions.
 - `Engine::expand_tables` left such a level where every variable under a
   node of a table is summed out. It now writes the node.
+- `Tdd::trim` and a reduction by `ReductionPlan::Contract` could lose or
+  double models of a diagram with a node of the vtree over 30 or more
+  variables summed out, where the diagram had been cut to assignments under
+  which those variables are all free: the trim that drops them skipped one
+  of their values as if it were a negative literal. `minimize` and the other
+  reductions were not affected.
 
 ## 0.3.0
 

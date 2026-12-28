@@ -644,9 +644,10 @@ const SIDES: [ChildSide; 2] = [ChildSide::Left, ChildSide::Right];
 
 /// The reference on the dropped side of `t`, kept on `side`, that a pair of
 /// a level recorded by leaf contraction holds besides its positive twin:
-/// `Neg` when that side is a leaf. Such a level is read on its positive half.
+/// `Neg` when that side is a variable's leaf. Such a level is read on its
+/// positive half. At a region the same number is a value slot.
 fn negative_half(vtree: &Vtree, t: VtreeIdx, side: ChildSide) -> Option<u32> {
-    vtree.node(child(vtree, t, other(side))).is_leaf().then_some(NEG_LEAF_IDX.0)
+    vtree.node(child(vtree, t, other(side))).is_var_leaf().then_some(NEG_LEAF_IDX.0)
 }
 
 /// The trim, all of its allocations made before `f` changes, so that a
