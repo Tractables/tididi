@@ -1469,9 +1469,10 @@ pub(crate) fn live_under(tdd: &Tdd, t: VtreeIdx) -> u32 {
 
 impl Engine {
     /// Expand every table level of `f` back to nodes and pairs: each own
-    /// node under a table root gets the minterms of its variable leaves,
-    /// each slot one pair per nonzero entry with the entry as its
-    /// coefficient. The result is valid and not reduced.
+    /// node under a table root gets the minterms of its variable leaves (one
+    /// node where every leaf under it is summed out), each slot one pair per
+    /// nonzero entry with the entry as its coefficient. The result is valid
+    /// and not reduced.
     ///
     /// # Errors
     ///
@@ -1526,7 +1527,9 @@ pub(crate) fn expanded_against<'a>(
         return Ok(f);
     }
     lim.note_tables(|s| s.expanded_for_operand += roots.len() as u64);
-    expand_and_trim(eng, f, &roots, &g.vtree)
+    let mut f = f.into_owned();
+    expand_roots(lim, &mut f, &roots)?;
+    Ok(std::borrow::Cow::Owned(f))
 }
 
 /// `f` with each table root expanded whose image on `into`, a projection of
@@ -1557,37 +1560,11 @@ pub(crate) fn expanded_for_placement<'a>(
         return Ok(f);
     }
     eng.limits().note_tables(|s| s.expanded_for_operand += roots.len() as u64);
-    match expand_and_trim(eng, std::borrow::Cow::Borrowed(&*f), &roots, into).map(std::borrow::Cow::into_owned) {
-        Ok(expanded) => Ok(std::borrow::Cow::Owned(expanded)),
+    let mut expanded = Tdd::clone(&f);
+    match expand_roots(eng.limits(), &mut expanded, &roots) {
+        Ok(_) => Ok(std::borrow::Cow::Owned(expanded)),
         Err(e) => Err((e, f)),
     }
-}
-
-/// `f` with `roots` expanded, an own node left with only summed leaves under
-/// it trimmed to a region when `f` is to be placed onto `other`.
-fn expand_and_trim<'a>(
-    eng: &Engine,
-    f: std::borrow::Cow<'a, Tdd>,
-    roots: &[VtreeIdx],
-    other: &Vtree,
-) -> Result<std::borrow::Cow<'a, Tdd>, OperationError> {
-    let lim = eng.limits();
-    let mut f = f.into_owned();
-    expand_roots(lim, &mut f, roots)?;
-    // An own node with only summed leaves under it comes back an internal
-    // summed level, which a placement onto `other` refuses: it becomes a
-    // region, as a sum-out leaves it.
-    let vtree = std::sync::Arc::clone(&f.vtree);
-    let summed_inside = |u: VtreeIdx| {
-        !vtree.node(u).is_leaf() && f.levels[u.idx()].is_marginal() && roots.iter().any(|&t| is_under(&vtree, u, t))
-    };
-    if !std::ptr::eq(&*vtree, other)
-        && let Some(home) = vtree.home()
-        && vtree.bottomup().any(summed_inside)
-    {
-        crate::reduce::trim_summed(eng, &mut f, &home)?;
-    }
-    Ok(std::borrow::Cow::Owned(f))
 }
 
 /// Before a sum-out over `maximal` (as [`crate::marginal::sum_out`] takes
@@ -1740,11 +1717,12 @@ fn expand_each(lim: &Limits, tdd: &mut Tdd, roots: &[VtreeIdx], saved: &mut Vec<
             if vtree.node(u).is_leaf() {
                 continue;
             }
-            let au = a[u.idx()];
-            if au == 0 {
-                tdd.levels[u.idx()].become_marginal(Vec::new(), None);
+            if tdd.levels[u.idx()].is_marginal() {
                 continue;
             }
+            // Over summed leaves alone it still is a level of one node: only
+            // a region or a leaf may be summed out on a projection.
+            let au = a[u.idx()];
             let (l, r) = vtree.children(u);
             let ar = a[r.idx()];
             let mut level = std::mem::take(&mut tdd.levels[u.idx()]);

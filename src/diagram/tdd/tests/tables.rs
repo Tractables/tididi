@@ -687,3 +687,127 @@ fn wide_expanded_words_fold_when_summed() {
         assert_eq!(x, y);
     }
 }
+
+/// The internal summed-out levels of `f` outside its tables. On a projection
+/// there is none: each is a region.
+fn open_levels(f: &Tdd) -> usize {
+    let roots = f.table_roots();
+    f.vtree.internal_bottomup_slice().iter()
+        .filter(|&&t| f.levels[t.idx()].is_marginal() && !roots.iter().any(|&r| super::is_under(&f.vtree, t, r)))
+        .count()
+}
+
+/// The conjunction of the positive literals of the variables of `1..=n` that
+/// are not in `summed`.
+fn cube_of_kept(eng: &Engine, home: &Home, summed: &[VarId], n: u32) -> Tdd {
+    eng.cube(home, (1..=n).filter(|&v| !summed.contains(&VarId(v))).map(|v| v as i32)).unwrap()
+}
+
+/// A table keeps an own node whose leaves are all summed out. Expanded, the
+/// node is a level of one node and not a summed-out level that is no region,
+/// so the diagram is reduced, conjoined and summed out like any other.
+#[test]
+fn an_expanded_diagram_has_every_summed_level_at_a_region() {
+    let (mut tabled, mut over_summed) = (0, 0);
+    for seed in 0..1500 {
+        let eng = Engine::new();
+        let (home, f, summed, n) = case(&eng, seed);
+        let want = f.model_count().unwrap();
+        let mut g = f;
+        {
+            let merge = seed % 2 == 1;
+            let _force = super::force_tables();
+            let _merge = merge.then(crate::reduce::force_function_merge);
+            let _knob = eng.limits().scope(LimitConfig::none().with_table_regions(Some(TableRegions::new(8))).with_function_merge(merge));
+            eng.marginalize(&mut g, |v| summed.contains(&v)).unwrap();
+            eng.reduce(&mut g, crate::reduce::ReductionPlan::default()).unwrap();
+        }
+        if !g.has_tables() {
+            continue;
+        }
+        tabled += 1;
+        let live = super::live_counts(&g);
+        over_summed += u32::from(g.vtree.internal_bottomup_slice().iter().any(|&u| g.levels[u.idx()].is_table() && live[u.idx()] == 0));
+        let cube = cube_of_kept(&eng, &home, &summed, n);
+        let cut = eng.and(&g, &cube).unwrap().model_count().unwrap();
+        let x = eng.expand_tables(g).unwrap();
+        assert_eq!(open_levels(&x), 0, "seed {seed}");
+        assert_eq!(x.model_count().unwrap(), want, "seed {seed}");
+        assert_eq!(eng.and(&x, &cube).unwrap().model_count().unwrap(), cut, "seed {seed}");
+        let mut reduced = x.clone();
+        eng.reduce(&mut reduced, crate::reduce::ReductionPlan::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(reduced.model_count().unwrap(), want, "seed {seed}");
+        let mut all = x;
+        eng.marginalize(&mut all, |_| true).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(all.model_count().unwrap(), want, "seed {seed}");
+    }
+    assert!(tabled > 200 && over_summed > 0, "{tabled} with tables, {over_summed} with a node over summed leaves");
+}
+
+/// A sum-out refused at any reserve, or stopped at any poll, keeps the count
+/// and leaves every summed-out level at a region: the diagram is reduced and
+/// conjoined, and the same sum-out again finishes it.
+#[test]
+fn a_refused_sum_out_is_finished_by_a_retry() {
+    use crate::limits::{StopCallback, StopDecision};
+    let (mut refused, mut stopped, mut begun, mut tabled) = (0, 0, 0, 0);
+    for seed in 0..60 {
+        for tables in [false, true] {
+            for stop in [false, true] {
+                let eng = Engine::new();
+                eng.limits().pin_reduce_poll_stride(Some(1));
+                let (home, f, summed, n) = case(&eng, seed);
+                let want = f.model_count().unwrap();
+                let cube = cube_of_kept(&eng, &home, &summed, n);
+                let cut = eng.and(&f, &cube).unwrap().model_count().unwrap();
+                let _force = tables.then(super::force_tables);
+                let knob = LimitConfig::none().with_table_regions(tables.then(|| TableRegions::new(8)));
+                let _knob = eng.limits().scope(knob.clone());
+                let mut f = f;
+                if tables {
+                    // Half of the sum-out first, for the refused one to meet
+                    // the tables its reduction makes.
+                    let half = &summed[..summed.len() / 2];
+                    eng.marginalize(&mut f, |v| half.contains(&v)).unwrap();
+                    eng.reduce(&mut f, crate::reduce::ReductionPlan::default()).unwrap();
+                    tabled += u32::from(f.has_tables());
+                }
+                for at in 0u32.. {
+                    let mut g = f.clone();
+                    let got = if stop {
+                        let polls = std::sync::atomic::AtomicU32::new(0);
+                        let decide = move |_: &_, _| match polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= at {
+                            true => StopDecision::Stop,
+                            false => StopDecision::Continue,
+                        };
+                        let _stop = eng.limits().scope(knob.clone().with_stop_callback(Some(StopCallback::new(decide))));
+                        eng.marginalize(&mut g, |v| summed.contains(&v))
+                    } else {
+                        eng.refuse_nth_reserve(at);
+                        eng.marginalize(&mut g, |v| summed.contains(&v))
+                    };
+                    let last = if stop { got.is_ok() } else { eng.limits().refusal_pending() };
+                    eng.limits().grant_every_reserve();
+                    let what = format!("seed {seed}, tables {tables}, stop {stop}, at {at}: {got:?}");
+                    assert_eq!(open_levels(&g), 0, "{what}");
+                    assert_eq!(g.model_count().unwrap(), want, "{what}");
+                    if got.is_err() {
+                        *if stop { &mut stopped } else { &mut refused } += 1;
+                        begun += u32::from(g.has_marginal_level());
+                        assert_eq!(eng.and(&g, &cube).unwrap().model_count().unwrap(), cut, "{what}");
+                        let mut reduced = g.clone();
+                        eng.reduce(&mut reduced, crate::reduce::ReductionPlan::default()).unwrap_or_else(|e| panic!("{what}, reduced: {e}"));
+                        assert_eq!(reduced.model_count().unwrap(), want, "{what}, reduced");
+                        eng.marginalize(&mut g, |v| summed.contains(&v)).unwrap_or_else(|e| panic!("{what}, again: {e}"));
+                        assert_eq!(g.model_count().unwrap(), want, "{what}, again");
+                        assert!(!g.vtree.bottomup().any(|t| g.vtree.node(t).is_var_leaf() && summed.contains(&g.vtree.leaf_var(t))), "{what}: not finished");
+                    }
+                    if last {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 100 && stopped > 100 && begun > 50 && tabled > 20, "{refused} refused, {stopped} stopped, {begun} of them begun, {tabled} with tables");
+}

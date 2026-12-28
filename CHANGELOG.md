@@ -20,6 +20,12 @@
   reduction by `ReductionPlan::Prune`, `ReductionPlan::Contract` or
   `ContentTwinPolicy::Skip` were. Those variables now stay summed out until a
   reduction has merged the nodes.
+- A sum-out refused for memory or stopped could leave a summed-out level
+  that is no region: the next reduction, and the same sum-out again, then
+  returned `OperationError::MarginalLevel`. The parts summed out before the
+  refusal are now regions.
+- `Engine::expand_tables` left such a level where every variable under a
+  node of a table is summed out. It now writes the node.
 
 ## 0.3.0
 

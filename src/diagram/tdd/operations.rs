@@ -1339,8 +1339,12 @@ impl Tdd {
     /// [`OperationError::MarginalLevel`] for an internal summed-out level on
     /// a projection that is not a region, before mutation.
     /// [`OperationError::OverBudget`] and [`OperationError::Stopped`] may
-    /// leave a completed prefix of the sum-out; counts and weighted values
-    /// stay as they were, and a retry finishes it.
+    /// leave part of the variables summed out. Counts and weighted values
+    /// stay as they were, and on a projection the summed parts are regions, by
+    /// a last trim that no limit of the engine stops: the diagram can be used,
+    /// and the same call again sums out the rest. Only if the allocator
+    /// refuses that trim too does an internal summed-out level stay that is
+    /// not a region.
     ///
     /// ```
     /// use tididi::Tdd;

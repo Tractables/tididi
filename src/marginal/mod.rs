@@ -21,10 +21,10 @@ pub(crate) use leaf::canonicalize_weighted_leaf_refs;
 pub(crate) use leaf::{marginalize_leaf_inline, marginalize_leaf_weighted};
 
 use crate::value::WeightFold;
-use crate::limits::OperationError;
+use crate::limits::{LimitConfig, OperationError};
 use crate::diagram::Tdd;
 use crate::vtree::{VarId, Vtree, VtreeIdx, VtreeNode};
-use crate::reduce::{restore_marginal_invariants, trim};
+use crate::reduce::{restore_marginal_invariants, trim, trim_summed};
 
 /// Marginalize every structural level whose two children are both marginal,
 /// visiting affected parents until no level qualifies; returns the number of levels marginalized.
@@ -136,7 +136,31 @@ pub(crate) fn finished(
 /// Fold each of `maximal`, nodes of `f`'s vtree none under another, that is
 /// not summed out yet, restore the marginal invariants at all of them and, on
 /// a projection, make every one that is summed out a region.
+///
+/// Refused, `f` keeps the levels summed out so far, and on a projection those
+/// become regions too, by a trim without the caller's limits: the limit that
+/// refused the sum-out would refuse it as well.
 pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result<(), OperationError> {
+    let done = sum_out_levels(eng, f, maximal);
+    if done.is_err() {
+        close_refused(eng, f);
+    }
+    done
+}
+
+#[cold]
+fn close_refused(eng: &Engine, f: &mut Tdd) {
+    f.levels.forget_left_pairs();
+    if let Some(home) = f.vtree.home()
+        && f.has_marginal_level()
+    {
+        let _unlimited = eng.limits().scope(LimitConfig::none());
+        // Refused by the allocator, the trim leaves `f` as it is.
+        let _ = trim_summed(eng, f, &home);
+    }
+}
+
+fn sum_out_levels(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result<(), OperationError> {
     let kept;
     let maximal = match f.has_tables() {
         true => {
@@ -164,20 +188,16 @@ pub(crate) fn sum_out(eng: &Engine, f: &mut Tdd, maximal: &[VtreeIdx]) -> Result
         false => evaluate_levels(eng, f, &levels, &vtree),
     };
     let restored = restore_marginal_invariants(eng, f, maximal, &vtree);
-    let mut trimmed = Ok(());
+    folded.and(restored)?;
     if let Some(home) = vtree.home() {
         levels.clear();
         let summed_leaf = maximal.iter().any(|&t| vtree.node(t).is_leaf() && f.levels[t.idx()].is_marginal());
         levels.extend(maximal.iter().copied().filter(|&t| !vtree.node(t).is_leaf() && f.levels[t.idx()].is_marginal()));
         if summed_leaf || !levels.is_empty() {
-            trimmed = trim(eng, f, &home, None, &levels).map(drop);
+            trim(eng, f, &home, None, &levels)?;
         }
     }
-    let done = trimmed.and(folded).and(restored);
-    if done.is_err() {
-        f.levels.forget_left_pairs();
-    }
-    done
+    Ok(())
 }
 
 /// [`Engine::marginalize`]: the nodes [`finished`] names, summed out by
