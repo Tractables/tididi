@@ -445,5 +445,38 @@ fn sum_outs_between_other_operations_agree_with_the_home() {
     assert!(!report.contains("PANIC") && !report.contains("CHANGED") && !report.contains("DIFFERS"), "{report}");
 }
 
+/// A pair that names a value slot of a region without one: every count of
+/// `x1` with one assignment of 31 variables rides in the pair, so its region
+/// has no slot, and the pairs of `x1` with some assignment name slot 0.
+#[test]
+fn finish_refuses_pairs_that_name_a_slot_a_region_lacks() {
+    let eng = Engine::new();
+    let summed: Vec<i32> = (3..34).collect();
+    let y = Vtree::balanced_over(&summed.iter().map(|&v| VarId(v as u32)).collect::<Vec<_>>()).unwrap();
+    let home = Home::new(join(&join(&leaf(1), &leaf(2)), &y));
+    let x = || eng.cube(&home, [1, 2]).unwrap();
+    let sum = |mut f: Tdd| {
+        eng.minimize(&mut f).unwrap();
+        eng.marginalize(&mut f, |v| v.0 > 2).unwrap();
+        f
+    };
+    let inline = sum(eng.and(x(), eng.cube(&home, summed.iter().copied()).unwrap()).unwrap());
+    let slotted = sum(eng.and_clause(x(), &summed).unwrap());
+    let vtree = Arc::clone(slotted.vtree());
+    assert_eq!(inline.vtree().num_nodes(), vtree.num_nodes(), "one projection");
+    let built = |region_of: &Tdd| {
+        let mut b = Tdd::builder(&eng, &vtree).unwrap();
+        for t in vtree.bottomup() {
+            let from = if vtree.node(t).is_region() { region_of } else { &slotted };
+            if vtree.node(t).is_region() || !vtree.node(t).is_leaf() {
+                b.replace_level(&eng, t, from.level_view(t).unwrap()).unwrap();
+            }
+        }
+        b.finish(slotted.output())
+    };
+    assert_eq!(built(&slotted).unwrap().model_count().unwrap(), slotted.model_count().unwrap());
+    assert!(built(&inline).is_err(), "finish accepted a pair at a slot the region lacks");
+}
+
 #[allow(dead_code)]
 fn unused(_: BigUint) {}

@@ -32,6 +32,9 @@
   which those variables are all free: the trim that drops them skipped one
   of their values as if it were a negative literal. `minimize` and the other
   reductions were not affected.
+- `TddBuilder::finish` accepted a pair naming a value slot of a summed-out
+  region that has none, as levels copied from two diagrams can hold, and then
+  panicked. It now returns an error.
 
 ## 0.3.0
 

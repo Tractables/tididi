@@ -637,11 +637,12 @@ pub(crate) fn trim_on_home(tdd: &mut Tdd) -> Result<(), TddBuildError> {
 
 /// The index bound a pair side pointing at level `t` is checked against: the
 /// implicit leaf nodes, the value slots of a marginal level, or the nodes
-/// stored so far. A summed leaf with no column still has its labels: its
-/// parents hold their counts inline, and at the root the output is a label.
+/// stored so far. A variable's summed leaf with no column still has its
+/// labels: its parents hold their counts inline, and at the root the output is
+/// a label. A region with none has no slot to name.
 fn bound(vtree: &Vtree, levels: &[TddLevel], t: VtreeIdx) -> usize {
     let lvl = &levels[t.idx()];
-    if lvl.is_marginal() && !(vtree.node(t).is_leaf() && lvl.slot_count() == 0) {
+    if lvl.is_marginal() && !(vtree.node(t).is_var_leaf() && lvl.slot_count() == 0) {
         lvl.slot_count()
     } else if vtree.node(t).is_leaf() {
         LEAF_WIDTH
