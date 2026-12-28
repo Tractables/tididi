@@ -513,5 +513,43 @@ fn a_region_alone_is_counted_with_a_constant() {
     assert!(highest >= 3, "no output at a slot past a leaf's labels");
 }
 
+/// Operands on one vtree that have both summed out its region are refused by
+/// each conjunction, counted or built.
+#[test]
+fn a_region_both_operands_summed_out_is_refused() {
+    let eng = Engine::new();
+    let (_, f) = with_a_region();
+    let g = eng.and_clause(f.clone(), &[3]).unwrap();
+    assert!(Arc::ptr_eq(f.vtree(), g.vtree()), "one vtree");
+    for (a, b) in [(&f, &g), (&g, &f), (&f, &f)] {
+        for summed in [false, true] {
+            let refused = [
+                ("and", eng.and(a, b).err()),
+                ("and_marginalizing_where", eng.and_marginalizing_where(a, b, |_| summed).err()),
+                ("and_model_count", eng.and_model_count(a.clone(), b.clone(), |_| summed).err()),
+            ];
+            for (name, error) in refused {
+                assert!(matches!(error, Some(OperationError::MarginalLevel(_))), "{name}: {error:?}");
+            }
+        }
+    }
+}
+
+/// A clause or cube that names no variable of the home, on a diagram with a
+/// region.
+#[test]
+fn literals_outside_the_home_are_answered_beside_a_region() {
+    let eng = Engine::new();
+    let (_, f) = with_a_region();
+    assert!(eng.and_clause::<i32>(f.clone(), &[]).unwrap().is_zero(), "the empty clause is false");
+    assert!(matches!(eng.and_clause(f.clone(), &[99]), Err(OperationError::VariableNotInVtree(VarId(99)))));
+    assert!(matches!(eng.and_clause(f.clone(), &[0]), Err(OperationError::InvalidLiteral(_))));
+    let one = eng.or_cube::<i32>(f.clone(), &[]).unwrap();
+    assert_eq!(one.model_count().unwrap(), 16u32.into(), "the empty cube is true");
+    assert_eq!(eng.and(&f, &one).unwrap().model_count().unwrap(), f.model_count().unwrap());
+    assert!(matches!(eng.or_cube(f.clone(), &[99]), Err(OperationError::VariableNotInVtree(VarId(99)))));
+    assert!(matches!(eng.or_cube(f, &[0]), Err(OperationError::InvalidLiteral(_))));
+}
+
 #[allow(dead_code)]
 fn unused(_: BigUint) {}

@@ -39,6 +39,14 @@
   variables summed out are left, all under one node of the vtree over 30 or
   more, could return a wrong count or panic. `and` and
   `and_marginalizing_where` were not affected.
+- `Engine::and_model_count` of two diagrams that have both summed out the
+  variables under one node of the vtree panicked or returned 0. It now
+  returns `OperationError::MarginalLevel`, as `and` does.
+- `and_clause` and `or_cube` panicked on a diagram with the variables under a
+  node of the vtree summed out where no literal names a variable of the home,
+  as in the empty clause. The empty clause now gives false and the empty cube
+  true, as on any diagram, and a variable the home lacks or an integer zero
+  is an error.
 
 ## 0.3.0
 

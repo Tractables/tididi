@@ -286,7 +286,10 @@ fn widened_with_regions(
     vars: impl Iterator<Item = crate::vtree::VarId>,
 ) -> Result<Widening, OperationError> {
     let home = vtree.link_home().expect("a vtree with a region is a projection");
-    let added = vars.filter(|&var| home.rank(var).is_some());
+    let mut added = vars.filter(|&var| home.rank(var).is_some()).peekable();
+    if added.peek().is_none() {
+        return Ok(Widening::None);
+    }
     let lits = Vtree::projection(home, added).expect("every variable has a leaf in the home");
     Ok(match Vtree::leaf_sets(vtree, &lits)? {
         crate::vtree::LeafSets::Union(into) => Widening::Onto(into),

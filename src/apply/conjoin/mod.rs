@@ -1068,6 +1068,9 @@ impl crate::Engine {
             return self.model_count(&projected::conjoin_constant(self, Cow::Owned(f), Cow::Owned(g))?);
         }
         let [f, g] = extend::on_one(self, [Cow::Owned(f), Cow::Owned(g)])?.map(Cow::into_owned);
+        if f.vtree().has_regions() {
+            projected::check_shared_regions(&f, &g)?;
+        }
         let vtree = Arc::clone(f.vtree());
         let summed = |t: VtreeIdx| f.stored_level(t).is_marginal() || g.stored_level(t).is_marginal();
         let (mut mask, _) = crate::marginal::finished(self, &vtree, summed, &summable)?;
