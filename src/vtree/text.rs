@@ -98,22 +98,22 @@ impl Vtree {
     /// A region of a projection ([`VtreeNode::is_region`]) is written
     /// `R <id>`, a record [`Vtree::from_text`] refuses.
     pub fn to_text(&self) -> String {
-        let n = self.num_nodes();
-        let mut out = format!("vtree {}\n", n);
-        for idx in self.bottomup() {
-            let id = self.topo_pos(idx);
-            match self.node(idx) {
-                VtreeNode::Leaf { var: super::REGION_VAR, .. } => out.push_str(&format!("R {id}\n")),
-                VtreeNode::Leaf { var, .. } => {
-                    out.push_str(&format!("L {} {}\n", id, var.0));
-                }
+        let mut out = format!("vtree {}\n", self.num_nodes());
+        let mut digits = itoa::Buffer::new();
+        let mut line = |record: &str, ids: &[u32]| {
+            out.push_str(record);
+            for &id in ids {
+                out.push(' ');
+                out.push_str(digits.format(id));
+            }
+            out.push('\n');
+        };
+        for (id, idx) in (0..).zip(self.bottomup()) {
+            match *self.node(idx) {
+                VtreeNode::Leaf { var: super::REGION_VAR, .. } => line("R", &[id]),
+                VtreeNode::Leaf { var, .. } => line("L", &[id, var.0]),
                 VtreeNode::Internal { left, right, .. } => {
-                    out.push_str(&format!(
-                        "I {} {} {}\n",
-                        id,
-                        self.topo_pos(*left),
-                        self.topo_pos(*right)
-                    ));
+                    line("I", &[id, self.topo_pos(left), self.topo_pos(right)]);
                 }
             }
         }
