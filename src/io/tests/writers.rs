@@ -430,25 +430,35 @@ fn internal_lines_match_a_number_by_number_rendering() {
 }
 
 /// Pieces that do not fit the line buffer's room pass what it holds on
-/// first, so the bytes are those of the pieces in order.
+/// first, so the bytes are those of the pieces in order, whatever nodes the
+/// numbering omits between them.
 #[test]
 fn text_pieces_cross_the_line_buffer_whole() {
-    use crate::io::write::{render, Lines};
-    let numbers = [0, 7, 42, 1234, 99_999, u32::MAX - 1];
+    use crate::diagram::{ChildPair, NodeIdx};
+    use crate::io::numbering::OMITTED;
+    use crate::io::write::{padded, render, Lines};
+    let mut width = 0;
+    let numbers: Vec<u32> = (0..120_000).map(|i| {
+        if i % 7 == 3 || i % 100 > 95 { return OMITTED; }
+        width += 1;
+        width - 1
+    }).collect();
     let mut texts = Vec::new();
     render(&numbers, &mut texts);
-    let mut expected = Vec::new();
+    let kept: Vec<u32> = (0..120_000).filter(|&i| numbers[i as usize] != OMITTED).collect();
+    let all: Vec<ChildPair> = kept.iter().zip(kept.iter().rev()).map(|(&l, &r)| ChildPair::new(NodeIdx(l), NodeIdx(r))).collect();
+    let mut expected = String::new();
     let mut sink = Vec::new();
-    let mut out = Lines { w: &mut sink, buf: vec![0; 30], pos: 0 };
-    for (i, a) in numbers.iter().enumerate() {
-        for (j, b) in numbers.iter().enumerate() {
-            out.pair(&texts[i], &texts[j]).unwrap();
-            expected.extend_from_slice(format!(" {a} {b}").as_bytes());
+    let mut out = Lines { w: &mut sink, buf: vec![0; 33_000], pos: 0 };
+    for pairs in (1..40).chain([1023, 1024, 1025, 2048, 2500, all.len()]).map(|n| &all[..n]) {
+        out.line(&padded(b"I 3 1 2"), pairs, &texts, &texts).unwrap();
+        expected += "I 3 1 2";
+        for pair in pairs {
+            expected += &format!(" {} {}", numbers[pair.left.0 as usize], numbers[pair.right.0 as usize]);
         }
-        out.bytes(b"\nI 3 1 2").unwrap();
-        expected.extend_from_slice(b"\nI 3 1 2");
+        expected.push('\n');
     }
     let rest = out.buf[..out.pos].to_vec();
     sink.extend_from_slice(&rest);
-    assert_eq!(String::from_utf8(sink).unwrap(), String::from_utf8(expected).unwrap());
+    assert!(sink == expected.as_bytes(), "the bytes differ");
 }

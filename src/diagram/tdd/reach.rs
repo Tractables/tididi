@@ -1,6 +1,8 @@
 //! Which nodes of a diagram are reachable.
 
-use crate::diagram::ZERO;
+use std::convert::Infallible;
+
+use crate::diagram::{ChildDecoder, EncodedChildRef, ZERO};
 use crate::limits::{Limits, OperationError};
 use crate::vtree::VtreeIdx;
 
@@ -31,27 +33,29 @@ impl Tdd {
     /// node must already be marked `true` in `reachable`; on return every node
     /// reachable from those roots is marked.
     pub(crate) fn propagate_reachability(&self, reachable: &mut [Vec<bool>]) {
+        // A marginal-side ref decodes to a slot index, or to an inline
+        // count that names no child node and marks nothing.
+        let mark = |view: ChildDecoder, slots: &mut [bool], side: EncodedChildRef| {
+            if side != ZERO.into() && let Some(s) = view.child(side).index() {
+                slots[s] = true;
+            }
+        };
         for (t, left_vtree, right_vtree) in self.vtree.internal_bottomup().rev() {
-            // A marginal-side ref decodes to a slot index, or to an inline
-            // count that names no child node and marks nothing.
             let left_view = self.levels[left_vtree.idx()].child_decoder();
             let right_view = self.levels[right_vtree.idx()].child_decoder();
+            let [own, left, right] = reachable
+                .get_disjoint_mut([t.idx(), left_vtree.idx(), right_vtree.idx()])
+                .expect("a vtree node and its children are distinct");
             let level = self.stored_level(t);
-            for i in 0..level.nodes().len() {
-                if !reachable[t.idx()][i] {
-                    continue;
+            let Ok(()) = level.try_for_each_node_ignoring_counts(0..level.nodes().len(), |i, pairs| {
+                if own[i] {
+                    for pair in pairs {
+                        mark(left_view, left, pair.left);
+                        mark(right_view, right, pair.right);
+                    }
                 }
-                for (pair, _) in level.counted_pairs_of_idx(i) {
-                    if pair.left != ZERO.into()
-                        && let Some(s) = left_view.child(pair.left).index() {
-                            reachable[left_vtree.idx()][s] = true;
-                        }
-                    if pair.right != ZERO.into()
-                        && let Some(s) = right_view.child(pair.right).index() {
-                            reachable[right_vtree.idx()][s] = true;
-                        }
-                }
-            }
+                Ok::<_, Infallible>(())
+            });
         }
     }
 

@@ -1,8 +1,9 @@
 //! Writers for the [public text format](crate::io#text-format).
 
-use crate::diagram::ChildDecoder;
+use crate::diagram::ChildPair;
+use crate::isa::prefetch_line;
 
-use std::io::{BufWriter, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::Path;
 
 use crate::diagram::Tdd;
@@ -41,27 +42,17 @@ pub fn save_tdd(f: &Tdd, path: impl AsRef<Path>) -> Result<(), IoError> {
     // Checked before `File::create` so a rejected diagram leaves no stray file.
     super::reject_marginal_levels(f, "save_tdd")?;
 
-    const BUFFER_BYTES: usize = 8 << 20;
-    let file = std::fs::File::create(path.as_ref())?;
-    let estimated_bytes = f.pair_count() * 12 + 4096;
-    let presize = estimated_bytes > BUFFER_BYTES;
-    // Pre-size multi-buffer outputs so writes need not each extend the file.
-    if presize { let _ = file.set_len(estimated_bytes as u64); }
-    let mut writer = BufWriter::with_capacity(BUFFER_BYTES, file);
-    write_tdd(&mut writer, f)?;
-    writer.flush()?;
-    if presize {
-        let file = writer.get_mut();
+    let mut file = std::fs::File::create(path.as_ref())?;
+    // Pre-size a large output so that the writes need not each extend the
+    // file; a pipe or a device refuses.
+    let estimated_bytes = f.pair_count() as u64 * 12;
+    let presized = estimated_bytes > 8 << 20 && file.set_len(estimated_bytes).is_ok();
+    write_tdd(&mut file, f)?;
+    if presized {
         let written = file.stream_position()?;
         file.set_len(written)?;
     }
     Ok(())
-}
-
-/// Append an integer to a byte buffer through `itoa`, without `fmt::Formatter`.
-fn push_num<N: itoa::Integer>(buf: &mut Vec<u8>, n: N) {
-    let mut b = itoa::Buffer::new();
-    buf.extend_from_slice(b.format(n).as_bytes());
 }
 
 /// Write a diagram in `.tdd` text format to any writer. `w` is not flushed.
@@ -107,7 +98,7 @@ pub fn write_tdd<W: Write>(w: &mut W, tdd: &Tdd) -> Result<(), IoError> {
     push_format_header(&mut buf);
 
     if tdd.is_zero() || tdd.is_one() {
-        push_problem_line(&mut buf, tdd, None);
+        push_problem_line(&mut buf, tdd, None)?;
         w.write_all(&buf)?;
         return Ok(());
     }
@@ -116,18 +107,14 @@ pub fn write_tdd<W: Write>(w: &mut W, tdd: &Tdd) -> Result<(), IoError> {
     let out_local = numbering[tdd.output.vtree.idx()].local[tdd.output.local.idx()];
     debug_assert_ne!(out_local, OMITTED, "output node must be reachable");
 
-    push_problem_line(&mut buf, tdd, Some(out_local));
+    push_problem_line(&mut buf, tdd, Some(out_local))?;
     w.write_all(&buf)?;
     buf.clear();
 
     // "L <`vtree_idx`> <var>": the vtree leaf → variable mapping. Each leaf has 3
     // implicit diagram nodes — one(0), pos(1), neg(2) — which are not written.
     for (t, var) in vtree.leaf_bottomup() {
-        buf.extend_from_slice(b"L ");
-        push_num(&mut buf, vtree.topo_pos(t));
-        buf.push(b' ');
-        push_num(&mut buf, var.0);
-        buf.push(b'\n');
+        writeln!(buf, "L {} {}", vtree.topo_pos(t), var.0)?;
     }
     w.write_all(&buf)?;
 
@@ -144,7 +131,7 @@ fn push_format_header(buf: &mut Vec<u8>) {
           c   I <vtree_idx> <left_vtree> <right_vtree> <l0> <r0> [<l1> <r1> ...]\n\
           c The p record comes first. This writer uses format version ",
     );
-    push_num(buf, TDD_FORMAT_VERSION);
+    buf.extend_from_slice(TDD_FORMAT_VERSION.to_string().as_bytes());
     buf.extend_from_slice(
         b".\n\
           c Readers accept only explicitly supported format versions.\n\
@@ -164,82 +151,84 @@ fn push_format_header(buf: &mut Vec<u8>) {
 
 /// The `p tdd` line. `out_local` is `None` for a constant, which writes the
 /// `ZERO` or `ONE` token in its place and ends the file.
-fn push_problem_line(buf: &mut Vec<u8>, tdd: &Tdd, out_local: Option<u32>) {
-    buf.extend_from_slice(b"p tdd ");
-    push_num(buf, TDD_FORMAT_VERSION);
-    buf.push(b' ');
-    push_num(buf, tdd.vtree.num_leaves());
-    buf.push(b' ');
-    push_num(buf, tdd.vtree.num_nodes());
-    buf.push(b' ');
-    push_num(buf, if tdd.vtree.num_nodes() == 0 { 0 } else { tdd.vtree.topo_pos(tdd.output.vtree) });
+fn push_problem_line(buf: &mut Vec<u8>, tdd: &Tdd, out_local: Option<u32>) -> std::io::Result<()> {
+    let (leaves, nodes) = (tdd.vtree.num_leaves(), tdd.vtree.num_nodes());
+    let output = if nodes == 0 { 0 } else { tdd.vtree.topo_pos(tdd.output.vtree) };
+    write!(buf, "p tdd {TDD_FORMAT_VERSION} {leaves} {nodes} {output} ")?;
     match out_local {
-        Some(local) => {
-            buf.push(b' ');
-            push_num(buf, local);
-        }
-        None if tdd.is_one() => buf.extend_from_slice(b" ONE"),
-        None => buf.extend_from_slice(b" ZERO"),
+        Some(local) => writeln!(buf, "{local}"),
+        None => writeln!(buf, "{}", if tdd.is_one() { "ONE" } else { "ZERO" }),
     }
-    buf.push(b'\n');
 }
 
 /// The `I` lines: one per reachable internal node, its pairs written through
-/// `numbering` so the reader's sequential local indices line up.
+/// `numbering` so the reader's sequential local indices line up. Marginal
+/// levels are refused at entry, so both sides of a pair are node indices.
 fn write_internal_lines<W: Write>(w: &mut W, tdd: &Tdd, numbering: &[LevelNumbering]) -> Result<(), IoError> {
     let mut out = Lines { w, buf: vec![0; 64 << 10], pos: 0 };
-    let mut head = Vec::new();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for (t, left_vtree, right_vtree) in tdd.vtree.internal_bottomup() {
         let local = &numbering[t.idx()].local;
         render(&numbering[left_vtree.idx()].local, &mut left);
         render(&numbering[right_vtree.idx()].local, &mut right);
-        head.clear();
-        head.extend_from_slice(b"I ");
-        push_num(&mut head, tdd.vtree.topo_pos(t));
-        head.push(b' ');
-        push_num(&mut head, tdd.vtree.topo_pos(left_vtree));
-        head.push(b' ');
-        push_num(&mut head, tdd.vtree.topo_pos(right_vtree));
-        for (i, pairs) in tdd.stored_level(t).internal_inputs_iter() {
-            if local[i] == OMITTED {
-                continue;
-            }
-            out.bytes(&head)?;
-            // Marginal levels are refused at entry, so both sides are plain
-            // node indices.
-            for pair in pairs {
-                let decoder = ChildDecoder::structural();
-                out.pair(&left[decoder.node(pair.left).idx()], &right[decoder.node(pair.right).idx()])?;
-            }
-            out.bytes(b"\n")?;
-        }
+        let [t_pos, left_pos, right_pos] = [t, left_vtree, right_vtree].map(|v| tdd.vtree.topo_pos(v));
+        let head = padded(format!("I {t_pos} {left_pos} {right_pos}").as_bytes());
+        let level = tdd.stored_level(t);
+        level.try_for_each_node(0..level.nodes().len(), |i, pairs| {
+            if local[i] == OMITTED { Ok(()) } else { out.line(&head, pairs, &left, &right) }
+        })?;
     }
     out.w.write_all(&out.buf[..out.pos])?;
     Ok(())
 }
 
-/// A file index as text after a space, padded; the last byte holds the
-/// text's length, so the slot is copied whole and the cursor moved by the
-/// length.
-pub(super) type Text = [u8; 12];
+/// `text` padded to `N` bytes, the last of which holds its length, for
+/// [`put`].
+pub(super) fn padded<const N: usize>(text: &[u8]) -> [u8; N] {
+    let mut slot = [0; N];
+    slot[..text.len()].copy_from_slice(text);
+    slot[N - 1] = text.len() as u8;
+    slot
+}
+
+/// Copy a [`padded`] text whole to `at`; returns where the text ends.
+#[inline(always)]
+fn put<const N: usize>(buf: &mut [u8], at: usize, text: &[u8; N]) -> usize {
+    buf[at..at + N].copy_from_slice(text);
+    at + text[N - 1] as usize
+}
+
+/// A node's line before its pairs: `I` and three vtree positions.
+pub(super) const HEAD: usize = 40;
+
+/// A file index after a space.
+pub(super) type Text = [u8; 16];
 
 /// The text of each of a level's file indices, rendered once for all the
-/// pairs that name the node.
+/// pairs that name the node. The indices are consecutive, so most differ from
+/// the one before in their last digit alone.
 pub(super) fn render(local: &[u32], out: &mut Vec<Text>) {
+    let (mut text, mut slot, mut one) = (vec![b' '], 0, 0);
+    let mut digits = itoa::Buffer::new();
     out.clear();
     out.extend(local.iter().map(|&n| {
-        let mut slot = [0; 12];
-        if n != OMITTED {
-            let mut b = itoa::Buffer::new();
-            let digits = b.format(n).as_bytes();
-            slot[0] = b' ';
-            slot[1..=digits.len()].copy_from_slice(digits);
-            slot[11] = digits.len() as u8 + 1;
+        if n % 10 == 0 {
+            text.truncate(1);
+            text.extend_from_slice(digits.format(n).as_bytes());
+            slot = u128::from_le_bytes(padded(&text));
+            one = 1 << (8 * (text.len() - 1));
+        } else if n != OMITTED {
+            slot += one;
         }
-        slot
+        slot.to_le_bytes()
     }));
 }
+
+/// How many pairs ahead the texts of a pair are asked for, on a level whose
+/// two tables of them take [`PREFETCH_BYTES`]: below that the cache holds
+/// most and asking costs more than it saves.
+const AHEAD: usize = 16;
+const PREFETCH_BYTES: usize = 32 << 20;
 
 /// A buffer of fixed length filled up to `pos` and passed to `w` when the
 /// next piece would not fit, so a piece is copied at a fixed length and a
@@ -260,20 +249,38 @@ impl<W: Write> Lines<'_, W> {
         Ok(())
     }
 
-    pub(super) fn bytes(&mut self, b: &[u8]) -> Result<(), IoError> {
-        self.room(b.len())?;
-        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
-        self.pos += b.len();
+    /// One node's line: `head`, then the texts of its pairs, whose sides
+    /// index `left` and `right`. The room is checked once a block of pairs,
+    /// the first with the head's.
+    #[inline(always)]
+    pub(super) fn line(&mut self, head: &[u8; HEAD], pairs: &[ChildPair], left: &[Text], right: &[Text]) -> Result<(), IoError> {
+        const BLOCK: usize = 1024;
+        let bytes = |block: &[ChildPair]| block.len() * 2 * size_of::<Text>() + 1;
+        let (first, rest) = pairs.split_at(pairs.len().min(BLOCK));
+        self.room(HEAD + bytes(first))?;
+        self.pos = put(&mut self.buf, self.pos, head);
+        self.pairs(first, left, right);
+        for block in rest.chunks(BLOCK) {
+            self.room(bytes(block))?;
+            self.pairs(block, left, right);
+        }
+        self.buf[self.pos] = b'\n';
+        self.pos += 1;
         Ok(())
     }
 
     #[inline(always)]
-    pub(super) fn pair(&mut self, left: &Text, right: &Text) -> Result<(), IoError> {
-        self.room(24)?;
-        self.buf[self.pos..self.pos + 12].copy_from_slice(left);
-        self.pos += left[11] as usize;
-        self.buf[self.pos..self.pos + 12].copy_from_slice(right);
-        self.pos += right[11] as usize;
-        Ok(())
+    fn pairs(&mut self, pairs: &[ChildPair], left: &[Text], right: &[Text]) {
+        let far = size_of_val(left) + size_of_val(right) >= PREFETCH_BYTES;
+        let (buf, mut pos) = (&mut self.buf[..], self.pos);
+        for (i, pair) in pairs.iter().enumerate() {
+            if far && let Some(next) = pairs.get(i + AHEAD) {
+                prefetch_line(left.as_ptr().wrapping_add(next.left.0 as usize));
+                prefetch_line(right.as_ptr().wrapping_add(next.right.0 as usize));
+            }
+            pos = put(buf, pos, &left[pair.left.0 as usize]);
+            pos = put(buf, pos, &right[pair.right.0 as usize]);
+        }
+        self.pos = pos;
     }
 }
