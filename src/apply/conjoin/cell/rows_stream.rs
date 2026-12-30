@@ -4294,24 +4294,43 @@ fn value_sum<const TRACK: bool, const CHECK: bool, S: RowSum>(
     r: RowFloats<'_>,
     g: &[ChildPair],
 ) -> (f64, u8) {
-    let (lv, ld, rv, rd) = (l.vals, l.dead, r.vals, r.dead);
+    // Some large levels hold two pairs in every column. A loop of two turns
+    // costs more to enter than its pairs, and how much more changes with the
+    // address the linker gives it.
+    if let [p, q] = g {
+        let ((a, fa), (b, fb)) = (value_pair::<TRACK, CHECK, S>(l, r, p), value_pair::<TRACK, CHECK, S>(l, r, q));
+        return (a + b, fa | fb);
+    }
     let (mut acc, mut flags) = (0.0f64, 0u8);
     for q in g {
-        let (i, t) = (q.left.0 as usize, q.right.0 as usize);
-        // Safety: every pair field is below its side's row width
-        // (`row_width`), and a row holds a float and a mark for each.
-        let (a, b) = unsafe { (*lv.get_unchecked(i), *rv.get_unchecked(t)) };
-        let (p, ok) = S::times(a, b);
+        let (p, f) = value_pair::<TRACK, CHECK, S>(l, r, q);
         acc += p;
-        if TRACK {
-            // Safety: as above.
-            flags |= LIVE ^ unsafe { *ld.get_unchecked(i) | *rd.get_unchecked(t) };
-        }
-        if CHECK && !ok {
-            flags |= INEXACT;
-        }
+        flags |= f;
     }
     (acc, flags)
+}
+
+/// The product of pair `q` in [`value_sum`], and its flags.
+#[inline(always)]
+fn value_pair<const TRACK: bool, const CHECK: bool, S: RowSum>(
+    l: RowFloats<'_>,
+    r: RowFloats<'_>,
+    q: &ChildPair,
+) -> (f64, u8) {
+    let (i, t) = (q.left.0 as usize, q.right.0 as usize);
+    // Safety: every pair field is below its side's row width
+    // (`row_width`), and a row holds a float and a mark for each.
+    let (a, b) = unsafe { (*l.vals.get_unchecked(i), *r.vals.get_unchecked(t)) };
+    let (p, ok) = S::times(a, b);
+    let mut flags = 0;
+    if TRACK {
+        // Safety: as above.
+        flags |= LIVE ^ unsafe { *l.dead.get_unchecked(i) | *r.dead.get_unchecked(t) };
+    }
+    if CHECK && !ok {
+        flags |= INEXACT;
+    }
+    (p, flags)
 }
 
 /// [`sum_row`] on row `i` of f pair `p1` and the rows of f pairs `next`
