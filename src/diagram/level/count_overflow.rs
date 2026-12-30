@@ -34,6 +34,11 @@ impl CountOverflow {
         (self.entries.capacity() * std::mem::size_of::<(u32, BigUint)>()) as u64
     }
 
+    /// The `(slot, value)` pairs, in ascending slot order.
+    pub(crate) fn entries(&self) -> &[(u32, BigUint)] {
+        &self.entries
+    }
+
     /// Number of slots carrying an exact `BigUint` — not the store width.
     #[inline]
     pub fn len(&self) -> usize {

@@ -390,6 +390,11 @@ impl<'a> CountRef<'a> {
         self.fast
     }
 
+    /// The counts past `u128`, in slot order.
+    pub(crate) fn bigs(&self) -> impl ExactSizeIterator<Item = &'a BigUint> + use<'a> {
+        self.big.map_or(&[][..], CountOverflow::entries).iter().map(|(_, v)| v)
+    }
+
     /// Read a stored value, borrowing its exact count when the fast slot overflowed.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> CountRead<'a> {
@@ -419,10 +424,12 @@ impl<'a> CountRef<'a> {
 mod domain;
 pub(crate) mod float_col;
 mod fold;
+mod limbs;
 pub(crate) mod slots;
 mod stream_cache;
 
 pub(crate) use fold::*;
+pub(crate) use limbs::{add_product, push_limbs, Limbs, SCHOOLBOOK_LIMBS};
 pub use fold::Retention;
 pub(crate) use domain::{plain_floats, CheckedProducts, Factors, FoldInput, PlainProducts, StreamChild, ValueDomain};
 pub(crate) use stream_cache::{StreamCache, StreamKind};

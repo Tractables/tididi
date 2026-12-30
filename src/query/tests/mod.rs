@@ -18,6 +18,7 @@ use std::sync::Arc;
 mod boolean;
 mod boundary;
 mod counting;
+mod wide_counts;
 mod projected;
 mod pinned;
 mod streaming;

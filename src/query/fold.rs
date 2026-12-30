@@ -81,6 +81,19 @@ pub(crate) trait LevelFold {
         _t: VtreeIdx, _gate: &mut PollGate,
     ) -> Result<bool, OperationError> { Ok(false) }
 
+    /// Fill the whole column of internal level `level`, charging `gate` a unit
+    /// a node, where this fold has a pass for the values its children hold;
+    /// returns whether it did. The default has none.
+    fn fill_level(
+        &self,
+        _eng: &Engine,
+        _level: &TddLevel,
+        _left: Side<'_, Self::Col>,
+        _right: Side<'_, Self::Col>,
+        _col: &mut Self::Col,
+        _gate: &mut PollGate,
+    ) -> Result<bool, OperationError> { Ok(false) }
+
     /// Fill the slots `range` of internal level `level`'s column in one pass,
     /// where this fold has one faster than a [`fold_node`](Self::fold_node)
     /// per node; returns the first slot it did not fill, which
@@ -197,6 +210,7 @@ pub(crate) fn fold_level<F: LevelFold, const PREPARED: bool>(
         }
         return fold_counted_nodes(eng, level, |i, pairs| fold_one(f, eng, (left, right), (&mut *col, &mut *gate), i, pairs));
     }
+    if f.fill_level(eng, level, left, right, col, gate)? { return Ok(()); }
     let batch = if F::NODE_WORK { eng.limits().reduce_poll_stride().clamp(1, 256) as usize } else { n };
     let mut start = 0;
     while start < n {

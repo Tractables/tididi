@@ -6,6 +6,7 @@
 
 mod incremental;
 mod prepared;
+mod wide;
 
 use crate::Engine;
 use crate::limits::{OperationError, PollGate};

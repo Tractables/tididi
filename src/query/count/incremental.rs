@@ -105,6 +105,13 @@ impl LevelFold for OverflowingCounts<'_> {
         self.prepared.fold_level(eng, tdd, cols, t, self.pins, gate)
     }
 
+    fn fill_level(
+        &self, eng: &Engine, level: &TddLevel, left: Side<'_, CountVec>, right: Side<'_, CountVec>,
+        col: &mut CountVec, gate: &mut crate::limits::PollGate,
+    ) -> Result<bool, OperationError> {
+        super::wide::fill(eng, level, left, right, col, gate)
+    }
+
     /// Two structural children whose counts all fit u64: every node in one
     /// pass over the children's raw counts.
     fn fill_nodes(
