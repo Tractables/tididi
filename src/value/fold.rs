@@ -3,12 +3,13 @@
 use crate::diagram::EncodedChildRef;
 
 use num_bigint::BigUint;
+use std::cell::RefCell;
 
 use crate::diagram::ChildPair;
 use crate::diagram::{ScaledFloat, ScaledSum, WeightValue};
 use crate::vtree::{Vtree, VtreeIdx, VtreeNode};
 
-use super::{Count, CountRead, CountVec};
+use super::{Count, CountRead, CountVec, Limbs};
 use crate::diagram::{NodeChunks, Pairs, StoredPairs, TddLevel};
 use crate::isa::prefetch_at;
 
@@ -86,7 +87,7 @@ impl IntFold {
         if !overflowed {
             return Count::from_u128(total);
         }
-        Count::Big(Self::sum_exact(pairs, l, r))
+        Self::sum_exact(pairs, l, r)
     }
 
     /// `Σ over pairs (left × right)` for a node whose children are both
@@ -230,36 +231,24 @@ impl IntFold {
     /// Readers supply decoded values; this fold does not know their storage layout.
     ///
     /// Kept out of line: it runs only when a total leaves `u128`, and inlining
-    /// it would put the bigint loop into every caller's fast path.
+    /// it would put the limb loops into every caller's fast path.
     #[cold]
     #[inline(never)]
     pub(crate) fn sum_exact<'a>(
         pairs: impl Iterator<Item = ChildPair>,
         l: impl Fn(EncodedChildRef) -> CountRead<'a>,
         r: impl Fn(EncodedChildRef) -> CountRead<'a>,
-    ) -> BigUint {
-        let mut bt = BigUint::ZERO;
-        for pair in pairs {
-            let (l, r) = (l(pair.left), r(pair.right));
-            if matches!(l, CountRead::Fast(0)) || matches!(r, CountRead::Fast(0)) {
-                continue;
-            }
-            match (l, r) {
-                (CountRead::Fast(a), CountRead::Fast(b)) => {
-                    if let Some(p) = a.checked_mul(b) {
-                        bt += p;
-                    } else {
-                        let mut t = BigUint::from(a);
-                        t *= b;
-                        bt += t;
-                    }
-                }
-                (CountRead::Big(a), CountRead::Fast(b)) => bt += a * b,
-                (CountRead::Fast(a), CountRead::Big(b)) => bt += b * a,
-                (CountRead::Big(a), CountRead::Big(b)) => bt += a * b,
-            }
+    ) -> Count {
+        thread_local! {
+            static SUM: RefCell<Limbs> = RefCell::default();
         }
-        bt
+        SUM.with_borrow_mut(|sum| {
+            sum.sum.clear();
+            for pair in pairs {
+                sum.mul_add(l(pair.left), r(pair.right));
+            }
+            sum.total()
+        })
     }
 }
 

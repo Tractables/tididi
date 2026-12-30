@@ -8,10 +8,12 @@ use super::{Count, CountRead};
 /// multiplication is subquadratic there.
 pub(crate) const SCHOOLBOOK_LIMBS: usize = 32;
 
-/// A sum, its buffers kept from one sum to the next.
+/// A sum of products, its buffers kept from one sum to the next.
 #[derive(Default)]
 pub(crate) struct Limbs {
     pub(crate) sum: Vec<u64>,
+    a: Vec<u64>,
+    b: Vec<u64>,
     digits: Vec<u32>,
 }
 
@@ -51,6 +53,27 @@ pub(crate) fn add_product(sum: &mut [u64], a: &[u64], b: &[u64]) {
 }
 
 impl Limbs {
+    /// Add `x × y`, making the room it needs.
+    pub(crate) fn mul_add(&mut self, x: CountRead<'_>, y: CountRead<'_>) {
+        self.a.clear();
+        self.b.clear();
+        push_limbs(&mut self.a, x);
+        push_limbs(&mut self.b, y);
+        if let (CountRead::Big(x), CountRead::Big(y)) = (x, y)
+            && self.a.len().min(self.b.len()) >= SCHOOLBOOK_LIMBS
+        {
+            self.a.clear();
+            self.b.clear();
+            self.a.extend((x * y).iter_u64_digits());
+            self.b.push(1);
+        }
+        let n = self.a.len() + self.b.len();
+        if self.sum.len() <= n || self.sum.last() != Some(&0) {
+            self.sum.resize(self.sum.len().max(n) + 1, 0);
+        }
+        add_product(&mut self.sum, &self.a, &self.b);
+    }
+
     /// The count [`Self::sum`] holds.
     pub(crate) fn total(&mut self) -> Count {
         let top = self.sum.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1);
@@ -66,3 +89,7 @@ impl Limbs {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/limbs.rs"]
+mod tests;

@@ -165,7 +165,7 @@ pub(crate) fn compute_cell_count(
         // `Count::from_u128` owns the exact-max promotion (a total equal to
         // `COUNT_OVERFLOW` must not be stored as a fast value).
         Some(total) => Count::from_u128(total),
-        None => Count::Big(IntFold::sum_exact(pairs.iter().copied(), read_left, read_right)),
+        None => IntFold::sum_exact(pairs.iter().copied(), read_left, read_right),
     }
 }
 
